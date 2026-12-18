@@ -239,15 +239,20 @@ func saveRate(f *os.File, next time.Time) error {
 }
 
 func retryAfter(h http.Header) time.Time {
+	now := time.Now()
 	value := h.Get("Retry-After")
 	until, _ := http.ParseTime(value)
 	if secs, err := strconv.ParseUint(value, 10, 32); err == nil {
-		until = time.Now().Add(time.Duration(secs) * time.Second)
+		until = now.Add(time.Duration(secs) * time.Second)
 	}
 	if h.Get("X-RateLimit-Remaining") == "0" {
 		if reset, err := strconv.ParseUint(h.Get("X-RateLimit-Reset"), 10, 32); err == nil && time.Unix(int64(reset), 0).After(until) {
 			until = time.Unix(int64(reset), 0)
 		}
+	}
+	// Bound untrusted dates before converting to UnixNano on the shared inode.
+	if ceiling := now.Add(time.Hour); until.After(ceiling) {
+		return ceiling
 	}
 	return until
 }
@@ -277,6 +282,9 @@ func (c MidproofClient) fetch(req *http.Request, source string) ([]byte, error) 
 	client := http.Client{Transport: c.Transport, CheckRedirect: denyRedirect, Timeout: 30 * time.Second}
 	res, err := client.Do(req)
 	if err != nil {
+		if res != nil && res.Body != nil {
+			res.Body.Close()
+		}
 		// Do not propagate net/http's URL-bearing errors (OpenAlex key).
 		return nil, errors.New("mid-proof request failed")
 	}

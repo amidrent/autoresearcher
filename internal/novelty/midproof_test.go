@@ -215,6 +215,27 @@ func TestMidproofPacing(t *testing.T) {
 	}
 }
 
+func TestMidproofCapsPersistedCooldown(t *testing.T) {
+	t.Parallel()
+	for _, h := range []http.Header{
+		{"Retry-After": {"4294967295"}},
+		{"Retry-After": {"Fri, 31 Dec 9999 23:59:59 GMT"}},
+		{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {"4294967295"}},
+	} {
+		c := MidproofClient{TrustDir: midproofTrust(t), Transport: providerRT(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 429, Header: h, Body: http.NoBody}, nil
+		})}
+		before := time.Now()
+		if _, err := c.Lookup(t.Context(), "arxiv_api", "graph", 1); !errors.Is(err, errHTTP) {
+			t.Errorf("unexpected cooldown error for %v: %v", h, err)
+		}
+		stamp, err := os.ReadFile(filepath.Join(c.TrustDir, "rate_state", "arxiv_api.lock"))
+		if err != nil || string(stamp) < fmt.Sprint(before.Add(time.Hour).UnixNano()) || string(stamp) > fmt.Sprint(time.Now().Add(time.Hour).UnixNano()) {
+			t.Errorf("expected one-hour cooldown for %v, got %q (%v)", h, stamp, err)
+		}
+	}
+}
+
 func TestMidproofCrossProcessLock(t *testing.T) {
 	if trust := os.Getenv("AR_TEST_MIDPROOF_RATE_DIR"); trust != "" {
 		c := MidproofClient{TrustDir: trust, Transport: providerRT(func(*http.Request) (*http.Response, error) {

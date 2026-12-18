@@ -161,10 +161,17 @@ func TestMidproofPrivateAcrossAllSources(t *testing.T) {
 	}
 	// The helper even appears in signed public search terms. That does
 	// not release a custom declaration on a non-benchmark run.
-	challenge := "private def hiddenHelper : Nat := 1\n" + runfixture.Challenge
+	challenge := `noncomputable section
+namespace SecretProject.Sub
+private def hiddenHelper : Nat := 1
+lemma«quotedHelper» : True := trivial
+end SecretProject.Sub
+end
+` + runfixture.Challenge
 	r.Put(t, admission.ChallengePath, []byte(challenge))
 	r.P.ChallengeSHA256 = digest([]byte(challenge))
-	r.P.PublicSearchTerms = []string{"public mathematics", "hiddenHelper", "hidden helper"}
+	r.P.TargetDecl = "Solution.secret_conic_bound"
+	r.P.PublicSearchTerms = []string{"public mathematics", "hiddenHelper", "hidden helper", "quotedHelper", "SecretProject", "secret_conic_bound"}
 	r.Rebind(t)
 	m, err := r.P.ToCandidateManifest()
 	must(t, err)
@@ -175,9 +182,9 @@ func TestMidproofPrivateAcrossAllSources(t *testing.T) {
 	q := lookupQuery()
 	for _, src := range []string{"loogle_mathlib4", "arxiv_api", "openalex_works", "github_code", "formal_conjectures"} {
 		q.Source = src
-		for _, q.Query = range []string{"hiddenHelper", "HIDDEN helper", "Example.square", "square", "successor", "example-square", "public mathematics privateDraft"} {
+		for _, q.Query = range []string{"hiddenHelper", "HIDDEN helper", "quotedHelper", "SecretProject", "secret_conic_bound", "Example.square", "square", "successor", "example-square", "public mathematics privateDraft"} {
 			if _, err := client.Lookup(t.Context(), q); !errors.Is(err, ErrPrivateQuery) {
-				t.Fatalf("%s did not block private term: %v", src, err)
+				t.Fatalf("%s did not block private term %q: %v", src, q.Query, err)
 			}
 		}
 	}
@@ -186,6 +193,40 @@ func TestMidproofPrivateAcrossAllSources(t *testing.T) {
 	}
 	if _, err := os.Stat(r.Path("04_proof/citations_trace.json")); !os.IsNotExist(err) {
 		t.Fatal("rejected local query spent quota")
+	}
+}
+
+func TestMidproofLeanDeclarationPrivacy(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		source  string
+		private []string
+	}{
+		{"noncomputable section\nnamespace Foo\ntheorem secret_foo : True := trivial", []string{"Foo", "secret_foo", "secret foo"}},
+		{"section\ndef secretHelper := 1", []string{"secretHelper"}},
+		{"noncomputable section\n/-- doc -/\ntheorem secretGoal : True := trivial", []string{"secretGoal"}},
+		{"section\nlemma hiddenLemma : True := trivial", []string{"hiddenLemma"}},
+		{"section\nlemma«secret» : True := trivial", []string{"secret"}},
+		{"noncomputable section\nopen Finset\nsection Foo", []string{"Foo"}},
+		{"namespace A.B", []string{"A", "B", "A.B"}},
+		{"theorem A.b : True := trivial", []string{"A", "b", "A.b"}},
+		{"theorem Ab.Cd.Inner.«my_secret» : True := trivial", []string{"AbCd", "Inner", "my secret"}},
+		{"theorem «my_secret» : True := trivial", []string{"my_secret"}},
+		{"instance (priority := high) secretInst : Inhabited Nat := ⟨0⟩", []string{"secretInst"}},
+		{"", []string{"target_leaf", "target leaf", "Project", "challenge_leaf", "Subspace"}},
+	} {
+		p := admission.Problem{TargetDecl: "Solution.Project.target_leaf", ChallengeDecl: "Challenge.Subspace.challenge_leaf",
+			PublicSearchTerms: append(tc.private, "open set", "section namespace def", "solution challenge")}
+		for _, q := range tc.private {
+			if publicQuery(p, []byte(tc.source), q) {
+				t.Errorf("private query %q allowed for %q", q, tc.source)
+			}
+		}
+		for _, q := range []string{"cauchy schwarz theorem", "lemma", "open set", "section namespace def", "solution challenge"} {
+			if !publicQuery(p, []byte(tc.source), q) {
+				t.Errorf("public query %q rejected for %q", q, tc.source)
+			}
+		}
 	}
 }
 
@@ -288,7 +329,13 @@ func TestMidproofFinalSlotRaceAndPermanentLock(t *testing.T) {
 	if success != 1 || calls.Load() != 2 || !os.SameFile(before, after) || trace.MaxQueries != 2 || len(trace.Entries) != 2 || trace.Entries[1].QueryID != "q-002" {
 		t.Fatal("concurrent quota overspend or lock replacement")
 	}
+	if after.Size() != 2 {
+		t.Fatal("missing quota high-water mark")
+	}
 	must(t, os.Remove(r.Path("04_proof/citations_trace.json")))
+	if err := FinalizeWinningCitations(r.Dir, "b01", nil, []QueryDisposition{}); !errors.Is(err, ErrInvalid) {
+		t.Fatal("sealed a deleted charged trace", err)
+	}
 	if _, err := client.Lookup(t.Context(), lookupQuery()); err == nil || calls.Load() != 2 {
 		t.Fatal("missing trace reset permanent quota")
 	}
@@ -396,6 +443,7 @@ func TestMidproofFailedAndCrashedCallsStayCharged(t *testing.T) {
 	if trace.MaxQueries != 2 || len(trace.Entries) != 2 || trace.Entries[0].Status != "failed" || trace.Entries[1].Status != "reserved" {
 		t.Fatal("loss of durable charges")
 	}
+	must(t, FinalizeWinningCitations(r.Dir, "b01", nil, nil))
 	must(t, FinalizeWinningCitations(r.Dir, "b01", nil, []QueryDisposition{}))
 	for _, e := range traceFor(t, r).Entries {
 		if e.Disposition != "abandoned" || e.UsedInWinningProof {
@@ -442,6 +490,25 @@ func TestValidateQueryDispositions(t *testing.T) {
 	}
 	if ValidateQueryDispositions(nil, nil) == nil || ValidateQueryDispositions([]string{"q-001", "q-001"}, []QueryDisposition{used, drop}) == nil {
 		t.Fatal("missing disposition array or duplicate delivery accepted")
+	}
+}
+
+func TestFinalizeWinningCitationsWithoutReservation(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	stage := filepath.Join(root, proofDir)
+	must(t, os.Mkdir(stage, 0700))
+	must(t, FinalizeWinningCitations(root, "b01", nil, nil))
+	// Same state as an aborted first lookup after lock creation, before reserve.
+	if mark := readTest(t, filepath.Join(stage, midproofLock)); len(mark) != 0 {
+		t.Fatal("finalization charged a slot")
+	}
+	must(t, FinalizeWinningCitations(root, "b01", nil, []QueryDisposition{}))
+	if err := FinalizeWinningCitations(root, "b01", nil, []QueryDisposition{{QueryID: "q-001", Disposition: "discarded", DiscardReason: "unused"}}); !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted a disposition without a trace", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stage, traceName)); !os.IsNotExist(err) {
+		t.Fatal("unexpected trace without reservations", err)
 	}
 }
 

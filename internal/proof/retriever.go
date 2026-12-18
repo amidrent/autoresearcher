@@ -205,10 +205,19 @@ func (r Retriever) client(root *PinnedDir) (novelty.MidproofClient, error) {
 }
 
 var (
-	queryChars   = regexp.MustCompile(`^[\pL\pM\pN_.' (){},:\[\]→↔∀∃×=+*?≤≥<>≠∧∨¬∈∉⊆∣^/|√-]+$`)
-	queryWords   = regexp.MustCompile(`[\pL\pM\pN_']+(?:\.[\pL\pM\pN_']+)*`)
-	leanDeclName = regexp.MustCompile(`\b(?:theorem|lemma|def|abbrev|opaque|axiom|constant|instance|inductive|structure|class(?:\s+inductive)?|namespace|section)\s+([\pL_][\pL\pM\pN_']*(?:\.[\pL_][\pL\pM\pN_']*)*)`)
-	quotedName   = regexp.MustCompile(`«[^»\n]*»`)
+	queryChars = regexp.MustCompile(`^[\pL\pM\pN_.' (){},:\[\]→↔∀∃×=+*?≤≥<>≠∧∨¬∈∉⊆∣^/|√-]+$`)
+	queryWords = regexp.MustCompile(`[\pL\pM\pN_']+(?:\.[\pL\pM\pN_']+)*`)
+	// Never consume the next command as the label of an anonymous section.
+	leanDeclName = regexp.MustCompile(`\b(?:section[ \t]+|` +
+		`instance\s*\(\s*priority\s*:=[^)]*\)\s*|` +
+		`(?:theorem|lemma|def|abbrev|opaque|axiom|constant|instance|inductive|structure|class(?:\s+inductive)?|namespace)\s+)` +
+		`([\pL_][\pL\pM\pN_']*(?:\.[\pL_][\pL\pM\pN_']*)*)`)
+	quotedName   = regexp.MustCompile(`\.?«[^»\n]*»`)
+	leanKeywords = strings.Fields(`
+		theorem lemma def abbrev opaque axiom constant instance inductive structure class
+		namespace section end open variable universe import private protected public noncomputable
+		unsafe partial where nonrec example include omit export setoption mutual deriving
+	`)
 	// Deliberately small supplement to the signed public search terms and
 	// Stage 2 Mathlib vocabulary. Unknown words require a new public intake.
 	mathWords = strings.Fields(`
@@ -225,28 +234,57 @@ func compactTerm(s string) string {
 	return strings.ToLower(strings.Join(ftsWord.FindAllString(s, -1), ""))
 }
 
+// Keep quoted identifiers as single tokens through the static lexer, even
+// when adjacent to a keyword (lemma«x») or a qualifier (A.«x»).
+func unquoteLeanName(s string) string {
+	if strings.HasPrefix(s, ".") {
+		return "._" + compactTerm(s)
+	}
+	return " _" + compactTerm(s)
+}
+
+// Check each component and cumulative prefix, including the full name.
+// Standard container roots alone are not private identifiers.
+func leaksDeclName(name string, namespace bool, matches func(string) bool) bool {
+	var prefix strings.Builder
+	for name != "" {
+		part, rest, more := strings.Cut(name, ".")
+		name = rest
+		key := compactTerm(part)
+		container := prefix.Len() == 0 && (namespace || more) && oneOf(part, "_root_", "Challenge", "Solution")
+		prefix.WriteString(key)
+		if container || slices.Contains(leanKeywords, key) {
+			continue
+		}
+		if matches(key) || matches(prefix.String()) {
+			return true
+		}
+	}
+	return false
+}
+
 // Always deny custom names (including unqualified leaves, case changes and
 // split snake/camel spellings) on a non-public problem. This is independent
 // of the permission to send private statements to an authenticated reviewer.
 func leaksPrivateName(p admission.Problem, challenge []byte, query string) bool {
 	joined := compactTerm(query)
 	words := ftsWord.FindAllString(strings.ToLower(query), -1)
-	leaks := func(term string) bool {
-		key := compactTerm(term)
+	matches := func(key string) bool {
 		return key != "" && (slices.Contains(words, key) || key == joined || len(key) >= 4 && strings.Contains(joined, key))
 	}
-	for _, private := range []string{p.RunID, p.ProblemID, p.Title, p.Statement, p.TargetDecl, p.ChallengeDecl} {
-		if leaks(private) {
+	for _, private := range []string{p.RunID, p.ProblemID, p.Title, p.Statement} {
+		if matches(compactTerm(private)) {
 			return true
 		}
 	}
-	// Preserve quoted declaration names before the static lexer masks them.
+	if leaksDeclName(p.TargetDecl, false, matches) || leaksDeclName(p.ChallengeDecl, false, matches) {
+		return true
+	}
 	// Lean comments can themselves be the separator between command and name.
-	source := quotedName.ReplaceAllStringFunc(string(challenge), compactTerm)
+	source := quotedName.ReplaceAllStringFunc(string(challenge), unquoteLeanName)
 	source = verifier.StripLeanCommentsAndStrings(strings.ReplaceAll(source, "/-", " /-"))
 	for _, match := range leanDeclName.FindAllStringSubmatch(source, -1) {
-		name := match[1]
-		if leaks(name) || leaks(name[strings.LastIndexByte(name, '.')+1:]) {
+		if leaksDeclName(match[1], strings.HasPrefix(match[0], "namespace"), matches) {
 			return true
 		}
 	}
@@ -337,8 +375,12 @@ func (l *citationLog) load(limit int) error {
 		return ErrInvalid
 	}
 	raw, err := l.stage.ReadFile(traceName, 1<<20)
-	if errors.Is(err, fs.ErrNotExist) && len(mark) == 0 && limit > 0 {
-		l.trace = CitationsTrace{SchemaVersion: CitationsTraceSchema, MaxQueries: limit}
+	if errors.Is(err, fs.ErrNotExist) && len(mark) == 0 {
+		// Lock creation alone is not a reservation. Only a lookup needs a
+		// new trace; finalization (limit == 0) leaves it absent.
+		if limit > 0 {
+			l.trace = CitationsTrace{SchemaVersion: CitationsTraceSchema, MaxQueries: limit}
+		}
 		return nil
 	}
 	if err != nil || Decode(raw, &l.trace) != nil {
@@ -434,6 +476,12 @@ func (r Retriever) Lookup(ctx context.Context, q MidproofQuery) (RetrievedRefs, 
 		return RetrievedRefs{}, err
 	}
 	if err := r.authorize(root, q.Query); err != nil {
+		return RetrievedRefs{}, err
+	}
+	if err := token.check(stage); err != nil {
+		return RetrievedRefs{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return RetrievedRefs{}, err
 	}
 	log, err := openCitations(ctx, stage, r.MaxQueries)
@@ -553,14 +601,6 @@ func FinalizeWinningCitations(runRoot, winner string, vaultBranches []string, di
 	if err := activeStage(stage); err != nil {
 		return err
 	}
-	if _, err := stage.root.Lstat(traceName); errors.Is(err, fs.ErrNotExist) {
-		if len(dispositions) != 0 {
-			return ErrInvalid
-		}
-		if _, err := stage.root.Lstat(midproofLock); errors.Is(err, fs.ErrNotExist) {
-			return nil // no lookups, no trace to seal
-		}
-	}
 	log, err := openCitations(context.Background(), stage, 0)
 	if err != nil {
 		return err
@@ -572,8 +612,15 @@ func FinalizeWinningCitations(runRoot, winner string, vaultBranches []string, di
 			delivered = append(delivered, e.QueryID)
 		}
 	}
+	// Appending empty per-turn arrays to a nil aggregate leaves it nil.
+	if len(delivered) == 0 && dispositions == nil {
+		dispositions = []QueryDisposition{}
+	}
 	if err := ValidateQueryDispositions(delivered, dispositions); err != nil {
 		return err
+	}
+	if len(log.trace.Entries) == 0 {
+		return nil // no reservations, no trace to seal
 	}
 	byID := map[string]QueryDisposition{}
 	for _, q := range dispositions {
