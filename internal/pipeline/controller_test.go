@@ -18,6 +18,7 @@ import (
 	"autoresearcher/internal/admission"
 	"autoresearcher/internal/admission/testdata/runfixture"
 	"autoresearcher/internal/novelty/testdata/testkeys"
+	"autoresearcher/internal/proof"
 	"autoresearcher/internal/v6/verifier"
 )
 
@@ -65,9 +66,29 @@ func expectStop(t *testing.T, r *runfixture.Run, meta RunMeta, err error) GuardS
 		t.Fatalf("incorrect guard result: %+v, %v", meta, err)
 	}
 	dead(t, r)
-	checkedProof(t, r)
+	checkTestProvenance(t, r, want)
 	assertAbsent(t, r.Path(auditPath))
 	return artifact[GuardState](t, r, guardPath)
+}
+
+func checkTestProvenance(t *testing.T, r *runfixture.Run, status string) {
+	t.Helper()
+	p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+	must(t, err)
+	if p.Authoritative || p.Status != status || p.RunID != r.P.RunID {
+		t.Fatal("invalid test authority", p)
+	}
+	runCheck(t, r, 5, 4, "")
+	if status == proved {
+		root, err := openDir(r.Dir)
+		must(t, err)
+		defer root.Close()
+		stage := &run{root: root, policyPath: r.K.Config.PolicyPath, meta: artifact[RunMeta](t, r, metaPath)}
+		must(t, stage.intake())
+		must(t, stage.audit())
+	} else {
+		must(t, checkBarrier(load(t, r.Path(barrierPath))))
+	}
 }
 
 func TestPollTicksNeverChargeAndWallKillsGroup(t *testing.T) {
@@ -134,7 +155,7 @@ wait`
 	if g != (GuardState{WavesCompleted: 3, ConsecutiveStallWaves: 1, BestSorryCount: 2}) {
 		t.Fatalf("wrong wave accounting %+v", g)
 	}
-	assertAbsent(t, r.Path(barrierPath))
+	must(t, checkBarrier(load(t, r.Path(barrierPath))))
 	db, err := sql.Open("sqlite", o.TelemetryDB)
 	must(t, err)
 	defer db.Close()
@@ -156,7 +177,7 @@ wait`
 	defer cancel()
 	m, err := ProofRun(ctx, proofOptions(r, cmd))
 	g := expectStop(t, r, m, err)
-	if g.ConsecutiveStallWaves != 1 || g.WavesCompleted != 1 || string(load(t, r.Path(barrierPath))) != "Unresolved dependency.\n" {
+	if g.ConsecutiveStallWaves != 1 || g.WavesCompleted != 1 || !strings.HasSuffix(string(load(t, r.Path(barrierPath))), "\n> Unresolved dependency.\n") {
 		t.Fatal(g)
 	}
 }
@@ -214,7 +235,7 @@ func TestEarlyProofUsesVerifierAndTerminates(t *testing.T) {
 		t.Fatal(m, calls.Load())
 	}
 	dead(t, r)
-	runCheck(t, r, 5, 0, "")
+	checkTestProvenance(t, r, proved)
 	if _, err := ProofRun(ctx, o); err == nil {
 		t.Fatal("reused a finished run")
 	}
@@ -292,7 +313,12 @@ func TestHerdrTransport(t *testing.T) {
 			o.LeanRoot = filepath.Join(t.TempDir(), `Lean "root" ' \ $(printf wrong); end`)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			m, err := ProofRun(ctx, o)
+			// Exercise the legacy goal journal transport in isolation. The live
+			// controller may only invoke the installed Domain A shims.
+			c := testController(t, r)
+			c.limit = time.Minute
+			c.opts.LeanRoot = o.LeanRoot
+			m, err := executeJournalFixture(ctx, c, o)
 			if !errors.Is(err, ErrGuardStop) || m.Status != barrier || m.WavesUsed != 1 {
 				t.Fatal(m, err)
 			}

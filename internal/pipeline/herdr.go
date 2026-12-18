@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json/jsontext"
@@ -10,86 +11,359 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 
-	"autoresearcher/internal/v6/verifier"
+	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/proof"
 )
 
-type herdr struct {
-	hc, name string
-	baseline int
-	session  *piSession
-	exit     chan struct{}
+var tabName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+type runnerRequest struct {
+	Schema          string            `json:"schema_version"`
+	ControllerTabID string            `json:"controller_tab_id"`
+	RunID           string            `json:"run_id"`
+	Role            string            `json:"role"`
+	Family          string            `json:"family"`
+	Model           string            `json:"model"`
+	Task            string            `json:"task"`
+	Evidence        map[string][]byte `json:"evidence_files"`
+	RWDir           string            `json:"rw_dir"`
+	ToolSocket      string            `json:"tool_socket"`
+	TimeoutSec      int               `json:"timeout_sec"`
 }
 
-func spaceCommand(home string) (string, error) {
-	path, err := exec.LookPath("hc-space")
-	if err == nil {
-		return path, nil
-	}
-	fallback := filepath.Join(home, ".local", "bin", "hc-space")
-	st, statErr := os.Lstat(fallback)
-	if statErr != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
-		return "", err
-	}
-	return fallback, nil
+type runnerResponse struct {
+	Schema          string         `json:"schema_version"`
+	ControllerTabID string         `json:"controller_tab_id"`
+	Role            string         `json:"role"`
+	Family          string         `json:"family"`
+	Model           string         `json:"model"`
+	SessionID       string         `json:"session_id"`
+	Status          string         `json:"status"`
+	Structured      jsontext.Value `json:"structured_json"`
+	Summary         string         `json:"summary_md"`
+	ChangedFiles    []string       `json:"changed_files"`
+	ElapsedMS       int64          `json:"elapsed_ms"`
 }
 
-func herdrWorker(ctx context.Context, r *run, o verifier.Options) (worker, error) {
-	goal, err := goalCommand(r, o)
-	if err != nil {
-		return worker{}, err
+type runnerOutput struct{ buf bytes.Buffer }
+
+func (w *runnerOutput) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > 16<<20 {
+		return 0, errors.New("oversized proof runner response")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return worker{}, err
-	}
-	space, err := spaceCommand(home)
-	if err != nil {
-		return worker{}, err
-	}
-	hc, err := exec.LookPath("hc")
-	if err != nil {
-		return worker{}, err
-	}
-	session, err := snapshotSessions(filepath.Join(home, ".pi", "agent", "sessions"), r.root.Name())
-	if err != nil {
-		return worker{}, err
-	}
-	h := &herdr{hc: hc, name: "ar-proof-" + strings.ToLower(rand.Text())[:16], session: session, exit: make(chan struct{})}
-	w := worker{completed: h.completed, exited: h.exit, stop: sync.OnceValue(h.stop)}
-	if err := h.launch(ctx, space, r, goal); err != nil {
-		return worker{}, errors.Join(err, w.stop())
-	}
-	return w, nil
+	return w.buf.Write(p)
 }
 
-// A template prepends its own instructions to a launch task. Only a separate
-// send after startup delivers '/' at byte zero to Pi's command dispatcher.
-func (h *herdr) launch(ctx context.Context, space string, r *run, goal string) error {
-	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, space, "Autoresearcher", "--bg", "--name", h.name, "--cwd", r.root.Name(), r.problem.WorkerTemplate())
-	if err := cmd.Run(); err != nil {
-		return errors.New("cannot launch Herdr proof worker")
-	}
-	if err := exec.CommandContext(ctx, h.hc, "wait", "--timeout", "150", h.name).Run(); err != nil {
-		return errors.New("Herdr proof worker startup failed")
-	}
-	t, err := h.get(ctx)
-	if err != nil || t.gone() || (t.Status.State != "idle" && t.Status.State != "done") {
-		return errors.New("Herdr proof worker not ready")
-	}
-	h.baseline = *t.Turn
-	if err := exec.CommandContext(ctx, h.hc, "send", h.name, goal).Run(); err != nil {
-		return errors.New("cannot deliver standalone proof goal")
+func privateRunnerDirs(trust, dir string) error {
+	for _, path := range []string{trust, dir} {
+		st, err := os.Lstat(path)
+		if err != nil || st.Mode() != os.ModeDir|0700 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+			return proof.ErrUnsafePath
+		}
 	}
 	return nil
 }
 
+func proofShim(trust string, req runnerRequest) (*os.File, error) {
+	if !slices.Contains([]string{"formalizer", "strategist", "simplify-finder", "simplify-editor"}, req.Role) || req.Family != "openai" && req.Family != "google" {
+		return nil, proof.ErrInvalid
+	}
+	dir := filepath.Join(trust, "runners")
+	pin, err := proof.PinDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer pin.Close()
+	if err := privateRunnerDirs(trust, dir); err != nil {
+		return nil, err
+	}
+	root, err := openDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return req.openShim(root, pin)
+}
+
+func (req runnerRequest) openShim(root *os.Root, pin *proof.PinnedDir) (*os.File, error) {
+	f, err := openRegular(root, "proof-"+req.Role+"-"+req.Family)
+	if err != nil {
+		return nil, errors.New("missing proof runner; run trust-init")
+	}
+	st, err := f.Stat()
+	if err != nil || st.Mode() != 0700 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || pin.Verify() != nil {
+		f.Close()
+		return nil, proof.ErrUnsafePath
+	}
+	return f, nil
+}
+
+func invokeProofShim(ctx context.Context, trust string, req runnerRequest) ([]byte, error) {
+	shim, err := proofShim(trust, req)
+	if err != nil {
+		return nil, err
+	}
+	defer shim.Close()
+	raw, err := novelty.Canonical(req)
+	if err != nil || len(raw) > 64<<20 {
+		return nil, proof.ErrInvalid
+	}
+	var out runnerOutput
+	cmd := exec.CommandContext(ctx, "/proc/self/fd/3")
+	cmd.ExtraFiles = []*os.File{shim}
+	cmd.Dir = trust
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "HOME=" + os.Getenv("HOME")}
+	cmd.Stdin, cmd.Stdout = bytes.NewReader(raw), &out
+	// The installed runner retires the sandboxed Herdr terminal in finally.
+	// Run waits for this exit; cancellation is never permission to harvest.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 30 * time.Second
+	if err := cmd.Run(); err != nil {
+		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 3 {
+			return nil, context.DeadlineExceeded
+		}
+		return nil, fmt.Errorf("proof transport failed: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return req.response(out.buf.Bytes())
+}
+
+func (req runnerRequest) matches(resp runnerResponse) bool {
+	return resp.Schema == "ar.proof_runner_resp.v1" && resp.Status == "ok" && resp.ControllerTabID == req.ControllerTabID && resp.Family == req.Family && resp.Role == req.Role && resp.Model == req.Model && resp.SessionID != "" && resp.ElapsedMS >= 0 && resp.Structured.Kind() == '{'
+}
+
+func (req runnerRequest) response(raw []byte) ([]byte, error) {
+	var resp runnerResponse
+	if novelty.Decode(raw, &resp) != nil || !req.matches(resp) || req.RWDir == "" && len(resp.ChangedFiles) > 0 {
+		return nil, proof.ErrInvalid
+	}
+	for _, path := range resp.ChangedFiles {
+		if !filepath.IsLocal(path) || filepath.Clean(path) != path || !strings.HasPrefix(path, "Solution/") || !strings.HasSuffix(path, ".lean") {
+			return nil, proof.ErrUnsafePath
+		}
+	}
+	return resp.Structured, nil
+}
+
+// Never enumerate the workspace or signal a process group inferred from a
+// PID file. Only the controller-assigned, signed tab identity is eligible.
+func (e *proofEngine) retireTab(id string) error {
+	if !tabName.MatchString(id) {
+		return proof.ErrInvalid
+	}
+	if e.tools.retire != nil {
+		return e.tools.retire(id)
+	}
+	hc, err := exec.LookPath("hc")
+	if err != nil {
+		return err
+	}
+	h := herdr{hc: hc, name: id}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	t, err := h.get(ctx)
+	if err != nil || t.gone() {
+		return err
+	}
+	if err := h.stop(); err != nil {
+		return err
+	}
+	for ctx.Err() == nil {
+		t, err = h.get(ctx)
+		if err != nil || t.gone() {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return errors.New("Herdr tab retirement not confirmed")
+}
+
+func (e *proofEngine) bindRequest(ctx context.Context, req *runnerRequest) error {
+	if err := e.recheck(ctx); err != nil {
+		return err
+	}
+	req.Schema, req.RunID = "ar.proof_runner_req.v1", e.problem.RunID
+	switch req.Family {
+	case "openai":
+		req.Model = "gpt-6.3-astra"
+	case "google":
+		req.Model = "gemini-4-neon"
+	default:
+		return proof.ErrInvalid
+	}
+	if !slices.Contains(e.families, req.Family) {
+		return errors.New("unenrolled proof runner")
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return errors.New("proof runner requires a deadline")
+	}
+	req.TimeoutSec = min(14400, int((time.Until(deadline)+time.Second-1)/time.Second))
+	if req.TimeoutSec < 1 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (e *proofEngine) callRunner(ctx context.Context, req runnerRequest) ([]byte, error) {
+	if err := e.bindRequest(ctx, &req); err != nil {
+		return nil, err
+	}
+	// The simplifier has already enrolled its own simplify_launch record.
+	polish := req.Role == "simplify-finder" || req.Role == "simplify-editor"
+	if !polish {
+		req.ControllerTabID = "ar-proof-" + strings.ToLower(rand.Text())[:20]
+	}
+	event := proof.RunLedgerEntry{Event: "worker_launched", Family: req.Family, Role: req.Role, Epoch: e.guard.WavesCompleted, ControllerTabID: req.ControllerTabID}
+	if !polish {
+		if err := e.appendEvent(event); err != nil {
+			return nil, err
+		}
+	}
+	return e.dispatchRole(ctx, req, event, polish)
+}
+
+func (e *proofEngine) dispatchRole(ctx context.Context, req runnerRequest, event proof.RunLedgerEntry, polish bool) ([]byte, error) {
+	var raw []byte
+	var err error
+	if e.tools.actor != nil {
+		raw, err = e.tools.actor(ctx, req)
+	} else {
+		raw, err = invokeProofShim(ctx, e.auth.TrustDir, req)
+		if err != nil {
+			if check := e.retireTab(req.ControllerTabID); check != nil {
+				return nil, fmt.Errorf("cannot confirm runner retirement: %w", check)
+			}
+		}
+	}
+	if !polish {
+		event.Event = "worker_retired"
+		if logErr := e.appendEvent(event); logErr != nil {
+			return nil, logErr
+		}
+	}
+	if len(raw) > 16<<20 {
+		return nil, proof.ErrInvalid
+	}
+	return raw, errors.Join(err, ctx.Err())
+}
+
+// Simplify owns the reservation, pass limits, and disposable passN/Solution
+// inode. Temporarily expose that same inode under the proxy's sole permitted
+// scratch path; never expose the authoritative generation for writing.
+func (e *proofEngine) simplifyTurn(ctx context.Context, t proof.SimplifyTurn) (out []byte, err error) {
+	if t.Pass < 1 || t.Pass > 2 || t.RunID != e.problem.RunID || !tabName.MatchString(t.ControllerTabID) {
+		return nil, proof.ErrInvalid
+	}
+	work := filepath.Join(e.root.Name(), proofDir, ".simplify_work")
+	d, err := proof.PinDir(work)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	root, err := openDir(work)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if _, err := root.Lstat("Solution"); !errors.Is(err, os.ErrNotExist) {
+		return nil, proof.ErrUnsafePath
+	}
+	req := runnerRequest{Role: t.Role, Family: t.Family, ControllerTabID: t.ControllerTabID, Evidence: t.EvidenceFiles, Task: fmt.Sprintf("Follow skills/proof-simplify/SKILL.md for %s, pass %d. Frozen target: %s. Return the skill's exact JSON as structured_json.", t.Role, t.Pass, t.TargetDecl)}
+	park, err := stagePolish(root, d, t, &req)
+	if err != nil {
+		return nil, err
+	}
+	pin, err := proof.PinDir(filepath.Join(work, "Solution"))
+	if err != nil {
+		return nil, err
+	}
+	defer pin.Close()
+	defer func() {
+		if _, statErr := root.Lstat(park); !errors.Is(statErr, os.ErrNotExist) || pin.Verify() != nil || d.Verify() != nil {
+			err = proof.ErrUnsafePath
+			return
+		}
+		err = errors.Join(err, root.Rename("Solution", park))
+		if t.Solution != nil {
+			err = errors.Join(err, t.Solution.Verify())
+		}
+	}()
+	screen := proof.HelperScreenOptions{RunRoot: e.root.Name(), BranchID: "b01", SolutionPath: ".simplify_work/Solution", TargetDecl: t.TargetDecl, Falsifier: e.falsifier}
+	out, err = e.withProxy(ctx, req, screen)
+	if err == nil && t.Solution != nil {
+		// Also screen an editor that never used its interactive socket.
+		// These trial records go to .simplify_work, not the sealed logs.
+		_, err = proof.ScreenFileHelpersBeforeElaboration(ctx, screen)
+	}
+	return out, err
+}
+
+func stagePolish(root *os.Root, d *proof.PinnedDir, t proof.SimplifyTurn, req *runnerRequest) (string, error) {
+	switch t.Role {
+	case "simplify-finder":
+		if t.Solution != nil || t.RWDir != "" {
+			return "", proof.ErrUnsafePath
+		}
+		for name, data := range t.EvidenceFiles {
+			if strings.HasPrefix(name, "Solution/") {
+				if err := d.WriteAtomic(name, data); err != nil {
+					return "", err
+				}
+			}
+		}
+		return fmt.Sprintf("finder%d", t.Pass), nil
+	case "simplify-editor":
+		raw, err := novelty.Canonical(t.Findings)
+		if err != nil {
+			return "", err
+		}
+		req.Task += " Apply only the checked recommendations in findings.json."
+		req.Evidence["findings.json"] = raw
+		req.RWDir = filepath.Join(root.Name(), "Solution")
+		return parkEditor(root, t)
+	default:
+		return "", proof.ErrInvalid
+	}
+}
+
+func parkEditor(root *os.Root, t proof.SimplifyTurn) (string, error) {
+	park := fmt.Sprintf("pass%d/Solution", t.Pass)
+	if t.Solution == nil || t.RWDir != filepath.Join(root.Name(), park) {
+		return "", proof.ErrUnsafePath
+	}
+	fd, err := t.Solution.BindFile()
+	if err != nil {
+		return "", err
+	}
+	defer fd.Close()
+	before, err := fd.Stat()
+	if err != nil {
+		return "", err
+	}
+	if err := root.Rename(park, "Solution"); err != nil {
+		return "", err
+	}
+	if st, err := root.Lstat("Solution"); err != nil || !os.SameFile(before, st) {
+		return "", proof.ErrUnsafePath
+	}
+	return park, nil
+}
+
+// The only direct hc operations left in production are authenticated
+// retirement and liveness checks. Launch belongs to ar-proof-runner.py.
+type herdr struct{ hc, name string }
+
 type terminal struct {
+	Name   string `json:"name"`
 	State  string `json:"state"`
 	Turn   *int   `json:"turn"`
 	Status struct {
@@ -104,17 +378,6 @@ func (t terminal) gone() bool {
 	return t.State == "finished" || t.State == "exited" || t.State == "" && t.Error.Kind == "not_found"
 }
 
-func (t terminal) settled(baseline int) bool {
-	if t.gone() {
-		return true
-	}
-	switch t.Status.State {
-	case "idle", "done", "error":
-		return *t.Turn > baseline
-	}
-	return false
-}
-
 func (h *herdr) get(ctx context.Context) (terminal, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -124,30 +387,10 @@ func (h *herdr) get(ctx context.Context) (terminal, error) {
 	if json.Unmarshal(data, &t, jsontext.AllowDuplicateNames(false)) != nil {
 		return terminal{}, errors.New("invalid Herdr terminal status")
 	}
-	if !t.gone() && (err != nil || t.State != "live" || t.Turn == nil || *t.Turn < 0) {
+	if t.Name != "" && t.Name != h.name || !t.gone() && (err != nil || t.State != "live" || t.Turn == nil || *t.Turn < 0) {
 		return terminal{}, errors.New("cannot confirm Herdr terminal status")
 	}
 	return t, nil
-}
-
-// OSC 7501 stays working for the entire goal, including all rotations. Turn
-// changes can confirm settlement, but only Pi's journal can charge a wave.
-func (h *herdr) completed(ctx context.Context) (int, error) {
-	t, err := h.get(ctx)
-	if err != nil {
-		return 0, err
-	}
-	if err := h.session.poll(); err != nil {
-		return 0, err
-	}
-	if t.settled(h.baseline) || h.session.terminal {
-		select {
-		case <-h.exit:
-		default:
-			close(h.exit)
-		}
-	}
-	return h.session.waves, nil
 }
 
 func (h *herdr) stop() error {

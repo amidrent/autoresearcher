@@ -1,0 +1,610 @@
+package pipeline
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"autoresearcher/internal/admission"
+	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/paper"
+	"autoresearcher/internal/proof"
+	"autoresearcher/internal/v6/verifier"
+)
+
+const (
+	fastPass  = "fast_pass"
+	portfolio = "blueprint_portfolio"
+	maxDepth  = 3
+)
+
+// A missing attempt is not a zero-sorry attempt. In particular, a branch
+// can make progress without ever beating the global leader.
+type branch struct {
+	plan                                  proof.BlueprintBranch
+	best, current, stalled, credit, score int
+	previousError, pruneReason            string
+	splits                                map[string]int
+	lastSplitEpoch                        int
+	vendored                              map[string]string
+}
+
+func newBranch(id string) *branch {
+	return &branch{plan: proof.BlueprintBranch{BranchID: id}, best: math.MaxInt, current: math.MaxInt, splits: map[string]int{}}
+}
+
+func (b *branch) id() string { return b.plan.BranchID }
+
+var (
+	diagnosticPath     = regexp.MustCompile(`(?:[A-Za-z]:)?[^\s:]*\.lean(?:[:(][0-9]+(?:[:,][0-9]+)?\)?)?:?`)
+	diagnosticPosition = regexp.MustCompile(`(?i)\b(?:line|column|col)\s+[0-9]+\b|\b[0-9]+:[0-9]+:?`)
+	proofSlug          = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+)
+
+func errorSignature(messages []string) string {
+	var parts []string
+	for _, message := range messages {
+		for line := range strings.SplitSeq(message, "\n") {
+			line = diagnosticPath.ReplaceAllString(line, "")
+			line = diagnosticPosition.ReplaceAllString(line, "")
+			if text := strings.Join(strings.Fields(line), " "); text != "" {
+				parts = append(parts, text)
+			}
+		}
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, "\n")
+}
+
+type observation struct {
+	scan      screen
+	messages  []string
+	newCredit int
+}
+
+// Score uses the immediately preceding scan; progress uses the best ever
+// non-empty scan. Regaining an old best does not reset the epoch stall cap.
+func (b *branch) observe(o observation) bool {
+	cur := math.MaxInt
+	if o.scan.fingerprint != "" && len(o.scan.forbidden) == 0 {
+		cur = o.scan.sorry
+	}
+	progress := cur < b.best || o.newCredit > 0
+	delta := 0
+	if b.current != math.MaxInt && cur < b.current {
+		delta = b.current - cur
+	}
+	sig := errorSignature(o.messages)
+	div := 0
+	if sig != "" && b.previousError != "" && sig != b.previousError {
+		div = 1
+	}
+	if cur >= b.current && o.newCredit == 0 {
+		b.stalled++
+	} else {
+		b.stalled = 0
+	}
+	if b.pruneReason == "" {
+		switch {
+		case b.stalled >= 2:
+			b.pruneReason = "stalled_checks"
+		case b.stalled > 0 && sig != "" && sig == b.previousError:
+			b.pruneReason = "repeated_error"
+		}
+	}
+	b.score = 4*delta + 6*o.newCredit + 2*div - 3*b.stalled
+	b.credit += o.newCredit
+	b.best, b.current, b.previousError = min(b.best, cur), cur, sig
+	return progress
+}
+
+func rankBranches(a, b *branch) int {
+	return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(a.current, b.current), cmp.Compare(b.credit, a.credit), strings.Compare(a.id(), b.id()))
+}
+
+// Only Domain 0 allocates branch subtrees. The Strategist can select a live
+// branch or the next available slots, never resurrect a retired subtree.
+type scheduler struct {
+	capacity, allocated int
+	active              map[string]*branch
+}
+
+func newScheduler(mode string) scheduler {
+	capacity := 2
+	if mode == admission.Moonshot {
+		capacity = 3
+	}
+	return scheduler{capacity: capacity, active: map[string]*branch{}}
+}
+
+func (s *scheduler) ranked() []*branch {
+	out := slices.Collect(maps.Values(s.active))
+	slices.SortFunc(out, rankBranches)
+	return out
+}
+
+func (s *scheduler) slots() []string {
+	limit := s.capacity
+	if len(s.active) == 0 && s.allocated > 0 {
+		limit = 1
+	}
+	var ids []string
+	for i := 1; i <= limit && s.allocated+i <= 99; i++ {
+		ids = append(ids, fmt.Sprintf("b%02d", s.allocated+i))
+	}
+	return ids
+}
+
+func (s *scheduler) checkAllocation(branches []proof.BlueprintBranch) error {
+	if len(branches) == 0 || len(branches) > s.capacity {
+		return errors.New("invalid active branch count")
+	}
+	var fresh []string
+	for _, p := range branches {
+		if s.active[p.BranchID] == nil {
+			fresh = append(fresh, p.BranchID)
+		}
+	}
+	slices.Sort(fresh)
+	allowed := s.slots()
+	if len(fresh) > len(allowed) || !slices.Equal(fresh, allowed[:len(fresh)]) {
+		return errors.New("unallocated or retired branch")
+	}
+	return nil
+}
+
+// Give the best remaining branch twice the turn allowance when there is
+// competition. Divide the remaining wall across still available epochs.
+func (s *scheduler) allowance(id string, remaining time.Duration, epochs int) time.Duration {
+	share := remaining / time.Duration(max(1, epochs))
+	if len(s.active) > 1 && s.ranked()[0].id() != id {
+		share /= 2
+	}
+	return share
+}
+
+// This is the only route to checkpoint elaboration and Vault harvesting.
+// Parallel workers may settle in any order; even simultaneous winners and
+// duplicate candidates have a deterministic first claimant.
+func adjudicate(branches []*branch, visit func(*branch) error) error {
+	ordered := slices.Clone(branches)
+	slices.SortFunc(ordered, func(a, b *branch) int { return strings.Compare(a.id(), b.id()) })
+	for _, b := range ordered {
+		if err := visit(b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func nodeByID(nodes []proof.BlueprintNode, id string) (proof.BlueprintNode, bool) {
+	for _, n := range nodes {
+		if n.NodeID == id {
+			return n, true
+		}
+	}
+	return proof.BlueprintNode{}, false
+}
+
+func byBranch(branches []proof.BlueprintBranch) map[string]proof.BlueprintBranch {
+	out := make(map[string]proof.BlueprintBranch, len(branches))
+	for _, b := range branches {
+		out[b.BranchID] = b
+	}
+	return out
+}
+
+// Exclude prose, solver metadata, ordering of independent nodes and revision
+// counters. A hash of those would let a cosmetic edit acknowledge a pivot.
+func planNodesSHA256(b proof.BlueprintBranch) string {
+	type executable struct {
+		Statement, Tactic, Parent string
+		Deps                      []string
+	}
+	nodes := map[string]executable{}
+	for _, n := range b.Nodes {
+		nodes[n.NodeID] = executable{strings.TrimSpace(n.LeanStatement), strings.TrimSpace(n.TacticFamily), n.ParentNodeID, n.Deps}
+	}
+	raw, _ := novelty.Canonical(nodes)
+	return digest(raw)
+}
+
+func checkBinding(h proof.HintPlanBinding, before, after map[string]proof.BlueprintBranch) error {
+	old, existed := before[h.BranchID]
+	next, ok := after[h.BranchID]
+	if !ok {
+		return errors.New("binding names inactive branch")
+	}
+	for _, id := range h.NodeIDs {
+		_, was := nodeByID(old.Nodes, id)
+		if _, now := nodeByID(next.Nodes, id); !now && !(was && h.Action == "pivot_branch") {
+			return errors.New("unbound hint node")
+		}
+	}
+	switch h.Action {
+	case "pivot_branch":
+		changedSet := !maps.EqualFunc(before, after, func(_, _ proof.BlueprintBranch) bool { return true })
+		if !existed || !changedSet && planNodesSHA256(old) == planNodesSHA256(next) {
+			return errors.New("pivot_no_structural_change")
+		}
+	case "spawn_branch":
+		if existed {
+			return errors.New("spawn_existing_branch")
+		}
+	case "augment_constraints":
+		for _, n := range next.Nodes {
+			if len(h.NodeIDs) > 0 && !slices.Contains(h.NodeIDs, n.NodeID) {
+				continue
+			}
+			prior, found := nodeByID(old.Nodes, n.NodeID)
+			if !found || addedPremise(prior, n) {
+				return nil
+			}
+		}
+		return errors.New("augment_no_new_constraint")
+	default:
+		return proof.ErrInvalid
+	}
+	return nil
+}
+
+// Solver-only annotations are never assumptions. Accept a premise added
+// to the actual Lean proposition only when the translator can establish it.
+func addedPremise(old, next proof.BlueprintNode) bool {
+	a, err := proof.TranslateSubLemma(old.FalsifySpec)
+	if err != nil {
+		return false
+	}
+	b, err := proof.TranslateSubLemma(next.FalsifySpec)
+	if err != nil || len(b.Assumptions) <= len(a.Assumptions) {
+		return false
+	}
+	b.Assumptions = b.Assumptions[:len(a.Assumptions)]
+	return a.SHA256() == b.SHA256()
+}
+
+func validateHintBindings(previous []proof.BlueprintBranch, p proof.BlueprintPlan, delivered []string) error {
+	before, after := byBranch(previous), byBranch(p.Branches)
+	bound := map[string]bool{}
+	for _, h := range p.HintPlanBindings {
+		if !slices.Contains(delivered, h.HintID) || !slices.Contains(p.AcknowledgedHintIDs, h.HintID) {
+			return errors.New("undelivered hint binding")
+		}
+		if err := checkBinding(h, before, after); err != nil {
+			return err
+		}
+		bound[h.HintID] = true
+	}
+	for _, id := range p.AcknowledgedHintIDs {
+		if !bound[id] {
+			return errors.New("hint ACK without executable binding")
+		}
+	}
+	return nil
+}
+
+// Namespace model IDs for graph/log identity, never for filenames. Branches
+// may independently propose the same slug and eventually share one module.
+func nodeID(branchID, id string) string { return branchID + ":" + id }
+
+func plannedCheck(id string, n proof.BlueprintNode) proof.SubLemmaCheckSpec {
+	spec := n.FalsifySpec
+	spec.NodeID = nodeID(id, n.NodeID)
+	return spec
+}
+
+func (b *branch) checkRevision(n proof.BlueprintNode) error {
+	if !proofSlug.MatchString(n.NodeID) || n.NodeID == "target" || n.Depth < 1 || n.Depth > maxDepth || strings.TrimSpace(n.TacticFamily) == "" {
+		return proof.ErrInvalid
+	}
+	old, exists := nodeByID(b.plan.Nodes, n.NodeID)
+	if !exists {
+		if n.Depth != 1 || n.ParentNodeID != "" && n.ParentNodeID != "target" {
+			return errors.New("recursive children require split_sorry")
+		}
+		return nil
+	}
+	if old.Depth != n.Depth || old.ParentNodeID != n.ParentNodeID || n.NodeRevision < old.NodeRevision || old.LeanStatement != n.LeanStatement && n.NodeRevision == old.NodeRevision {
+		return errors.New("stale or reparented blueprint revision")
+	}
+	return nil
+}
+
+func splitPlan(b *branch, parent string, children []proof.BlueprintNode) (proof.BlueprintBranch, error) {
+	prior, found := nodeByID(b.plan.Nodes, parent)
+	if !found && parent != "target" || prior.Depth >= maxDepth || b.splits[parent] >= 2 || len(children) < 2 || len(children) > 4 {
+		return proof.BlueprintBranch{}, errors.New("invalid recursive split")
+	}
+	next := b.plan
+	next.Nodes = slices.Clone(next.Nodes)
+	for _, n := range children {
+		if _, exists := nodeByID(next.Nodes, n.NodeID); exists || !proofSlug.MatchString(n.NodeID) || n.NodeID == "target" || n.ParentNodeID != parent || n.Depth != prior.Depth+1 || strings.TrimSpace(n.TacticFamily) == "" {
+			return proof.BlueprintBranch{}, errors.New("invalid recursive child")
+		}
+		next.Nodes = append(next.Nodes, n)
+		prior.Deps = append(slices.Clone(prior.Deps), n.NodeID)
+	}
+	for i, n := range next.Nodes {
+		if n.NodeID == parent {
+			next.Nodes[i] = prior
+		}
+	}
+	return next, nil
+}
+
+func timestamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+
+func (e *proofEngine) newGraph() proof.ProofGraph {
+	goal := e.problem.ChallengeDecl
+	if goal == "" {
+		goal = e.problem.TargetDecl
+	}
+	statement := strings.TrimSpace(string(e.challenge))
+	decls, _ := paper.SolutionDeclarations(map[string][]byte{"Solution/Challenge.lean": e.challenge})
+	for _, d := range decls {
+		if d.Name == goal || d.Name == "Challenge."+goal {
+			statement = strings.TrimSpace(strings.Join(strings.Split(string(e.challenge), "\n")[d.LineStart-1:d.LineEnd], "\n"))
+			if _, body, ok := strings.Cut(statement, ":="); ok && d.Kind == "def" {
+				statement = strings.TrimSpace(body)
+			}
+			break
+		}
+	}
+	root := proof.ProofNode{LeanNode: proof.LeanNode{ID: "target", Name: e.problem.TargetDecl, Kind: "theorem", Deps: []string{}}, NodeRevision: 1, LeanStatementSHA256: digest([]byte(statement)), Status: "proposed", Critical: true, UpdatedUTC: timestamp()}
+	return proof.ProofGraph{SchemaVersion: proof.ProofGraphSchema, Phase: e.mode, Nodes: []proof.ProofNode{root}}
+}
+
+func graphNode(g *proof.ProofGraph, id string) *proof.ProofNode {
+	for i := range g.Nodes {
+		if g.Nodes[i].ID == id {
+			return &g.Nodes[i]
+		}
+	}
+	return nil
+}
+
+func setNode(g *proof.ProofGraph, n proof.ProofNode) {
+	if old := graphNode(g, n.ID); old != nil {
+		*old = n
+	} else {
+		g.Nodes = append(g.Nodes, n)
+	}
+}
+
+func (e *proofEngine) checkpoint(event string) error {
+	e.graph.GraphVersion++
+	e.graph.CheckpointEvent = event
+	e.graph.MaxConcurrentLeanProcs = max(e.graph.MaxConcurrentLeanProcs, int(e.peak.Load()))
+	if err := e.graph.Validate(); err != nil {
+		return fmt.Errorf("%s: %w", event, err)
+	}
+	if err := e.writeJSON(graphPath, e.graph); err != nil {
+		return err
+	}
+	if e.tools.published != nil {
+		return e.tools.published(event)
+	}
+	return nil
+}
+
+func plannedNode(b string, n proof.BlueprintNode) proof.ProofNode {
+	deps := make([]string, len(n.Deps))
+	for i, id := range n.Deps {
+		deps[i] = nodeID(b, id)
+	}
+	parent := "target"
+	if n.Depth > 1 {
+		parent = nodeID(b, n.ParentNodeID)
+	}
+	return proof.ProofNode{LeanNode: proof.LeanNode{ID: nodeID(b, n.NodeID), Name: n.NodeID, Kind: "lemma", Deps: deps}, NodeRevision: n.NodeRevision, LeanStatementSHA256: n.FalsifySpec.LeanStatementSHA256,
+		BlueprintID: n.NodeID, ParentNodeID: parent, Depth: n.Depth, BranchID: b, Critical: n.Critical, Status: "proposed", UpdatedUTC: timestamp()}
+}
+
+// A proposed plan is checked as a complete DAG before any ACK or dispatch.
+// Historical attempts survive a pivot, but cannot satisfy new prerequisites.
+func (e *proofEngine) planGraph(plans []proof.BlueprintBranch) (proof.ProofGraph, error) {
+	g := e.graph
+	g.Nodes = slices.Clone(g.Nodes)
+	root := graphNode(&g, "target")
+	root.Deps = nil
+	root.Status, root.UpdatedUTC = "active", timestamp()
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+		if n.BlueprintID != "" && n.Status != "pruned" && n.Status != "falsified" {
+			n.Status = "superseded"
+		}
+	}
+	for _, b := range plans {
+		for _, item := range b.Nodes {
+			if err := checkDependencies(b, item); err != nil {
+				return g, err
+			}
+			n := plannedNode(b.BranchID, item)
+			if old := graphNode(&g, n.ID); old != nil {
+				if n.NodeRevision < old.NodeRevision || n.NodeRevision == old.NodeRevision && n.StatementRef() != old.StatementRef() {
+					return g, errors.New("stale blueprint screen revision")
+				}
+				if old.Status == "pruned" {
+					return g, errors.New("retired blueprint branch")
+				}
+				if n.StatementRef() == old.StatementRef() && old.Status == "falsified" {
+					n.Status, n.ObstructionIDs = old.Status, old.ObstructionIDs
+				}
+			}
+			if n.ParentNodeID == "target" {
+				g.Nodes[0].Deps = append(g.Nodes[0].Deps, n.ID)
+			}
+			setNode(&g, n)
+		}
+	}
+	return g, g.Validate()
+}
+
+func checkDependencies(b proof.BlueprintBranch, n proof.BlueprintNode) error {
+	for _, id := range n.Deps {
+		if _, ok := nodeByID(b.Nodes, id); !ok {
+			return errors.New("unknown blueprint prerequisite")
+		}
+	}
+	if n.Depth > 1 {
+		parent, ok := nodeByID(b.Nodes, n.ParentNodeID)
+		if !ok || !slices.Contains(parent.Deps, n.NodeID) {
+			return errors.New("recursive prerequisite removed from parent")
+		}
+	}
+	return nil
+}
+
+func (e *proofEngine) absorbObstructions() error {
+	events, err := readEvidenceLog[proof.ObstructionEvent](e.root, obstructionPath, "")
+	if err != nil {
+		return err
+	}
+	if len(events) < e.observed {
+		return errors.New("obstruction history regressed")
+	}
+	for _, event := range events[e.observed:] {
+		if err := event.Validate(); err != nil {
+			return err
+		}
+		n := graphNode(&e.graph, event.NodeID)
+		if n == nil {
+			node := proof.ProofNode{LeanNode: proof.LeanNode{ID: event.NodeID, Name: event.NodeID, Kind: "lemma"}, BranchID: event.BranchID, Depth: 1, ParentNodeID: "target"}
+			setNode(&e.graph, node)
+			n = graphNode(&e.graph, event.NodeID)
+		}
+		if e.guard.Status == interrupted && n.BranchID == event.BranchID && (n.NodeRevision > event.NodeRevision || n.StatementRef() == event.StatementRef && slices.Contains(n.ObstructionIDs, event.ObstructionID)) {
+			// A restored checkpoint may already include this event or a
+			// superseding revision. Never attach an old link to the latter.
+			e.observed++
+			continue
+		}
+		if n.BranchID != event.BranchID || n.NodeRevision > event.NodeRevision || n.NodeRevision == event.NodeRevision && n.StatementRef() != event.StatementRef {
+			return errors.New("conflicting obstruction identity")
+		}
+		if n.NodeRevision != event.NodeRevision {
+			n.ObstructionIDs = nil
+		}
+		n.NodeRevision, n.LeanStatementSHA256 = event.NodeRevision, event.LeanStatementSHA256
+		n.UpdatedUTC = timestamp()
+		if !slices.Contains(n.ObstructionIDs, event.ObstructionID) {
+			n.ObstructionIDs = append(n.ObstructionIDs, event.ObstructionID)
+		}
+		if event.Reason == "falsified" {
+			n.Status = "falsified"
+		} else if n.Status != "falsified" {
+			n.Status = "pruned"
+		}
+		unmaterialize(n)
+		e.observed++
+		if err := e.checkpoint("obstruction:" + event.Reason); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func unmaterialize(n *proof.ProofNode) {
+	n.File, n.LiveSourcePath, n.SourceSHA256 = "", "", ""
+	n.Start, n.End, n.SorryCount = 0, 0, 0
+}
+
+// Only one mutable projection may own a Studio file key at a time. Remove
+// it before handing files back to a writer. Vault bytes are immutable.
+func (e *proofEngine) hideBranchSources() {
+	for i := range e.graph.Nodes {
+		n := &e.graph.Nodes[i]
+		if strings.HasPrefix(n.LiveSourcePath, proofDir+"/.branches/") {
+			unmaterialize(n)
+			n.Status = "superseded"
+			n.UpdatedUTC = timestamp()
+		}
+	}
+}
+
+func materialize(d paper.LeanDecl, src []byte, id, branchID, path string) proof.ProofNode {
+	body := strings.Join(strings.Split(string(src), "\n")[d.LineStart-1:d.LineEnd], "\n")
+	sorry, _ := verifier.ScanStaticForbidden(body)
+	return proof.ProofNode{LeanNode: proof.LeanNode{ID: id, Name: d.Name, Kind: d.Kind, File: d.File, Start: d.LineStart, End: d.LineEnd}, LeanDeclID: d.Name, NodeRevision: 1, LeanStatementSHA256: digest([]byte(d.Signature)),
+		BranchID: branchID, LiveSourcePath: path, SourceSHA256: digest(src), Status: "attempted", SorryCount: sorry, UpdatedUTC: timestamp()}
+}
+
+func (e *proofEngine) showAttempt(b *branch, files map[string][]byte) {
+	e.hideBranchSources()
+	decls, err := paper.SolutionDeclarations(files)
+	if err != nil {
+		return // incomplete syntax is not a materialized declaration
+	}
+	ids := map[string]string{}
+	for _, d := range decls {
+		id := "attempt:" + b.id() + ":" + d.SolutionKey()
+		if v := graphNode(&e.graph, "vault:"+d.Name); v != nil {
+			id = v.ID
+		}
+		ids[d.SolutionKey()] = id
+	}
+	for _, d := range decls {
+		id := ids[d.SolutionKey()]
+		if strings.HasPrefix(id, "vault:") {
+			continue
+		}
+		n := materialize(d, files[d.File], id, b.id(), branchDir(b.id())+"/"+d.File)
+		if prior := graphNode(&e.graph, id); prior != nil {
+			n.NodeRevision = prior.NodeRevision
+			if n.LeanStatementSHA256 != prior.LeanStatementSHA256 {
+				n.NodeRevision++
+			}
+		}
+		for _, key := range d.Dependencies {
+			n.Deps = append(n.Deps, ids[key])
+		}
+		setNode(&e.graph, n)
+	}
+}
+
+func (e *proofEngine) showVault(v proof.VaultEntry) error {
+	path := proofDir + "/lemma_vault/" + v.Slug + ".lean"
+	src, err := e.pin.ReadFile(path, maxSource)
+	if err != nil || digest(src) != v.SourceSHA256 {
+		return proof.ErrUnsafePath
+	}
+	file := "Solution/Vault/" + v.Slug + ".lean"
+	decls, err := paper.SolutionDeclarations(map[string][]byte{file: src})
+	if err != nil {
+		return err
+	}
+	for _, d := range decls {
+		if d.Name != v.Decl {
+			continue
+		}
+		n := materialize(d, src, "vault:"+v.Decl, v.BranchID, path)
+		n.Status, n.VaultRef = "verified", v.Slug
+		setNode(&e.graph, n)
+		return nil
+	}
+	return errors.New("missing verified Vault theorem span")
+}
+
+func (e *proofEngine) finalGraph(files map[string][]byte, target string) (proof.ProofGraph, error) {
+	g, err := importGraph(files, target)
+	if err != nil {
+		return g, err
+	}
+	g.GraphVersion, g.CheckpointEvent = e.graph.GraphVersion+1, "proof_verified"
+	g.MaxConcurrentLeanProcs = max(e.graph.MaxConcurrentLeanProcs, int(e.peak.Load()))
+	for _, n := range e.graph.Nodes {
+		unmaterialize(&n)
+		if n.Status != "pruned" && n.Status != "falsified" {
+			n.Status = "superseded"
+			n.UpdatedUTC = timestamp()
+		}
+		g.Nodes = append(g.Nodes, n)
+	}
+	return g, g.Validate()
+}

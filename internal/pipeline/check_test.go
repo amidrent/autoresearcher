@@ -67,7 +67,7 @@ func TestArchiveIsNotAdmission(t *testing.T) {
 	var env novelty.ArchiveEnvelope
 	must(t, novelty.Decode(load(t, valid), &env))
 	pinArchive(t, r, env.Manifest)
-	launch := checkedProof(t, r)
+	launch := checkedArchiveProof(t, r)
 	must(t, launch.freshClearance())
 	// The receipt timestamp now appears to be inside the expired signed TTL.
 	forged := artifact[verifier.Receipt](t, r, auditPath)
@@ -198,28 +198,32 @@ func TestGuardEvidence(t *testing.T) {
 	if stage.proof() == nil {
 		t.Fatal("changed a signed proved run to exhausted")
 	}
-	// Exercise the existing controller's stopped-run contract on a fresh,
-	// independent run, not by overwriting a signed verified generation.
-	r = sample(t)
-	must(t, os.Mkdir(r.Path(proofDir), 0700))
-	m = RunMeta{Status: exhausted, ProverFamily: r.P.ProverFamily, WavesUsed: 1}
-	testkeys.Write(t, r.Path(guardPath), GuardState{WavesCompleted: 1})
-	testkeys.Write(t, r.Path(metaPath), m)
-	stage = checkedProof(t, r)
-	must(t, stage.proof())
-	if stage.audit() == nil {
-		t.Fatal("exhausted proof passed stage 5")
+	// Neither mode can change a sealed generation in place. Exercise each
+	// stopped-run handoff with its own complete signed inventory.
+	for _, mode := range []string{admission.Standard, admission.Moonshot} {
+		r = sample(t)
+		if mode == admission.Moonshot {
+			moonshot(t, r)
+		} else {
+			r.P.BudgetCap.MaxWaves = 1
+			admit(t, r)
+		}
+		stoppedFixture(t, r)
+		stage = checkedProof(t, r)
+		must(t, stage.proof())
+		if stage.audit() == nil {
+			t.Fatal("stopped proof passed stage 5")
+		}
+		original := load(t, r.Path(barrierPath))
+		for _, invalid := range []string{"\t ", "A measured barrier."} {
+			r.Put(t, barrierPath, []byte(invalid))
+			if stage.proof() == nil {
+				t.Fatal("incomplete barrier accepted")
+			}
+		}
+		r.Put(t, barrierPath, original)
+		runCheck(t, r, 5, 5, "")
 	}
-	moonshot(t, r)
-	stage.problem = r.P
-	m.Status, m.WallMinutes = barrier, 1
-	testkeys.Write(t, r.Path(metaPath), m)
-	r.Put(t, barrierPath, []byte("\t "))
-	if stage.proof() == nil {
-		t.Fatal("empty barrier accepted")
-	}
-	r.Put(t, barrierPath, []byte("A measured barrier."))
-	runCheck(t, r, 5, 5, "")
 }
 
 func TestRealReceiptContract(t *testing.T) {

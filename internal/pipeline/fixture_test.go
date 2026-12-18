@@ -77,6 +77,7 @@ func sample(t testing.TB) *runfixture.Run {
 	r.P.ChallengeSHA256 = runfixture.Hash([]byte(challenge))
 	r.Put(t, admission.ChallengePath, []byte(challenge))
 	r.Rebind(t)
+	fixtureAuthority(t, r)
 	return r
 }
 
@@ -180,9 +181,39 @@ func historicalProof(t testing.TB) *runfixture.Run {
 // archive replay. Never set the archival bit directly, even in a test.
 func checkedArchiveProof(t testing.TB, f *runfixture.Run) *run {
 	t.Helper()
-	r := checkedProof(t, f)
+	root, err := openDir(f.Dir)
+	must(t, err)
+	t.Cleanup(func() { root.Close() })
+	r := &run{root: root, policyPath: f.K.Config.PolicyPath}
+	must(t, r.intake())
 	must(t, r.clearance(t.Context(), archive(t, f, f.P.TargetDecl)))
+	must(t, r.proof())
 	return r
+}
+
+func stoppedFixture(t testing.TB, f *runfixture.Run) {
+	t.Helper()
+	root, err := openDir(f.Dir)
+	must(t, err)
+	defer root.Close()
+	r := &run{root: root, policyPath: f.K.Config.PolicyPath}
+	must(t, r.liveAdmission(t.Context()))
+	r.lease, err = proof.AcquireRunMutationExclusive(f.Dir)
+	must(t, err)
+	defer r.lease.Close()
+	e, err := r.newProofEngine(proofOptions(f, ""), engineServices{}, time.Minute)
+	must(t, err)
+	e.pin, err = proof.PinDir(f.Dir)
+	must(t, err)
+	defer e.pin.Close()
+	e.leaseInfo, err = inspect(root, proofDir+"/.run_mutation.lock")
+	must(t, err)
+	must(t, e.bootstrap())
+	must(t, e.reserveEpoch())
+	e.guard.ConsecutiveStallWaves = 1
+	if _, err := e.exhausted(time.Minute); err != ErrGuardStop {
+		t.Fatal(err)
+	}
 }
 
 func legacyComplete(t testing.TB) *runfixture.Run {

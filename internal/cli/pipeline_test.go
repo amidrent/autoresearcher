@@ -2,6 +2,7 @@ package cli
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	"autoresearcher/internal/admission/testdata/runfixture"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/pipeline"
+	proofwire "autoresearcher/internal/proof"
 )
 
 func TestProofGuardCLI(t *testing.T) {
@@ -17,11 +19,17 @@ func TestProofGuardCLI(t *testing.T) {
 	r.P.Mode = admission.Moonshot
 	r.P.BudgetCap = admission.BudgetCap{MaxWallMinutes: 1, MaxWaves: 1, StallWaves: 1, RequireBarrierArtifactOnStop: true}
 	r.WriteProblem(t)
+	trust := filepath.Dir(r.K.Config.PolicyPath)
+	for _, err := range []error{os.Chmod(trust, 0700), os.Mkdir(filepath.Join(trust, "keys"), 0700), os.Rename(r.SweepKey, filepath.Join(trust, "keys", "sweep.ed25519"))} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	flags := []string{"--run-dir", r.Dir, "--clearance-policy", r.K.Config.PolicyPath}
 	admissionCommand(t, 0, append([]string{"admit"}, flags...)...)
 	worker := `printf '{"waves_completed":1}' > marker && mv marker 04_proof/wave_state.json && exec sleep 5`
 	proof := append([]string{"proof-run"}, flags...)
-	out, stderr := admissionCommand(t, 3, append(proof, "--worker-cmd", worker, "--poll-interval", "5ms", "--json")...)
+	out, stderr := admissionCommand(t, 3, append(proof, "--worker-cmd", worker, "--poll-interval", "5ms", "--json", "--fast-pass-minutes", "1", "--strategist-family", r.P.ProverFamily, "--max-midproof-queries", "3", "--credentials-env", filepath.Join(trust, "credentials.env"))...)
 	var m pipeline.RunMeta
 	if novelty.Decode([]byte(out), &m) != nil || m.Status != "barrier_documented" || m.WavesUsed != 1 || !strings.Contains(stderr, "PROOF_GUARD_STOP") {
 		t.Fatal(out, stderr)
@@ -30,15 +38,21 @@ func TestProofGuardCLI(t *testing.T) {
 		t.Fatal("missing barrier report", err)
 	}
 	check := append([]string{"pipeline-check"}, flags...)
-	out, stderr = admissionCommand(t, 0, append(check, "--through-stage", "4", "--json")...)
+	p, err := proofwire.VerifyProvenance(r.Dir, r.K.P)
+	if err != nil || p.Authoritative || p.Status != m.Status {
+		t.Fatal("worker override acquired authority", err)
+	}
+	out, stderr = admissionCommand(t, 2, append(check, "--through-stage", "4", "--json")...)
 	var report pipeline.Report
-	if novelty.Decode([]byte(out), &report) != nil || report.Status != "PASS" || report.ThroughStage != 4 || report.Mode != "live" || stderr != "" {
+	if novelty.Decode([]byte(out), &report) != nil || report.Status != "FAIL" || report.ThroughStage != 4 || report.FailedStage != 4 || report.Mode != "live" || !strings.Contains(stderr, "unauthorized") {
 		t.Fatal(out, stderr)
 	}
 	out, stderr = admissionCommand(t, 2, check...)
-	if !strings.Contains(out, "through stage 7") || !strings.Contains(stderr, "stage 5") {
+	if !strings.Contains(out, "through stage 7") || !strings.Contains(stderr, "stage 4") {
 		t.Fatal(out, stderr)
 	}
+	admissionCommand(t, 2, append(proof, "--recover")...)
+	admissionCommand(t, 2, append(check, "--legacy-attestation", "legacy.json")...)
 }
 
 func TestPipelineCLIClosedFlags(t *testing.T) {
@@ -48,6 +62,7 @@ func TestPipelineCLIClosedFlags(t *testing.T) {
 	for _, args := range [][]string{
 		{"proof-run", "--archive-manifest", "unsigned.json"}, {"proof-run", "--now", "2000"},
 		{"proof-run", "--poll-interval", "0s"}, {"proof-run", "--worker-cmd", "exit 0"},
+		{"proof-run", "--max-midproof-queries", "0"}, {"proof-run", "--max-midproof-queries", "13"}, {"proof-run", "--recover", "--worker-cmd", "true"},
 		{"pipeline-check", "--through-stage", "0"}, {"pipeline-check", "--through-stage", "8"},
 		{"pipeline-check", "--through-stage", "2", "--archive-manifest", "missing"}, {"pipeline-check", "--worker-cmd", "true"},
 	} {

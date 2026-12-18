@@ -12,12 +12,13 @@ import (
 	"autoresearcher/internal/admission"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
+	"autoresearcher/internal/proof"
 	"autoresearcher/internal/v6/verifier"
 )
 
 type CheckOptions struct {
-	RunDir, PolicyPath, ArchiveManifest string
-	ThroughStage                        int
+	RunDir, PolicyPath, ArchiveManifest, LegacyAttestation string
+	ThroughStage                                           int
 }
 
 // A check is evidence about existing artifacts, not a launch capability.
@@ -29,26 +30,31 @@ type Report struct {
 }
 
 type run struct {
-	root       *os.Root
-	policyPath string
-	policy     novelty.Policy
-	archival   bool // set only by successful owner-authorized Stage 2 replay
-	problem    admission.Problem
-	challenge  []byte
-	meta       RunMeta
-	decls      map[string]bool
-	bindings   Bindings
-	receipt    verifier.Receipt
-	profile    paper.ProofProfile
-	spans      map[string]paper.LeanDecl
-	sealed     *sealedPaper
-	bindingsV2 paper.ReviewBindingsV2
+	root              *os.Root
+	policyPath        string
+	policy            novelty.Policy
+	archival          bool // set only by successful owner-authorized Stage 2 replay
+	legacyAttestation string
+	lease             *proof.RunMutation
+	boundAuditHash    string
+	problem           admission.Problem
+	challenge         []byte
+	meta              RunMeta
+	decls             map[string]bool
+	bindings          Bindings
+	receipt           verifier.Receipt
+	profile           paper.ProofProfile
+	spans             map[string]paper.LeanDecl
+	sealed            *sealedPaper
+	bindingsV2        paper.ReviewBindingsV2
 }
 
 func Check(ctx context.Context, opts CheckOptions) (Report, error) {
 	out := Report{Mode: "live", Status: "FAIL", ThroughStage: opts.ThroughStage}
 	if opts.ArchiveManifest != "" {
 		out.Mode = "archival"
+	} else if opts.LegacyAttestation != "" {
+		return out, errors.New("--legacy-attestation requires --archive-manifest")
 	}
 	if opts.ThroughStage < 1 || opts.ThroughStage > 7 {
 		return out, errors.New("--through-stage must be 1..7")
@@ -58,12 +64,25 @@ func Check(ctx context.Context, opts CheckOptions) (Report, error) {
 		return out, err
 	}
 	defer root.Close()
-	r := &run{root: root, policyPath: opts.PolicyPath}
+	r := &run{root: root, policyPath: opts.PolicyPath, legacyAttestation: opts.LegacyAttestation}
+	// Pin one complete generation across every downstream handoff, not just
+	// the signature check. Immutable archives need not contain a lock inode.
+	defer func() {
+		if r.lease != nil {
+			r.lease.Close()
+		}
+	}()
 	checks := []func() error{
 		r.intake,
 		func() error { return r.clearance(ctx, opts.ArchiveManifest) },
 		func() error { return r.scorecard(opts.ThroughStage >= 4) },
-		r.proof, r.audit, r.paper, r.referee,
+		func() error {
+			r.lease, err = proof.AcquireRunMutationShared(root.Name())
+			if err != nil {
+				return err
+			}
+			return r.proof()
+		}, r.checkAudit, r.paper, r.referee,
 	}
 	for i, check := range checks[:opts.ThroughStage] {
 		if err := ctx.Err(); err != nil {

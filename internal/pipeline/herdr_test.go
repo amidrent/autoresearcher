@@ -2,6 +2,8 @@ package pipeline
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,12 +12,140 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"autoresearcher/internal/admission/testdata/runfixture"
+	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/proof"
+	"autoresearcher/internal/v6/tracks"
 	"autoresearcher/internal/v6/verifier"
 )
+
+// Preserve the historical journal and shell-quoting regression tests without
+// retaining any unsandboxed /goal launch path in the production binary.
+type journalHerdr struct {
+	herdr
+	baseline int
+	session  *piSession
+	exit     chan struct{}
+}
+
+func shellArg(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+func goalCommand(r *run, o verifier.Options) (string, error) {
+	bin, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	repo, err := tracks.FindRepoRoot("")
+	if err != nil {
+		return "", err
+	}
+	args := append(o.Clearance.VerifyArgs(o.Track, o.ProblemID), "--challenge", o.ChallengePath, "--solution", o.SolutionPath, "--target", o.TargetDecl)
+	if o.ChallengeDecl != "" {
+		args = append(args, "--challenge-decl", o.ChallengeDecl)
+	}
+	if o.LeanRoot != "" {
+		args = append(args, "--lean-root", o.LeanRoot)
+	}
+	cmd := "cd " + shellArg(repo) + " && " + shellArg(bin) + " verify"
+	for _, arg := range args {
+		cmd += " " + shellArg(arg)
+	}
+	if strings.IndexFunc(cmd, func(ch rune) bool { return ch < 0x20 || ch == 0x7f }) >= 0 {
+		return "", errors.New("invalid worker argument")
+	}
+	quoted := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(cmd)
+	cap := r.problem.BudgetCap
+	return fmt.Sprintf(`/goal --wall %dm --waves %d --no-progress %d --verify "%s" Prove the immutable 01_intake/Challenge.lean target from 01_intake/problem.json. Edit only 04_proof/Solution/*.lean and 04_proof/BARRIER_REPORT.md.`, cap.MaxWallMinutes, cap.MaxWaves, cap.StallWaves, quoted), nil
+}
+
+func executeJournalFixture(ctx context.Context, c *controller, o ProofOptions) (RunMeta, error) {
+	w, err := herdrWorker(ctx, c.run, c.opts)
+	if err != nil {
+		return RunMeta{}, err
+	}
+	c.worker = w
+	return c.execute(ctx, o)
+}
+
+func herdrWorker(ctx context.Context, r *run, o verifier.Options) (worker, error) {
+	goal, err := goalCommand(r, o)
+	if err != nil {
+		return worker{}, err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return worker{}, err
+	}
+	space, err := exec.LookPath("hc-space")
+	if err != nil {
+		space = filepath.Join(home, ".local/bin/hc-space")
+	}
+	hc, err := exec.LookPath("hc")
+	if err != nil || os.Getenv("HC_TEST") == "" || hc != filepath.Join(os.Getenv("HC_TEST"), "hc") {
+		return worker{}, errors.New("fixture transport only")
+	}
+	session, err := snapshotSessions(filepath.Join(home, ".pi/agent/sessions"), r.root.Name())
+	if err != nil {
+		return worker{}, err
+	}
+	h := &journalHerdr{herdr: herdr{hc: hc, name: "ar-proof-" + strings.ToLower(rand.Text())[:16]}, session: session, exit: make(chan struct{})}
+	w := worker{completed: h.completed, exited: h.exit, stop: sync.OnceValue(h.stop)}
+	if err := h.launch(ctx, space, r, goal); err != nil {
+		return worker{}, errors.Join(err, w.stop())
+	}
+	return w, nil
+}
+
+func (h *journalHerdr) launch(ctx context.Context, space string, r *run, goal string) error {
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, space, "Autoresearcher", "--bg", "--name", h.name, "--cwd", r.root.Name(), r.problem.WorkerTemplate())
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	if err := exec.CommandContext(ctx, h.hc, "wait", "--timeout", "150", h.name).Run(); err != nil {
+		return err
+	}
+	t, err := h.get(ctx)
+	if err != nil || t.gone() || t.Status.State != "idle" && t.Status.State != "done" {
+		return errors.New("Herdr proof worker not ready")
+	}
+	h.baseline = *t.Turn
+	return exec.CommandContext(ctx, h.hc, "send", h.name, goal).Run()
+}
+
+func (t terminal) settled(baseline int) bool {
+	if t.gone() {
+		return true
+	}
+	switch t.Status.State {
+	case "idle", "done", "error":
+		return *t.Turn > baseline
+	}
+	return false
+}
+
+func (h *journalHerdr) completed(ctx context.Context) (int, error) {
+	t, err := h.get(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := h.session.poll(); err != nil {
+		return 0, err
+	}
+	if t.settled(h.baseline) || h.session.terminal {
+		select {
+		case <-h.exit:
+		default:
+			close(h.exit)
+		}
+	}
+	return h.session.waves, nil
+}
 
 const mockHC = `#!/bin/sh
 set -eu
@@ -133,7 +263,7 @@ func TestHerdrLaunchAfterTurnZeroDone(t *testing.T) {
 	r := sample(t)
 	bin := fakeHerdr(t, r.Dir, false)
 	t.Setenv("HC_STARTUP", `{"state":"live","turn":0,"status":{"state":"done"}}`)
-	h := herdr{hc: filepath.Join(bin, "hc"), name: "proof", baseline: -1}
+	h := journalHerdr{herdr: herdr{hc: filepath.Join(bin, "hc"), name: "proof"}, baseline: -1}
 	const goal = "/goal prove"
 	must(t, h.launch(t.Context(), filepath.Join(bin, "hc-space"), testController(t, r).run, goal))
 	seconds, err := strconv.Atoi(string(load(t, filepath.Join(bin, "wait-timeout"))))
@@ -168,7 +298,7 @@ func TestHerdrSettlement(t *testing.T) {
 			c := testController(t, r)
 			c.limit = 5 * time.Second
 			c.verify = func(context.Context, verifier.Options) (verifier.Receipt, error) { return verified(r), nil }
-			meta, err := c.execute(t.Context(), ProofOptions{PollInterval: time.Hour})
+			meta, err := executeJournalFixture(t.Context(), c, ProofOptions{PollInterval: time.Hour})
 			must(t, err)
 			if !c.worker.ended() || meta.Status != proved || meta.WavesUsed != 1 {
 				t.Fatal(meta)
@@ -198,6 +328,79 @@ func TestHerdrPiTerminalClosesWorkingTUI(t *testing.T) {
 	must(t, err)
 	if n != 2 || !w.ended() {
 		t.Fatal("terminal goal left an idle worker", n)
+	}
+}
+
+func TestV4InstalledRunnerIPC(t *testing.T) {
+	for _, family := range []string{"openai", "google"} {
+		t.Run(family, func(t *testing.T) {
+			r := sample(t)
+			if family == "openai" {
+				r.P.ProverFamily, r.P.ProverModel, r.P.ReviewerFamily = family, "gpt-6.3-astra-persistent", "google"
+				r.Rebind(t)
+			}
+			moonshot(t, r)
+			r.P.BudgetCap.MaxWaves = 1
+			admit(t, r)
+			dir := filepath.Join(filepath.Dir(r.K.Config.PolicyPath), "runners")
+			must(t, os.Mkdir(dir, 0700))
+			plan := testPlan("blueprint", testBranch("b01", testNode("base", "True")))
+			data := v3Bytes(t, plan)
+			const body = `#!/usr/bin/python3 -B
+import base64,json,os,sys
+req=json.load(sys.stdin)
+assert req['schema_version']=='ar.proof_runner_req.v1'
+assert req['model']=={'google':'gemini-4-neon','openai':'gpt-6.3-astra'}[req['family']]
+assert req['role']==ROLE and req['timeout_sec'] > 0
+assert len(req['controller_tab_id'])<=32
+files=req['evidence_files']
+assert json.loads(base64.b64decode(files['04_proof/guard_state.json']))['waves_completed']==1
+assert not any('token' in name or 'credential' in name for name in files)
+if ROLE=='strategist':
+    assert not req['rw_dir'] and not req['tool_socket']
+    payload=json.loads(PLAN)
+else:
+    assert req['rw_dir'].endswith('/.branches/b01/Solution') and os.path.isdir(req['rw_dir'])
+    assert req['tool_socket'].endswith('/ar-tools.sock') and os.path.exists(req['tool_socket'])
+    assert base64.b64decode(files['04_proof/falsify_log.jsonl']).strip()
+    payload={}
+reply={k:req[k] for k in ('controller_tab_id','role','family','model')}
+reply.update(schema_version='ar.proof_runner_resp.v1',session_id=req['controller_tab_id'],status='ok',structured_json=payload,summary_md='',changed_files=[],elapsed_ms=1)
+print(json.dumps(reply))
+`
+			for _, role := range []string{"strategist", "formalizer"} {
+				script := strings.NewReplacer("ROLE", strconv.Quote(role), "PLAN", strconv.Quote(string(data))).Replace(body)
+				must(t, os.WriteFile(filepath.Join(dir, "proof-"+role+"-"+family), []byte(script), 0700))
+			}
+			svc := testServices(t, r)
+			svc.actor = nil
+			m, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
+			if !errors.Is(err, ErrGuardStop) || m.Status != barrier {
+				t.Fatal(m, err)
+			}
+			assertEpochs(t, r, 1, 2)
+			runCheck(t, r, 4, 0, "")
+		})
+	}
+}
+
+func TestV4ProofShimRejectsWrongIdentityAndAliases(t *testing.T) {
+	trust := t.TempDir()
+	must(t, os.Chmod(trust, 0700))
+	dir := filepath.Join(trust, "runners")
+	must(t, os.Mkdir(dir, 0700))
+	path := filepath.Join(dir, "proof-strategist-google")
+	req := runnerRequest{Role: "strategist", Family: "google", ControllerTabID: "tab", RunID: "run", Model: "gemini-4-neon"}
+	resp := runnerResponse{Schema: "ar.proof_runner_resp.v1", Role: req.Role, Family: req.Family, Model: req.Model, SessionID: "tab", Status: "ok", ControllerTabID: "other", Structured: []byte(`{}`)}
+	raw, err := novelty.Canonical(resp)
+	must(t, err)
+	must(t, os.WriteFile(path, []byte("#!/bin/sh\nprintf '%s' "+shellArg(string(raw))), 0700))
+	if _, err := invokeProofShim(t.Context(), trust, req); !errors.Is(err, proof.ErrInvalid) {
+		t.Fatal("accepted foreign tab", err)
+	}
+	must(t, os.Link(path, filepath.Join(dir, "alias")))
+	if _, err := proofShim(trust, req); err == nil {
+		t.Fatal("accepted aliased proof shim")
 	}
 }
 

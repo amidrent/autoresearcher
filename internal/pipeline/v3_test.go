@@ -693,7 +693,15 @@ func expectV3(t *testing.T, f *runfixture.Run, stage int, reason string) {
 
 func TestV3LegacyAndStageBoundary(t *testing.T) {
 	legacy := legacyComplete(t)
-	expectV3(t, legacy, 6, "live paper requires ar.paper_build.v2")
+	expectV3(t, legacy, 4, "missing proof provenance")
+	// Independently retain the live v1 manuscript rejection, even though
+	// unsigned live proof evidence is now rejected two handoffs earlier.
+	old := checkedArchiveProof(t, legacy)
+	must(t, old.audit())
+	must(t, old.clearance(t.Context(), ""))
+	if err := old.paper(); err == nil || !strings.Contains(err.Error(), "live paper requires ar.paper_build.v2") {
+		t.Fatal(err)
+	}
 	runCheck(t, legacy, 7, 0, archive(t, legacy, legacy.P.TargetDecl))
 	runCheck(t, legacy, 7, 2, archive(t, legacy, "other"))
 	f := v3Fixture(t, roundCase{})

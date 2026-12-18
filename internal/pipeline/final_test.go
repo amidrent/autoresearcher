@@ -83,7 +83,9 @@ func assertProved(t *testing.T, f *runfixture.Run, c *controller, waves int) {
 	if m.Status != proved || m.WavesUsed != waves {
 		t.Fatal(m)
 	}
-	must(t, c.proof())
+	if err := c.proof(); err == nil || !strings.Contains(err.Error(), "missing proof provenance") {
+		t.Fatal("unsigned controller evidence acquired authority", err)
+	}
 	must(t, c.audit())
 	assertAbsent(t, f.Path(barrierPath))
 }
@@ -157,7 +159,7 @@ func TestUncappedExitRejectedStub(t *testing.T) {
 	c.verify = func(context.Context, verifier.Options) (verifier.Receipt, error) {
 		return verifier.Receipt{Status: "rejected", FailureCode: "STATEMENT_DRIFT"}, errors.New("missing target")
 	}
-	meta, err := c.execute(t.Context(), ProofOptions{PollInterval: time.Hour})
+	meta, err := executeJournalFixture(t.Context(), c, ProofOptions{PollInterval: time.Hour})
 	if err == nil || errors.Is(err, ErrGuardStop) || c.last.FailureCode != "STATEMENT_DRIFT" || !reflect.DeepEqual(meta, RunMeta{}) {
 		t.Fatal("uncapped rejection misclassified", meta, err)
 	}
@@ -173,7 +175,7 @@ func TestUncappedExitParentCanceledDuringVerification(t *testing.T) {
 		<-ctx.Done()
 		return verifier.Receipt{}, ctx.Err()
 	}
-	meta, err := c.execute(parent, ProofOptions{PollInterval: time.Hour})
+	meta, err := executeJournalFixture(parent, c, ProofOptions{PollInterval: time.Hour})
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrGuardStop) || !reflect.DeepEqual(meta, RunMeta{}) {
 		t.Fatal("uncapped cancellation misclassified", meta, err)
 	}

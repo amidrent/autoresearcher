@@ -3,13 +3,18 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"syscall"
 	"time"
 
+	"autoresearcher/internal/admission"
 	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/proof"
 	"autoresearcher/internal/telemetry"
 	"autoresearcher/internal/v6/verifier"
 )
@@ -17,6 +22,9 @@ import (
 // ProofOptions deliberately has no archive, clock or verifier override.
 type ProofOptions struct {
 	RunDir, PolicyPath, TelemetryDB, LeanRoot, WorkerCmd string
+	RepoRoot, StrategistFamily, CredentialsEnv           string
+	FastPassMinutes, MaxMidproofQueries                  int
+	Recover                                              bool
 	PollInterval                                         time.Duration
 }
 
@@ -48,12 +56,35 @@ type controller struct {
 // ProofRun consumes a fresh, live admission. Wave limits stop model compute;
 // the kernel may check the frozen last attempt until the wall deadline.
 func ProofRun(ctx context.Context, opts ProofOptions) (RunMeta, error) {
-	return proofRun(ctx, opts, verifier.Verify, time.Minute)
+	verify := verifier.Verify
+	if opts.WorkerCmd != "" {
+		verify = verifyTestBatch
+	}
+	return proofRun(ctx, opts, verify, time.Minute)
+}
+
+// Even a non-authoritative local stress run must lease the real kernel.
+func verifyTestBatch(ctx context.Context, o verifier.Options) (verifier.Receipt, error) {
+	budget, err := proof.NewBudget()
+	if err != nil {
+		return verifier.Receipt{}, err
+	}
+	defer budget.Close()
+	permit, err := budget.AcquireBatch(ctx)
+	if err != nil {
+		return verifier.Receipt{}, err
+	}
+	defer permit.Close()
+	return verifier.Verify(ctx, o)
 }
 
 // The clock unit is injectable only by in-package tests. Production uses an
 // actual monotonic deadline independent of poll frequency and verifier latency.
 func proofRun(ctx context.Context, opts ProofOptions, verify verifyFunc, minute time.Duration) (RunMeta, error) {
+	return runEngine(ctx, opts, engineServices{verify: verify}, minute)
+}
+
+func runEngine(ctx context.Context, opts ProofOptions, services engineServices, minute time.Duration) (RunMeta, error) {
 	if opts.PollInterval <= 0 {
 		return RunMeta{}, errors.New("positive --poll-interval required")
 	}
@@ -66,13 +97,38 @@ func proofRun(ctx context.Context, opts ProofOptions, verify verifyFunc, minute 
 	if err := r.liveAdmission(ctx); err != nil {
 		return RunMeta{}, err
 	}
-	if opts.LeanRoot != "" {
-		opts.LeanRoot, err = filepath.Abs(opts.LeanRoot)
-		if err != nil {
-			return RunMeta{}, err
-		}
+	e, err := r.newProofEngine(opts, services, minute)
+	if err != nil {
+		return RunMeta{}, err
 	}
-	c := &controller{run: r, verify: verify, opts: r.verifierOptions(opts.LeanRoot), limit: time.Duration(r.problem.BudgetCap.MaxWallMinutes) * minute}
+	if opts.Recover && (!present(root, ledgerPath) || !present(root, proofDir+"/.run_mutation.lock")) {
+		return RunMeta{}, errors.New("recovery requires an existing v4 run")
+	}
+	r.lease, err = proof.AcquireRunMutationExclusive(root.Name())
+	if err != nil {
+		return RunMeta{}, err
+	}
+	defer r.lease.Close()
+	e.pin, err = proof.PinDir(root.Name())
+	if err != nil {
+		return RunMeta{}, err
+	}
+	defer e.pin.Close()
+	e.leaseInfo, err = inspect(root, proofDir+"/.run_mutation.lock")
+	if err != nil {
+		return RunMeta{}, err
+	}
+	// A lock wait may outlast the admission or a policy generation.
+	if err := e.recheck(ctx); err != nil {
+		return RunMeta{}, err
+	}
+	if opts.Recover {
+		return e.recoverRun()
+	}
+	if err := e.freshStart(); err != nil {
+		return RunMeta{}, err
+	}
+	c := e.controller
 	if opts.TelemetryDB != "" {
 		c.store, err = openLedger(root.Name(), opts.TelemetryDB)
 		if err != nil {
@@ -80,15 +136,221 @@ func proofRun(ctx context.Context, opts ProofOptions, verify verifyFunc, minute 
 		}
 		defer c.store.Close()
 	}
-	if err := c.prepare(); err != nil {
+	if opts.WorkerCmd != "" {
+		return e.localTest(ctx)
+	}
+	if e.tools.budget == nil {
+		e.tools.budget, err = proof.NewBudget()
+		if err != nil {
+			return RunMeta{}, err
+		}
+		defer e.tools.budget.Close()
+	}
+	return e.executeProof(ctx)
+}
+
+func (r *run) newProofEngine(o ProofOptions, tools engineServices, minute time.Duration) (*proofEngine, error) {
+	families, err := proofFamilies(r.problem, o.StrategistFamily)
+	if err != nil {
+		return nil, err
+	}
+	if o.Recover && o.WorkerCmd != "" {
+		return nil, errors.New("--recover cannot launch a worker")
+	}
+	if o.MaxMidproofQueries == 0 {
+		o.MaxMidproofQueries = 12
+	}
+	if o.MaxMidproofQueries < 1 || o.MaxMidproofQueries > 12 {
+		return nil, errors.New("--max-midproof-queries must be 1..12")
+	}
+	if o.FastPassMinutes == 0 {
+		o.FastPassMinutes = 8
+	}
+	o.FastPassMinutes = min(8, max(1, o.FastPassMinutes), r.problem.BudgetCap.MaxWallMinutes)
+	o.RunDir = r.root.Name()
+	o.PolicyPath, err = filepath.Abs(o.PolicyPath)
+	if err != nil {
+		return nil, err
+	}
+	trust := filepath.Dir(o.PolicyPath)
+	for _, path := range []string{trust, o.CredentialsEnv} {
+		if path == "" {
+			continue
+		}
+		abs, err := filepath.Abs(path)
+		rel, relErr := filepath.Rel(o.RunDir, abs)
+		if err != nil || relErr != nil || filepath.IsLocal(rel) {
+			return nil, errors.New("proof trust material must be outside the run")
+		}
+	}
+	runtime := proof.ToolRuntime{RepoRoot: o.RepoRoot, RunnerDir: filepath.Join(trust, "runners")}
+	if o.LeanRoot != "" {
+		o.LeanRoot, err = filepath.Abs(o.LeanRoot)
+		if err != nil {
+			return nil, err
+		}
+		runtime.RuntimeRoot = filepath.Dir(filepath.Dir(o.LeanRoot))
+	}
+	if tools.verify == nil {
+		tools.verify = verifier.Verify
+	}
+	c := &controller{run: r, verify: tools.verify, opts: r.verifierOptions(o.LeanRoot), limit: time.Duration(r.problem.BudgetCap.MaxWallMinutes) * minute}
+	e := &proofEngine{controller: c, options: o, tools: tools, minute: minute, auth: proof.Authority{TrustDir: trust, Policy: r.policy}, falsifier: proof.Falsifier{Runtime: runtime}, families: families, mode: portfolio, schedule: newScheduler(r.problem.Mode)}
+	if r.problem.Mode == admission.Standard {
+		e.mode = fastPass
+	}
+	return e, nil
+}
+
+func (e *proofEngine) pinned() error {
+	if err := e.pin.Verify(); err != nil {
+		return err
+	}
+	st, err := inspect(e.root, proofDir+"/.run_mutation.lock")
+	if err != nil || !os.SameFile(e.leaseInfo, st) {
+		return errRotated
+	}
+	return nil
+}
+
+func (e *proofEngine) recheck(ctx context.Context) error {
+	if err := e.pinned(); err != nil {
+		return err
+	}
+	r := &run{root: e.root, policyPath: e.policyPath}
+	if err := r.liveAdmission(ctx); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(r.problem, e.problem) || r.policy.Digest() != e.auth.Policy.Digest() {
+		return errors.New("proof admission changed")
+	}
+	return nil
+}
+
+func (e *proofEngine) freshStart() error {
+	if present(e.root, "06_paper") || present(e.root, "07_referee") {
+		return errors.New("proof-run cannot replace manuscript evidence")
+	}
+	for _, dir := range []string{proofDir, verifyDir} {
+		if err := checkDir(e.root, dir); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		entries, err := fs.ReadDir(e.root.FS(), dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if dir == proofDir && entry.Name() == ".run_mutation.lock" {
+				continue
+			}
+			if dir == proofDir && entry.IsDir() && entry.Name() == "Solution" {
+				files, err := fs.ReadDir(e.root.FS(), solutionDir)
+				if err != nil {
+					return err
+				}
+				if e.options.WorkerCmd != "" {
+					continue
+				}
+				if len(files) == 0 {
+					continue
+				}
+			}
+			return errors.New("proof run already contains worker output; use --recover after interruption")
+		}
+	}
+	// Check the external key before initializing any append-only evidence.
+	_, err := novelty.SignV3(e.auth.TrustDir, e.policy, novelty.V4RunLedger, proof.RunLedgerEntry{SchemaVersion: proof.RunLedgerSchema, RunID: e.problem.RunID, Event: "contributor_enrolled", Family: e.problem.ProverFamily})
+	return err
+}
+
+// The shell seam retains the cumulative-wave and process-group stress
+// protocol. Its output is never an authority, even when the real kernel ran.
+func (e *proofEngine) localTest(ctx context.Context) (RunMeta, error) {
+	if err := e.prepare(); err != nil {
 		return RunMeta{}, err
 	}
-	// Opening SQLite or scanning an initial proof can outlast the last
-	// seconds of a valid TTL. Recheck the signed bundle at the launch edge.
-	if err := r.freshClearance(); err != nil {
+	if err := e.bootstrap(); err != nil {
 		return RunMeta{}, err
 	}
-	return c.execute(ctx, opts)
+	if err := e.freshClearance(); err != nil {
+		return RunMeta{}, err
+	}
+	if err := e.appendEvent(proof.RunLedgerEntry{Event: "epoch_reserved", Epoch: 1, Role: "local_test"}); err != nil {
+		return RunMeta{}, err
+	}
+	meta, err := e.execute(ctx, e.options)
+	if err != nil && !errors.Is(err, ErrGuardStop) {
+		return meta, err
+	}
+	for w := 2; w <= meta.WavesUsed; w++ {
+		if logErr := e.appendEvent(proof.RunLedgerEntry{Event: "epoch_reserved", Epoch: w, Role: "local_test"}); logErr != nil {
+			return meta, logErr
+		}
+	}
+	meta.ContributingFamilies, meta.Stage4Mode, meta.StrategistFamily = e.families, e.mode, e.options.StrategistFamily
+	if meta.Status == proved {
+		meta.SimplifyOutcome = "pending"
+	}
+	if sealErr := e.sealLocal(meta); sealErr != nil {
+		return RunMeta{}, sealErr
+	}
+	return meta, err
+}
+
+func (e *proofEngine) sealLocal(m RunMeta) error {
+	stash := proofDir + "/.branches/local_test"
+	if err := e.root.MkdirAll(stash, 0700); err != nil {
+		return err
+	}
+	files := map[string][]byte{}
+	if m.Status == proved {
+		var err error
+		files, err = snapshotImport(e.root, e.pin, e.last)
+		if err != nil {
+			return err
+		}
+	}
+	if err := e.root.Rename(solutionDir, stash+"/Solution"); err != nil {
+		return err
+	}
+	if m.Status != proved {
+		note, err := e.pin.ReadFile(barrierPath, maxDocument)
+		if err != nil {
+			return err
+		}
+		if err = e.writeBarrier(time.Since(e.started)); err != nil {
+			return err
+		}
+		report, err := e.pin.ReadFile(barrierPath, maxDocument)
+		if err != nil {
+			return err
+		}
+		report = fmt.Appendf(report, "\n> %s\n", strings.ReplaceAll(strings.TrimSuffix(string(note), "\n"), "\n", "\n> "))
+		if err = e.pin.WriteAtomic(barrierPath, report); err != nil {
+			return err
+		}
+		if err = e.writeJSON(metaPath, m); err != nil {
+			return err
+		}
+		return e.lease.SealStoppedRun(e.auth, e.provenance(m))
+	}
+	audit, err := e.pin.ReadFile(auditPath, maxDocument)
+	if err != nil {
+		return err
+	}
+	graph, err := importGraph(files, e.last.ResolvedProofDecl)
+	if err != nil {
+		return err
+	}
+	graph.GraphVersion, graph.CheckpointEvent = e.graph.GraphVersion+1, "local_test"
+	gen, err := generationFor(m, e.guard, graph, files, audit, e.problem.RunID, e.problem.ChallengeSHA256)
+	if err != nil {
+		return err
+	}
+	gen.Provenance.Authoritative = false
+	return e.lease.CommitGeneration(e.auth, gen)
 }
 
 func (r *run) liveAdmission(ctx context.Context) error {
@@ -101,7 +363,18 @@ func (r *run) liveAdmission(ctx context.Context) error {
 	// Evaluate itself checks the live signed clearance, exact manifest, local
 	// Layer 1, signed falsification and all intake gates. Unlike Check, the
 	// controller never enters archival Stage 2 or accepts a HOLD prefix.
-	return r.scorecard(true)
+	if err := r.scorecard(true); err != nil {
+		return err
+	}
+	var rec admission.Receipt
+	if err := decode(r.root, admission.ReceiptPath, &rec); err != nil {
+		return err
+	}
+	at, err := time.Parse(time.RFC3339, rec.ExecutedAt)
+	if age := time.Since(at); err != nil || age >= 24*time.Hour || age < -time.Duration(r.policy.Skew)*time.Second {
+		return errors.New("fresh live falsification required")
+	}
+	return nil
 }
 
 func (r *run) freshClearance() error {
@@ -159,13 +432,13 @@ func (c *controller) execute(parent context.Context, opts ProofOptions) (RunMeta
 	ctx, cancel := context.WithDeadline(parent, c.started.Add(c.limit))
 	defer cancel()
 	var err error
-	if opts.WorkerCmd == "" {
-		c.worker, err = herdrWorker(ctx, c.run, c.opts)
-	} else {
+	if opts.WorkerCmd != "" {
 		c.worker, err = localWorker(c.root, opts.WorkerCmd)
-	}
-	if err != nil {
-		return RunMeta{}, err
+		if err != nil {
+			return RunMeta{}, err
+		}
+	} else if c.worker.stop == nil {
+		return RunMeta{}, errors.New("local worker command required")
 	}
 	// Even a slow disk, SQLite lock or blocking verifier cannot delay the kill.
 	stopTimer := context.AfterFunc(ctx, func() { _ = c.worker.stop() })

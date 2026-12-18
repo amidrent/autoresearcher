@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"autoresearcher/internal/admission"
 	"autoresearcher/internal/explorer"
@@ -20,21 +22,29 @@ import (
 )
 
 const (
-	proofDir       = "04_proof"
-	solutionDir    = proofDir + "/Solution"
-	guardPath      = proofDir + "/guard_state.json"
-	wavePath       = proofDir + "/wave_state.json"
-	metaPath       = proofDir + "/run_meta.json"
-	provenancePath = proofDir + "/proof_provenance.json"
-	legacyPath     = proofDir + "/legacy_run_attestation.json"
-	tracePath      = proofDir + "/citations_trace.json"
-	barrierPath    = proofDir + "/BARRIER_REPORT.md"
-	verifyDir      = "05_verify"
-	auditPath      = verifyDir + "/audit-receipt.json"
+	proofDir        = "04_proof"
+	solutionDir     = proofDir + "/Solution"
+	guardPath       = proofDir + "/guard_state.json"
+	wavePath        = proofDir + "/wave_state.json"
+	metaPath        = proofDir + "/run_meta.json"
+	provenancePath  = proofDir + "/proof_provenance.json"
+	legacyPath      = proofDir + "/legacy_run_attestation.json"
+	tracePath       = proofDir + "/citations_trace.json"
+	graphPath       = proofDir + "/proof_graph.json"
+	blueprintPath   = proofDir + "/blueprint_plan.json"
+	ledgerPath      = proofDir + "/run_ledger.jsonl"
+	falsifyPath     = proofDir + "/falsify_log.jsonl"
+	obstructionPath = proofDir + "/obstructions.jsonl"
+	vaultPath       = proofDir + "/lemma_vault/index.json"
+	simplifyPath    = proofDir + "/simplify_receipt.json"
+	barrierPath     = proofDir + "/BARRIER_REPORT.md"
+	verifyDir       = "05_verify"
+	auditPath       = verifyDir + "/audit-receipt.json"
 
-	proved    = "proved"
-	barrier   = "barrier_documented"
-	exhausted = "budget_exhausted"
+	proved      = "proved"
+	barrier     = "barrier_documented"
+	exhausted   = "budget_exhausted"
+	interrupted = "interrupted"
 )
 
 type RunMeta struct {
@@ -84,7 +94,7 @@ func (m RunMeta) checkFamilies(p admission.Problem) error {
 	got := slices.Clone(m.ContributingFamilies)
 	slices.Sort(got)
 	switch m.Stage4Mode {
-	case "": // Original controller and historical runs have no v4 fields.
+	case "": // Only an owner-attested archive can use the legacy projection.
 		if got == nil && m.StrategistFamily == "" && m.SimplifyOutcome == "" {
 			return nil
 		}
@@ -132,24 +142,22 @@ func (r *run) proof() error {
 	}
 	_, err = inspect(r.root, provenancePath)
 	if errors.Is(err, fs.ErrNotExist) {
-		// T06 retires the unsigned pre-v4 controller. Do not allow this
-		// compatibility path to discard an identifiable v4 generation.
-		if r.meta.Stage4Mode != "" || present(r.root, proofDir+"/run_ledger.jsonl") || present(r.root, tracePath) {
-			return errors.New("missing proof provenance")
-		}
-		if r.archival && present(r.root, legacyPath) {
-			source, err := authenticateSource(r.root, r.policy, r.problem.ChallengeSHA256, "")
-			if err != nil || source.runID != r.problem.RunID || source.prover != r.meta.ProverFamily {
-				return errors.New("invalid historical proof attestation")
-			}
-			r.meta.ContributingFamilies = source.families
-		}
-		return nil
+		return r.legacyProof()
 	}
 	if err != nil {
 		return err
 	}
-	p, err := proof.VerifyProvenance(r.root.Name(), r.policy)
+	return r.signedProof(guard, metaHash, guardHash)
+}
+
+func (r *run) signedProof(guard GuardState, metaHash, guardHash string) error {
+	var p proof.ProofProvenance
+	var err error
+	if r.lease != nil {
+		p, err = r.lease.VerifyProvenance(r.policy)
+	} else {
+		p, err = proof.VerifyProvenance(r.root.Name(), r.policy)
+	}
 	if err != nil {
 		return fmt.Errorf("proof provenance: %w", err)
 	}
@@ -159,7 +167,39 @@ func (r *run) proof() error {
 		p.RunMetaSHA256 != metaHash || p.GuardStateSHA256 != guardHash {
 		return errors.New("unauthorized or mismatched proof provenance")
 	}
+	if err := r.checkTerminal(p, guard); err != nil {
+		return fmt.Errorf("proof provenance: %w", err)
+	}
 	r.bindingsV2.CitationsTraceSHA256 = p.CitationsTraceSHA256
+	r.boundAuditHash = p.AuditReceiptSHA256
+	return nil
+}
+
+func (r *run) legacyProof() error {
+	if !r.archival || r.meta.Stage4Mode != "" {
+		return errors.New("missing proof provenance")
+	}
+	for _, name := range []string{graphPath, falsifyPath, obstructionPath, vaultPath, simplifyPath, proofDir + "/.branches"} {
+		if present(r.root, name) {
+			return errors.New("stripped v4 proof is not a historical archive")
+		}
+	}
+	source, err := authenticateSource(r.root, r.policy, r.problem.ChallengeSHA256, r.legacyAttestation)
+	if err != nil || source.runID != r.problem.RunID || source.prover != r.meta.ProverFamily {
+		return errors.Join(errors.New("invalid historical proof attestation"), err)
+	}
+	r.meta.ContributingFamilies = source.families
+	r.boundAuditHash = source.auditHash
+	return nil
+}
+
+func (r *run) checkAudit() error {
+	if err := r.audit(); err != nil {
+		return err
+	}
+	if r.bindings.AuditReceiptSHA256 != r.boundAuditHash {
+		return errors.New("changed signed audit receipt")
+	}
 	return nil
 }
 
@@ -171,13 +211,476 @@ func (r *run) proofArtifacts() error {
 			return errors.New("proved run requires Lean solutions")
 		}
 		return nil
-	case r.meta.Status == barrier && r.problem.Mode == admission.Moonshot:
-		_, err := document(r.root, barrierPath, maxDocument)
-		return err
-	case r.meta.Status == exhausted && r.problem.Mode == admission.Standard:
+	case r.meta.Status == barrier && r.problem.Mode == admission.Moonshot,
+		r.meta.Status == exhausted && r.problem.Mode == admission.Standard:
+		data, err := document(r.root, barrierPath, maxDocument)
+		if err != nil {
+			return err
+		}
+		return checkBarrier(data)
+	case r.meta.Status == interrupted:
 		return nil
 	}
 	return errors.New("invalid proof status for mode")
+}
+
+// Replay semantics in addition to the cryptographic chain. Recovery and
+// readers must agree about reservations, enrollment and live tab identities.
+type ledgerState struct {
+	families                   []string
+	pending                    map[string]proof.RunLedgerEntry
+	seen                       map[string]bool
+	epochs                     int
+	imported, testOnly, polish bool
+	lastRecovery               string
+}
+
+func replayLedger(entries []proof.RunLedgerEntry) (ledgerState, error) {
+	s := ledgerState{pending: map[string]proof.RunLedgerEntry{}, seen: map[string]bool{}}
+	for _, event := range entries {
+		if err := s.apply(event); err != nil {
+			return s, fmt.Errorf("ledger sequence %d: %w", event.Seq, err)
+		}
+	}
+	slices.Sort(s.families)
+	return s, nil
+}
+
+func (s *ledgerState) apply(e proof.RunLedgerEntry) error {
+	switch e.Event {
+	case "contributor_enrolled":
+		return s.enroll(e)
+	case "import_event":
+		s.imported = true
+	case "epoch_reserved":
+		return s.reserve(e.Epoch)
+	case "worker_launched", "simplify_launch":
+		return s.launch(e)
+	case "worker_retired":
+		return s.retire(e)
+	case "simplify_rollback":
+		s.polish = true
+	case "recovery_preserved_proved", "recovery_interrupted":
+		return s.recovered(e.Event)
+	default:
+		return proof.ErrInvalid
+	}
+	return nil
+}
+
+func (s *ledgerState) enroll(e proof.RunLedgerEntry) error {
+	if s.imported || s.epochs != 0 || s.lastRecovery != "" || slices.Contains(s.families, e.Family) {
+		return proof.ErrInvalid
+	}
+	s.families = append(s.families, e.Family)
+	s.testOnly = s.testOnly || e.Role == "local_test"
+	return nil
+}
+
+func (s *ledgerState) proofOpen() bool { return !s.imported && !s.polish && s.lastRecovery == "" }
+
+func (s *ledgerState) reserve(epoch int) error {
+	if !s.proofOpen() || epoch != s.epochs+1 || len(s.families) == 0 || len(s.pending) > 0 {
+		return errors.New("invalid epoch reservation")
+	}
+	s.epochs = epoch
+	return nil
+}
+
+func (s *ledgerState) launch(e proof.RunLedgerEntry) error {
+	if e.Event == "simplify_launch" {
+		s.polish = true
+		if e.ControllerTabID == "" {
+			return nil
+		} // deterministic compressor
+	} else if !s.proofOpen() || s.epochs < 1 || !slices.Contains(s.families, e.Family) || e.Epoch != 0 && e.Epoch != s.epochs {
+		return errors.New("unreserved proof worker")
+	}
+	if s.seen[e.ControllerTabID] || !tabName.MatchString(e.ControllerTabID) {
+		return errors.New("invalid controller tab identity")
+	}
+	s.seen[e.ControllerTabID] = true
+	s.pending[e.ControllerTabID] = e
+	return nil
+}
+
+func (s *ledgerState) retire(e proof.RunLedgerEntry) error {
+	launch, ok := s.pending[e.ControllerTabID]
+	if !ok || launch.Event != "worker_launched" || e.Family != "" && launch.Family != e.Family || e.Epoch != 0 && launch.Epoch != e.Epoch || e.Role != "" && launch.Role != e.Role {
+		return errors.New("unmatched proof worker retirement")
+	}
+	delete(s.pending, e.ControllerTabID)
+	return nil
+}
+
+func (s *ledgerState) recovered(event string) error {
+	if s.lastRecovery != "" && s.lastRecovery != event {
+		return proof.ErrInvalid
+	}
+	s.lastRecovery = event
+	if event == "recovery_preserved_proved" {
+		for id, launch := range s.pending {
+			if launch.Event == "simplify_launch" {
+				delete(s.pending, id)
+			}
+		}
+	}
+	return nil
+}
+
+func (r *run) checkTerminal(p proof.ProofProvenance, guard GuardState) error {
+	entries, err := proof.VerifyRunLedger(r.root.Name(), r.policy, r.problem.RunID)
+	if err != nil {
+		return err
+	}
+	if err := checkEpochSummary(entries, p, guard); err != nil {
+		return err
+	}
+	var g proof.ProofGraph
+	raw, err := read(r.root, graphPath, 64<<20)
+	if err != nil || digest(raw) != p.ProofGraphSHA256 || proof.Decode(raw, &g) != nil || len(g.Nodes) == 0 {
+		return errors.New("invalid terminal proof graph")
+	}
+	return r.checkGraph(g, p, guard)
+}
+
+func checkEpochSummary(entries []proof.RunLedgerEntry, p proof.ProofProvenance, guard GuardState) error {
+	// Verify the very same snapshot being replayed, even if a cooperating
+	// log writer appended since the first cryptographic generation check.
+	if uint64(len(entries)) < p.LedgerHeadSeq || entries[p.LedgerHeadSeq-1].Digest() != p.LedgerHeadSHA256 {
+		return errors.New("ledger head changed")
+	}
+	for _, entry := range entries[p.LedgerHeadSeq:] {
+		if !strings.HasPrefix(entry.Event, "simplify_") && !strings.HasPrefix(entry.Event, "recovery_") {
+			return errors.New("unsigned generation transition")
+		}
+		if entry.Family != "" && !slices.Contains(p.ContributingFamilies, entry.Family) {
+			return errors.New("new post-head contributor")
+		}
+	}
+	state, err := replayLedger(entries)
+	if err != nil {
+		return err
+	}
+	return state.matches(p, guard)
+}
+
+func (s *ledgerState) matches(p proof.ProofProvenance, guard GuardState) error {
+	families := slices.Clone(p.ContributingFamilies)
+	slices.Sort(families)
+	if s.testOnly || s.epochs != guard.WavesCompleted || guard.Status != p.Status || s.imported != (p.Stage4Mode == "imported_verified") || !s.imported && !slices.Equal(families, s.families) {
+		return errors.New("ledger, guard or contributor summary mismatch")
+	}
+	if (s.lastRecovery == "recovery_interrupted") != (p.Status == interrupted) || (s.lastRecovery == "recovery_preserved_proved" || s.polish) && p.Status != proved {
+		return errors.New("inconsistent recovery status")
+	}
+	for _, launch := range s.pending {
+		if launch.Event == "worker_launched" {
+			return errors.New("unretired proof worker")
+		}
+	}
+	return nil
+}
+
+func (r *run) checkGraph(g proof.ProofGraph, p proof.ProofProvenance, guard GuardState) error {
+	idx, err := g.ProjectLeanIndex(r.root.Name())
+	if err != nil {
+		return err
+	}
+	if err := r.checkVaultNodes(g, p); err != nil {
+		return err
+	}
+	if err := r.checkNodeEvidence(g, p); err != nil {
+		return err
+	}
+	if p.Status == proved {
+		if guard.BestSorryCount != 0 || p.BarrierReportSHA256 != "" {
+			return errors.New("inconsistent verified proof summary")
+		}
+		if err := r.checkPolish(p); err != nil {
+			return err
+		}
+		return r.checkVerifiedNodes(g, idx, p)
+	}
+	return r.checkStoppedGraph(g, p, guard)
+}
+
+func (r *run) checkStoppedGraph(g proof.ProofGraph, p proof.ProofProvenance, guard GuardState) error {
+	if g.Phase != p.Stage4Mode || g.Nodes[0].Status != p.Status || g.Nodes[0].ID != "target" || g.Nodes[0].Name != r.problem.TargetDecl {
+		return errors.New("inconsistent stopped graph")
+	}
+	if present(r.root, solutionDir) || p.AuditReceiptSHA256 != "" || p.SimplifyReceiptSHA256 != "" || r.meta.SimplifyOutcome != "" {
+		return errors.New("non-proof has verified evidence")
+	}
+	if p.Status != interrupted {
+		return r.checkBarrierSummary(g, guard)
+	}
+	return nil
+}
+
+func (r *run) checkPolish(p proof.ProofProvenance) error {
+	s, _, err := readJSON[proof.SimplifyState](r.root, proofDir+"/simplify_state.json")
+	if err != nil || s.Validate() != nil {
+		return errors.New("invalid simplification state")
+	}
+	rec, hash, err := readJSON[proof.SimplifyReceipt](r.root, simplifyPath)
+	if err != nil || hash != p.SimplifyReceiptSHA256 || rec.Validate() != nil || rec.Outcome != s.Status || rec.Outcome != r.meta.SimplifyOutcome {
+		return errors.New("unbound simplification outcome")
+	}
+	return checkPolishAudit(rec, s.Attempted, p.AuditReceiptSHA256)
+}
+
+func checkPolishAudit(rec proof.SimplifyReceipt, attempted bool, auditHash string) error {
+	if rec.Outcome == "pending" {
+		// Generation X remains valid if the mutable one-shot reservation has
+		// already been set but the new receipt did not reach commit.
+		if rec.BaselineAuditSHA256 != auditHash {
+			return errors.New("wrong verified baseline")
+		}
+		return nil
+	}
+	if !attempted || !rec.SandboxEnforced || !rec.ComparatorPass || !rec.LeancheckerPass || rec.FinalAuditSHA256 != auditHash {
+		return errors.New("missing post-proof kernel evidence")
+	}
+	return nil
+}
+
+func (r *run) checkVaultNodes(g proof.ProofGraph, p proof.ProofProvenance) error {
+	idx, hash, err := readJSON[proof.VaultIndex](r.root, vaultPath)
+	if err != nil || hash != p.LemmaVaultIndexSHA256 || idx.Validate() != nil {
+		return errors.New("invalid Vault summary")
+	}
+	if err := r.checkVaultInventory(idx); err != nil {
+		return err
+	}
+	return checkVaultProjection(g, idx)
+}
+
+func checkVaultProjection(g proof.ProofGraph, idx proof.VaultIndex) error {
+	// VerifyProvenance has already replayed each receipt and its standard
+	// axiom set. Bind the corresponding Studio claims to that same index.
+	entries := map[string]proof.VaultEntry{}
+	for _, v := range idx.Entries {
+		entries[v.Slug] = v
+	}
+	for _, n := range g.Nodes {
+		if n.VaultRef == "" {
+			continue
+		}
+		if !vaultNodeMatches(g.Phase, n, entries[n.VaultRef]) {
+			return errors.New("unbound Vault node")
+		}
+		delete(entries, n.VaultRef)
+	}
+	if len(entries) != 0 {
+		return errors.New("missing Vault nodes")
+	}
+	return nil
+}
+
+func vaultNodeMatches(phase string, n proof.ProofNode, v proof.VaultEntry) bool {
+	if v.Slug == "" || v.BranchID != n.BranchID || v.Decl != n.Name {
+		return false
+	}
+	return phase == "verified" || n.Status == "verified" && n.SourceSHA256 == v.SourceSHA256 && n.LiveSourcePath == proofDir+"/lemma_vault/"+v.Slug+".lean"
+}
+
+func (r *run) checkVaultInventory(idx proof.VaultIndex) error {
+	const dir = proofDir + "/lemma_vault/"
+	allowed := map[string]bool{".vault.lock": true, "index.json": true, "receipts": true}
+	for _, v := range idx.Entries {
+		allowed[v.Slug+".lean"] = true
+		allowed["receipts/"+v.Slug+"-"+v.SourceSHA256[:8]+".json"] = true
+	}
+	return fs.WalkDir(r.root.FS(), strings.TrimSuffix(dir, "/"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path+"/" == dir {
+			return nil
+		}
+		rel := strings.TrimPrefix(path, dir)
+		if !allowed[rel] || d.IsDir() != (rel == "receipts") || d.Type()&fs.ModeSymlink != 0 {
+			return errors.New("unindexed Vault evidence")
+		}
+		return nil
+	})
+}
+
+func readProofLog(root *os.Root, name string) ([]byte, error) {
+	f, err := openRegular(root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// Share the writer's inode lock. A parallel interactive screen must
+	// never be decoded halfway through its single durable JSONL append.
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || st.Size() > 64<<20 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return nil, errUnsafe
+	}
+	data, err := io.ReadAll(io.NewSectionReader(f, 0, st.Size()))
+	after, check := inspect(root, name)
+	if err != nil || check != nil || !os.SameFile(st, after) || int64(len(data)) != st.Size() || st.Size() != after.Size() {
+		return nil, errRotated
+	}
+	return data, nil
+}
+
+func readEvidenceLog[T any](root *os.Root, name, hash string) ([]T, error) {
+	raw, err := readProofLog(root, name)
+	if err != nil {
+		return nil, err
+	}
+	if hash != "" && digest(raw) != hash {
+		return nil, errors.New("changed proof evidence log")
+	}
+	var rows []T
+	for len(raw) > 0 {
+		line, rest, ok := bytes.Cut(raw, []byte{'\n'})
+		var row T
+		if !ok || novelty.Decode(line, &row) != nil {
+			return nil, proof.ErrInvalid
+		}
+		rows = append(rows, row)
+		raw = rest
+	}
+	return rows, nil
+}
+
+type screenKey struct {
+	branch string
+	ref    proof.StatementRef
+}
+
+func (r *run) checkNodeEvidence(g proof.ProofGraph, p proof.ProofProvenance) error {
+	records, err := readEvidenceLog[proof.SubLemmaScreenRecord](r.root, falsifyPath, p.FalsifyLogSHA256)
+	if err != nil {
+		return err
+	}
+	obs, err := readEvidenceLog[proof.ObstructionEvent](r.root, obstructionPath, p.ObstructionsSHA256)
+	if err != nil {
+		return err
+	}
+	screens := map[screenKey]proof.SubLemmaScreenRecord{}
+	latest := map[[2]string]int{}
+	for _, s := range records {
+		id := [2]string{s.BranchID, s.NodeID}
+		if s.Validate() != nil || s.NodeRevision <= latest[id] {
+			return errors.New("conflicting screen revision")
+		}
+		latest[id] = s.NodeRevision
+		screens[screenKey{s.BranchID, s.StatementRef}] = s
+	}
+	events := map[string]proof.ObstructionEvent{}
+	for _, e := range obs {
+		s, ok := screens[screenKey{e.BranchID, e.StatementRef}]
+		if !ok || e.Validate() != nil || events[e.ObstructionID].ObstructionID != "" || e.Reason == "falsified" && s.Verdict != "falsified" {
+			return errors.New("unbound or duplicate obstruction revision")
+		}
+		events[e.ObstructionID] = e
+	}
+	for _, n := range g.Nodes {
+		if err := resolveObstructions(n, screens, events); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveObstructions(n proof.ProofNode, screens map[screenKey]proof.SubLemmaScreenRecord, events map[string]proof.ObstructionEvent) error {
+	if n.Status != "falsified" && n.Status != "pruned" && len(n.ObstructionIDs) == 0 {
+		return nil
+	}
+	s, ok := screens[screenKey{n.BranchID, n.StatementRef()}]
+	if !ok || len(n.ObstructionIDs) == 0 {
+		return errors.New("missing exact node screen or obstruction revision")
+	}
+	refuted := false
+	for _, id := range n.ObstructionIDs {
+		e, ok := events[id]
+		if !ok || e.BranchID != n.BranchID || e.StatementRef != n.StatementRef() {
+			return errors.New("stale obstruction revision")
+		}
+		refuted = refuted || e.Reason == "falsified"
+	}
+	if n.Status == "falsified" && (!refuted || !s.WitnessReplayed || s.Verdict != "falsified") {
+		return errors.New("unreplayed refutation")
+	}
+	return nil
+}
+
+// The closed graph wire has no separate count field. Recompute the verified
+// census from the exact Solution bytes, including private module-local names,
+// rather than accepting a subset of otherwise well-formed visible nodes.
+func (r *run) checkVerifiedNodes(g proof.ProofGraph, idx proof.LeanIndex, p proof.ProofProvenance) error {
+	audit, hash, err := readJSON[verifier.Receipt](r.root, auditPath)
+	if err != nil || hash != p.AuditReceiptSHA256 {
+		return errors.New("changed proof inventory")
+	}
+	pin, err := proof.PinDir(r.root.Name())
+	if err != nil {
+		return err
+	}
+	defer pin.Close()
+	files, err := snapshotImport(r.root, pin, audit)
+	if err != nil {
+		return err
+	}
+	decls, err := paper.SolutionDeclarations(files)
+	if err != nil || len(decls) != len(idx.Nodes) {
+		return errors.New("verified graph declaration count mismatch")
+	}
+	byKey, err := verifiedNodeIndex(g, audit.ResolvedProofDecl)
+	if err != nil {
+		return err
+	}
+	return checkDeclarationEdges(decls, byKey)
+}
+
+func verifiedNodeIndex(g proof.ProofGraph, target string) (map[string]proof.ProofNode, error) {
+	byKey := map[string]proof.ProofNode{}
+	found := false
+	for _, n := range g.Nodes {
+		if n.File == "" {
+			continue
+		}
+		key := n.File + "\x00" + n.Name
+		if n.Status != "verified" || n.SorryCount != 0 || byKey[key].ID != "" {
+			return nil, proof.ErrInvalid
+		}
+		byKey[key] = n
+		found = found || n.Name == target
+	}
+	if !found {
+		return nil, errors.New("missing verified target")
+	}
+	return byKey, nil
+}
+
+func checkDeclarationEdges(decls []paper.LeanDecl, byKey map[string]proof.ProofNode) error {
+	ids := map[string]string{}
+	for _, d := range decls {
+		n := byKey[d.File+"\x00"+d.Name]
+		if n.ID == "" || n.Kind != d.Kind || n.Start != d.LineStart || n.End != d.LineEnd || n.LeanStatementSHA256 != digest([]byte(d.Signature)) {
+			return errors.New("verified graph statement mismatch")
+		}
+		ids[d.SolutionKey()] = n.ID
+	}
+	for _, d := range decls {
+		n := byKey[d.File+"\x00"+d.Name]
+		deps := make([]string, len(d.Dependencies))
+		for i, key := range d.Dependencies {
+			deps[i] = ids[key]
+		}
+		if !slices.Equal(n.Deps, deps) {
+			return errors.New("verified prerequisite mismatch")
+		}
+	}
+	return nil
 }
 
 // Do not skip hidden directories: the receipt must cover even an extra source

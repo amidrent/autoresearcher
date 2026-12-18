@@ -16,6 +16,7 @@ func cmdPipelineCheck(ctx context.Context, args []string, cfg runConfig) (int, e
 	fs := flag.NewFlagSet("pipeline-check", flag.ContinueOnError)
 	fs.IntVar(&opts.ThroughStage, "through-stage", 7, "last stage to check (1..7)")
 	fs.StringVar(&opts.ArchiveManifest, "archive-manifest", "", "owner-signed v3 manifest (historical audit only)")
+	fs.StringVar(&opts.LegacyAttestation, "legacy-attestation", "", "owner-signed pre-v4 proof attestation (archive only)")
 	if err := a.parse(fs, args, cfg.stderr); err != nil {
 		return 2, err
 	}
@@ -64,12 +65,21 @@ func cmdProofRun(ctx context.Context, args []string, cfg runConfig) (int, error)
 	fs := flag.NewFlagSet("proof-run", flag.ContinueOnError)
 	fs.StringVar(&opts.TelemetryDB, "telemetry-db", "", "optional proof guard telemetry ledger")
 	fs.StringVar(&opts.LeanRoot, "lean-root", "", "verification/lean directory")
-	fs.StringVar(&opts.WorkerCmd, "worker-cmd", "", "test worker shell command (isolated process group)")
+	fs.StringVar(&opts.WorkerCmd, "worker-cmd", "", "non-authoritative test worker shell command (isolated process group)")
+	fs.IntVar(&opts.FastPassMinutes, "fast-pass-minutes", 8, "STANDARD Fast Pass cap (clamped to 1..8 minutes)")
+	fs.StringVar(&opts.StrategistFamily, "strategist-family", "", "planning family (default: prover family)")
+	fs.IntVar(&opts.MaxMidproofQueries, "max-midproof-queries", 12, "run-wide public lookup quota (1..12)")
+	fs.StringVar(&opts.CredentialsEnv, "credentials-env", "", "external registry credentials for keyed lookups")
+	fs.BoolVar(&opts.Recover, "recover", false, "recover an interrupted signed generation without resuming compute")
 	fs.DurationVar(&opts.PollInterval, "poll-interval", 15*time.Second, "proof observation interval")
 	if err := a.parse(fs, args, cfg.stderr); err != nil {
 		return 2, err
 	}
-	opts.RunDir, opts.PolicyPath = a.runDir, a.policy
+	opts.RunDir, opts.PolicyPath, opts.RepoRoot = a.runDir, a.policy, cfg.repoRoot
+	opts.FastPassMinutes = max(1, min(opts.FastPassMinutes, 8))
+	if opts.MaxMidproofQueries < 1 || opts.MaxMidproofQueries > 12 {
+		return 2, errors.New("--max-midproof-queries must be 1..12")
+	}
 	meta, err := pipeline.ProofRun(ctx, opts)
 	code := 0
 	if errors.Is(err, pipeline.ErrGuardStop) {

@@ -3,15 +3,366 @@ package pipeline
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/proof"
 )
+
+func hintIDs(events []HintEvent) []string {
+	ids := make([]string, len(events))
+	for i, event := range events {
+		ids[i] = event.HintID
+	}
+	return ids
+}
+
+func (e *proofEngine) syncInbox() ([]HintEvent, error) {
+	if err := syncHintsAtBoundary(e.root, e.guard.WavesCompleted); err != nil {
+		return nil, err
+	}
+	var inbox []HintEvent
+	raw, err := e.pin.ReadFile(hintInbox, maxSource)
+	if err != nil || novelty.Decode(raw, &inbox) != nil {
+		return nil, errors.New("invalid hint inbox")
+	}
+	return inbox, nil
+}
+
+func (e *proofEngine) appendACKs(ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	hintsMu.Lock()
+	defer hintsMu.Unlock()
+	f, err := lockHints(e.root, hintACK, true)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	previous, err := hintBytes(e.root, hintACK, f)
+	if err != nil {
+		return err
+	}
+	batch := make([]HintEvent, len(ids))
+	for i, id := range ids {
+		batch[i] = HintEvent{HintID: id, Wave: e.guard.WavesCompleted, Status: "acknowledged", Source: "strategist_controller", Timestamp: timestamp()}
+	}
+	return appendHints(e.root, hintACK, f, previous, batch)
+}
+
+func (e *proofEngine) triage(ctx context.Context) error {
+	before := hintIDs(e.inbox)
+	inbox, err := e.syncInbox()
+	if err != nil {
+		return err
+	}
+	e.inbox = inbox
+	if len(e.schedule.active) > 0 && slices.ContainsFunc(inbox, func(h HintEvent) bool { return !slices.Contains(before, h.HintID) }) {
+		return e.strategize(ctx, "hint_triage", nil)
+	}
+	return nil
+}
+
+func (e *proofEngine) plans() []proof.BlueprintBranch {
+	var out []proof.BlueprintBranch
+	for _, b := range e.schedule.ranked() {
+		out = append(out, b.plan)
+	}
+	return out
+}
+
+const strategistTask = `Plan a Lean proof of the exact Challenge target. Use the graph, Vault, screens, obstructions and hints as evidence. Return only this closed structured_json shape, all keys mandatory:
+{"schema_version":"ar.blueprint_plan.v1","mode":"MODE","acknowledged_hint_ids":[],"hint_plan_bindings":[],"midproof_queries":[],"query_dispositions":[],"branches":[{"branch_id":"b01","strategy_summary":"...","nodes":[{"node_id":"base","node_revision":1,"parent_node_id":"target","depth":1,"deps":[],"critical":true,"lean_statement":"True","tactic_family":"simp","falsify_spec":{"schema_version":"ar.sublemma_check.v1","node_id":"base","node_revision":1,"lean_statement_sha256":"","lean_statement":"True","kind":"auto","variables":[],"assumptions":[],"conclusion":"","smt2_conclusion":""}}]}]}
+Use real propositions, not the example. Leave the digest explicitly empty for controller computation. Use unique lower-case node slugs (up to 32 characters); deps are prerequisite slugs in that branch. Increase revision on statement changes. Preserve recursive child depths and parent links. Return the complete active portfolio except split_sorry: only the requested branch and 2..4 NEW children at parent_depth+1, linking to parent_node_id. Do not depend on the parent. Only use current or next allocated branch IDs, in order. New nodes outside splits have depth 1. Bind each ACK to {hint_id,action,branch_id,node_ids} using spawn_branch, augment_constraints or a structural pivot_branch; prose alone is insufficient. In hint_triage apply every delivered hint. Optional public lookups: {source,query,branch_id,top_k}, source one of loogle_mathlib4, arxiv_api, openalex_works, github_code, formal_conjectures. On refinement classify every delivered result with {query_id,disposition,citation_key,canonical_id,discard_reason}: used_in_plan with an actual hit or discarded with reason; unused strings empty.`
+
+func (e *proofEngine) strategistRequest(mode string, split *splitRequest) (runnerRequest, error) {
+	evidence, err := e.evidence()
+	if err != nil {
+		return runnerRequest{}, err
+	}
+	if split != nil {
+		src, err := e.pin.ReadFile(branchDir(split.BranchID)+"/"+split.File, maxSource)
+		if err != nil {
+			return runnerRequest{}, err
+		}
+		evidence[split.File] = src
+	}
+	family := e.options.StrategistFamily
+	if family == "" {
+		family = e.problem.ProverFamily
+	}
+	state, err := novelty.Canonical(struct {
+		Mode      string                  `json:"mode"`
+		Capacity  int                     `json:"max_branches"`
+		Slots     []string                `json:"available_ids"`
+		Active    []proof.BlueprintBranch `json:"ranked_active_branches"`
+		Split     *splitRequest           `json:"split,omitzero"`
+		CanLookup bool                    `json:"can_request_lookup"`
+	}{mode, e.schedule.capacity, e.schedule.slots(), e.plans(), split, !e.refined})
+	if err != nil {
+		return runnerRequest{}, err
+	}
+	task := strings.Replace(strategistTask, "MODE", mode, 1) + "\nCurrent controller state: " + string(state)
+	return runnerRequest{Role: "strategist", Family: family, Task: task, Evidence: evidence}, nil
+}
+
+// The only digest placeholder accepted from the isolated (shell-less)
+// planner is an explicitly present empty string. Never repair a supplied
+// wrong hash, omission, revision, or solver/Lean statement discrepancy.
+func decodePlan(raw []byte, mode string, delivered []string) (proof.BlueprintPlan, error) {
+	var p proof.BlueprintPlan
+	if err := novelty.Decode(raw, &p); err != nil {
+		return p, err
+	}
+	for _, b := range p.Branches {
+		for i := range b.Nodes {
+			s := &b.Nodes[i].FalsifySpec
+			if s.LeanStatementSHA256 == "" {
+				s.LeanStatementSHA256 = digest([]byte(s.LeanStatement))
+			}
+		}
+	}
+	if p.Validate() != nil || p.Mode != mode {
+		return p, errors.New("invalid blueprint plan")
+	}
+	if err := proof.ValidateQueryDispositions(delivered, p.QueryDispositions); err != nil {
+		return p, fmt.Errorf("query_dispositions: %w", err)
+	}
+	return p, nil
+}
+
+func (e *proofEngine) lookup(ctx context.Context, turn *proof.StrategistTurn, p proof.BlueprintPlan, req *runnerRequest) ([]string, error) {
+	if e.refined || len(p.MidproofQueries) > e.options.MaxMidproofQueries {
+		return nil, proof.ErrMidproofQuota
+	}
+	e.refined = true
+	client := proof.Retriever{RunDir: e.root.Name(), PolicyPath: e.policyPath, CredentialsEnv: e.options.CredentialsEnv, MaxQueries: e.options.MaxMidproofQueries, StrategistTokenFile: turn.TokenFile(), Transport: e.tools.transport}
+	branches := byBranch(p.Branches)
+	var delivered []string
+	for _, q := range p.MidproofQueries {
+		if _, ok := branches[q.BranchID]; !ok {
+			return nil, proof.ErrInvalid
+		}
+		refs, err := client.Lookup(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := novelty.Canonical(refs)
+		if err != nil {
+			return nil, err
+		}
+		req.Evidence[proofDir+"/retrieved_refs/"+refs.QueryID+".json"] = raw
+		delivered = append(delivered, refs.QueryID)
+	}
+	raw, err := novelty.Canonical(p)
+	if err != nil {
+		return nil, err
+	}
+	req.Evidence[blueprintPath] = raw
+	req.Task += "\nRefine that plan in the same mode using the retrieved_refs files. No more queries. Required dispositions: " + strings.Join(delivered, ", ")
+	return delivered, nil
+}
+
+// Mint a separate host-only capability for each turn, including refinement.
+// Close it before another role, a child screen or a second turn can start.
+func (e *proofEngine) askStrategist(ctx context.Context, mode string, split *splitRequest) (proof.BlueprintPlan, error) {
+	req, err := e.strategistRequest(mode, split)
+	var plan proof.BlueprintPlan
+	if err != nil {
+		return plan, err
+	}
+	var delivered []string
+	ask := func() (err error) {
+		turn, err := proof.BeginStrategistTurn(e.root.Name())
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, turn.Close()) }()
+		raw, err := e.callRunner(ctx, req)
+		if err != nil {
+			return err
+		}
+		plan, err = decodePlan(raw, mode, delivered)
+		if err != nil {
+			return err
+		}
+		if err := checkDeliveredHits(plan.QueryDispositions, req.Evidence); err != nil {
+			return err
+		}
+		if len(plan.MidproofQueries) == 0 {
+			return nil
+		}
+		if _, _, err = e.previewPlan(plan, split); err != nil {
+			return err
+		}
+		delivered, err = e.lookup(ctx, turn, plan, &req)
+		return err
+	}
+	if err = ask(); err == nil && len(delivered) > 0 {
+		err = ask()
+	}
+	return plan, err
+}
+
+// Reject invented bibliography identities before spending a Formalizer
+// turn. FinalizeWinningCitations rechecks the durable bytes at commit time.
+func checkDeliveredHits(dispositions []proof.QueryDisposition, evidence map[string][]byte) error {
+	for _, q := range dispositions {
+		if q.Disposition == "discarded" {
+			continue
+		}
+		var refs proof.RetrievedRefs
+		raw := evidence[proofDir+"/retrieved_refs/"+q.QueryID+".json"]
+		if novelty.Decode(raw, &refs) != nil || refs.QueryID != q.QueryID || !slices.ContainsFunc(refs.Hits, func(h novelty.MidproofHit) bool {
+			return (q.CitationKey == "" || q.CitationKey == h.CitationKey) && (q.CanonicalID == "" || q.CanonicalID == h.CanonicalID)
+		}) {
+			return errors.New("query_dispositions: undelivered citation identity")
+		}
+	}
+	return nil
+}
+
+func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([]proof.BlueprintBranch, proof.ProofGraph, error) {
+	plans := p.Branches
+	var graph proof.ProofGraph
+	if split != nil {
+		if len(p.Branches) != 1 || p.Branches[0].BranchID != split.BranchID || len(p.AcknowledgedHintIDs) != 0 {
+			return nil, graph, proof.ErrInvalid
+		}
+		b := e.schedule.active[split.BranchID]
+		if b == nil {
+			return nil, graph, proof.ErrInvalid
+		}
+		next, err := splitPlan(b, split.Parent, p.Branches[0].Nodes)
+		if err != nil {
+			return nil, graph, err
+		}
+		plans = e.plans()
+		for i, old := range plans {
+			if old.BranchID == split.BranchID {
+				plans[i] = next
+			}
+		}
+	} else {
+		if err := e.schedule.checkAllocation(plans); err != nil {
+			return nil, graph, err
+		}
+		for _, bp := range plans {
+			b := e.schedule.active[bp.BranchID]
+			if b == nil {
+				b = newBranch(bp.BranchID)
+			}
+			for _, n := range bp.Nodes {
+				if err := b.checkRevision(n); err != nil {
+					return nil, graph, err
+				}
+			}
+		}
+	}
+	if err := validateHintBindings(e.plans(), p, hintIDs(e.inbox)); err != nil {
+		return nil, graph, err
+	}
+	if p.Mode == "hint_triage" && len(p.AcknowledgedHintIDs) != len(e.inbox) {
+		return nil, graph, errors.New("unresolved delivered hints at triage")
+	}
+	graph, err := e.planGraph(plans)
+	return plans, graph, err
+}
+
+func (e *proofEngine) strategize(ctx context.Context, mode string, split *splitRequest) error {
+	p, err := e.askStrategist(ctx, mode, split)
+	if err != nil {
+		return err
+	}
+	plans, g, err := e.previewPlan(p, split)
+	if err != nil {
+		return err
+	}
+	if split != nil {
+		e.schedule.active[split.BranchID].splits[split.Parent]++
+	}
+	active := map[string]*branch{}
+	for _, bp := range plans {
+		b := e.schedule.active[bp.BranchID]
+		if b == nil {
+			b = newBranch(bp.BranchID)
+			e.schedule.allocated++
+		}
+		b.plan = bp
+		active[b.id()] = b
+	}
+	e.schedule.active, e.graph = active, g
+	e.dispositions = append(e.dispositions, p.QueryDispositions...)
+	p.Branches = plans
+	if err = e.writeJSON(blueprintPath, p); err != nil {
+		return err
+	}
+	if err = e.checkpoint("strategist:" + mode); err != nil {
+		return err
+	}
+	if err = e.appendACKs(p.AcknowledgedHintIDs); err != nil {
+		return err
+	}
+	if err = syncHintsAtBoundary(e.root, e.guard.WavesCompleted); err != nil {
+		return err
+	}
+	// Do not silently consume hints arriving while the planner was working.
+	e.inbox = slices.DeleteFunc(e.inbox, func(h HintEvent) bool { return slices.Contains(p.AcknowledgedHintIDs, h.HintID) })
+	return adjudicate(e.schedule.ranked(), func(b *branch) error { return e.screenPlan(ctx, b, split) })
+}
+
+func (e *proofEngine) screenPlan(ctx context.Context, b *branch, split *splitRequest) error {
+	check := e.tools.check
+	if check == nil {
+		check = e.falsifier.ScreenSubLemma
+	}
+	for _, n := range b.plan.Nodes {
+		spec := plannedCheck(b.id(), n)
+		key := screenKey{b.id(), spec.StatementRef}
+		record, seen := e.screened[key]
+		if !seen {
+			var err error
+			record, err = check(ctx, e.root.Name(), b.id(), spec)
+			if err != nil {
+				return err
+			}
+			if record.Validate() != nil || record.StatementRef != spec.StatementRef || record.BranchID != b.id() {
+				return proof.ErrInvalid
+			}
+			e.screened[key] = record
+		}
+		if record.Verdict != "falsified" {
+			continue
+		}
+		if err := e.absorbObstructions(); err != nil {
+			return err
+		}
+		if node := graphNode(&e.graph, record.NodeID); node == nil || node.Status != "falsified" {
+			return errors.New("missing replayed obstruction")
+		}
+		if n.Critical {
+			b.pruneReason = "critical_node_falsified"
+			if split != nil && split.BranchID == b.id() && n.ParentNodeID == split.Parent {
+				b.pruneReason = "recursive_child_falsified"
+			}
+		}
+	}
+	if b.pruneReason != "" {
+		return e.prune(b, b.pruneReason)
+	}
+	return nil
+}
 
 // Pi persists an append-only journal per session, not one file per goal or
 // wave. Pin one new journal and consume only complete records up to each EOF.
