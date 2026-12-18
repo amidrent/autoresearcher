@@ -75,13 +75,15 @@ def test_namespace_and_role_tools(tmp_path, role, family):
         assert any(cmd[i:i+2] == ["--tmpfs", private] for i in range(len(cmd)))
     for secret in ("credentials.env", "observer.token", "04_proof/.strategist_token"):
         assert any(m[:2] == ["--ro-bind", "/dev/null"] and m[2].endswith(secret) for m in mounts)
-    tools = cmd[cmd.index("--tools") + 1].split(",")
+    tools = cmd[cmd.index("--tools") + 1]
+    assert ("ar_tools" in tools.split(",")) == (role != "strategist")
     assert "bash" not in tools
     if role in RUN["RO"]:
-        assert "--bind-fd" not in cmd and not set(tools) & {"write", "edit"}
+        assert "--bind-fd" not in cmd
+        assert tools == ("read,grep,find,ls" if role == "strategist" else "read,grep,find,ls,ar_tools")
     else:
         assert ["--bind-fd", "@solution", str(evidence / "Solution")] in mounts
-        assert set(tools) >= {"read", "write", "edit"}
+        assert tools == "read,grep,find,ls,write,edit,ar_tools"
     assert (["--ro-bind-fd", "@socket", "/run/ar-tools.sock"] in mounts) == (role != "strategist")
     assert ("--extension" in cmd) == (role != "strategist")
 

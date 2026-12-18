@@ -353,6 +353,7 @@ type importBinding struct {
 func (r *run) publishImport(lock *proof.RunMutation, stage *proof.PinnedDir, trust string, s importSource, rec verifier.Receipt) (RunMeta, error) {
 	var zero RunMeta
 	meta := RunMeta{Status: proved, Stage4Mode: "imported_verified", ProverFamily: r.problem.ProverFamily, ContributingFamilies: slices.Clone(s.families), SimplifyOutcome: "pending"}
+	slices.Sort(meta.ContributingFamilies)
 	if err := meta.checkFamilies(r.problem); err != nil {
 		return zero, err
 	}

@@ -258,6 +258,7 @@ def sandbox(args, home, evidence, out, auth, mounts):
     if args.role in RW:
         pi[pi.index("--tools")+1] += ",write,edit"
     if "socket" in mounts:
+        pi[pi.index("--tools")+1] += ",ar_tools"
         pi += ["--extension", "/run/ar-tools.mjs"]
     return cmd + ["--chdir", str(evidence), "--", *pi]
 

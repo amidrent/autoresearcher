@@ -146,6 +146,25 @@ func forbiddenImport(t *testing.T) verifyFunc {
 	}
 }
 
+func TestProofImportCanonicalLegacyFamilies(t *testing.T) {
+	src := historicalProof(t)
+	d, o, b := importDestination(t, src)
+	e := artifact[proof.LegacyEnvelope](t, src, legacyPath)
+	e.Attestation.SourceContributingFamilies = []string{"openai", "google"}
+	sig, err := novelty.SignV3(o.TrustDir, src.K.P, novelty.V4LegacyRunAttestation, e.Attestation)
+	must(t, err)
+	e.Signature = sig
+	testkeys.Write(t, src.Path(legacyPath), e)
+	meta, err := proofImport(t.Context(), o, importVerifier(t, d, b), b)
+	must(t, err)
+	p, err := proof.VerifyProvenance(d.Dir, d.K.P)
+	must(t, err)
+	want := []string{"google", "openai"}
+	if !slices.Equal(meta.ContributingFamilies, want) || !slices.Equal(p.ContributingFamilies, want) {
+		t.Fatal("non-canonical imported contributors", meta.ContributingFamilies, p.ContributingFamilies)
+	}
+}
+
 func TestProofImportRejectSourceBeforeCompute(t *testing.T) {
 	for _, kind := range []string{"non-authoritative", "unsigned", "bad-sweep", "bad-ledger", "wrong-challenge", "wrong-run", "wrong-solution", "extra", "alias", "legacy-no-owner", "legacy-wrong-key", "legacy-meta", "legacy-audit", "legacy-guard", "legacy-solution", "legacy-false", "legacy-shrunk", "legacy-v4", "legacy-unbound"} {
 		t.Run(kind, func(t *testing.T) {

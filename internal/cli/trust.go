@@ -210,9 +210,11 @@ func safeTrustDirectory(d *os.Root, lst os.FileInfo, private bool) bool {
 }
 
 // Child creation, opening and identity checks stay relative to the locked fd.
-func trustChild(d *os.Root, name string) (*os.Root, error) {
-	if err := d.Mkdir(name, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
+func trustChild(d *os.Root, name string, create bool) (*os.Root, error) {
+	if create {
+		if err := d.Mkdir(name, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
 	}
 	child, err := d.OpenRoot(name)
 	if err != nil {
@@ -240,12 +242,21 @@ func (c trustConfig) install(ctx context.Context) error {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return errors.New("cannot lock trust root")
 	}
-	keys, err := trustChild(d, "keys")
+	_, policyErr := d.Lstat(policyFile)
+	reuse := !c.force && !errors.Is(policyErr, os.ErrNotExist)
+	keys, err := trustChild(d, "keys", !reuse)
 	if err != nil {
 		return err
 	}
 	defer keys.Close()
-	runners, err := trustChild(d, "runners")
+	// Reject invalid material before creating runners or indexing Mathlib.
+	// Recheck at install time in case it changed during the build.
+	if reuse {
+		if err := checkExistingKeys(d, keys, trustRoles()); err != nil {
+			return err
+		}
+	}
+	runners, err := trustChild(d, "runners", true)
 	if err != nil {
 		return err
 	}
@@ -341,11 +352,16 @@ func trustPolicy(pubs map[string][]byte) novelty.Policy {
 	return p
 }
 
-func installPolicy(d, keys *os.Root, force bool) error {
+func trustRoles() []string {
 	roles := []string{"owner", "sweep"}
 	for _, route := range reviewRoutes {
 		roles = append(roles, "redteam-"+route.family)
 	}
+	return roles
+}
+
+func installPolicy(d, keys *os.Root, force bool) error {
+	roles := trustRoles()
 	if !force {
 		if _, err := d.Lstat(policyFile); !errors.Is(err, os.ErrNotExist) {
 			return checkExistingKeys(d, keys, roles)

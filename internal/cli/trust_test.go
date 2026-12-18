@@ -541,6 +541,17 @@ func TestTrustProofInstallAndOfflineIndex(t *testing.T) {
 		}
 	}
 	args = append(args, "--lean-root", lean)
+	owner := filepath.Join(trust, "keys", "owner.ed25519")
+	if err := os.Rename(owner, owner+".missing"); err != nil {
+		t.Fatal(err)
+	}
+	runTrust(t, 2, args...)
+	if _, err := os.Lstat(filepath.Join(trust, "mathlib-index")); !os.IsNotExist(err) {
+		t.Fatal("indexed Mathlib before rejecting incomplete trust material")
+	}
+	if err := os.Rename(owner+".missing", owner); err != nil {
+		t.Fatal(err)
+	}
 	preserved := checkTrust(t, trust, runTrust(t, 0, args...))
 	for name, key := range keys {
 		if preserved[name] != key {
