@@ -221,6 +221,8 @@ def smt_symbol(name: str) -> str:
         "not",
         "div",
         "ite",
+        "distinct",
+        "xor",
         "assert",
         "exists",
         "as",

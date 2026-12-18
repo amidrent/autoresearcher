@@ -439,7 +439,8 @@ func (f Falsifier) ScreenSubLemma(ctx context.Context, root, branch string, s Su
 		return r, err
 	}
 	gate := newHelperGate(HelperScreenOptions{RunRoot: root, BranchID: branch, Falsifier: f})
-	return gate.screenOne(ctx, d, h, s)
+	r, err = gate.screenOne(ctx, d, h, s)
+	return r, errors.Join(err, d.checkFile(lock, ".helper_screen.lock"))
 }
 
 // ToolRequest is the entire worker-side protocol. Roles, branch, trust roots,
@@ -465,12 +466,12 @@ func LeanToolAllowed(role, tool string) bool {
 		return false
 	}
 }
-func positiveArg(v any, limit int) (int, bool) {
+func integerArg(v any, min, max int) (int, bool) {
 	switch x := v.(type) {
 	case int:
-		return x, x > 0 && x <= limit
+		return x, x >= min && x <= max
 	case float64:
-		return int(x), x > 0 && x <= float64(limit) && x == float64(int(x))
+		return int(x), x >= float64(min) && x <= float64(max) && x == float64(int(x))
 	default:
 		return 0, false
 	}
@@ -505,11 +506,13 @@ func leanArguments(req ToolRequest) (string, map[string]any, error) {
 				return "", nil, ErrInvalid
 			}
 		default:
-			limit := 1000000
-			if strings.HasPrefix(k, "max_") || k == "resolve_details" {
-				limit = 256
+			min, max := 1, 1000000
+			if k == "resolve_details" {
+				min, max = 0, 256
+			} else if strings.HasPrefix(k, "max_") {
+				max = 256
 			}
-			if _, ok := positiveArg(v, limit); !ok {
+			if _, ok := integerArg(v, min, max); !ok {
 				return "", nil, ErrInvalid
 			}
 		}
@@ -599,7 +602,7 @@ func (p *ToolProxy) loogle(ctx context.Context, args map[string]any) (json.RawMe
 	}
 	limit := 10
 	if v, present := args["limit"]; present {
-		limit, ok = positiveArg(v, 100)
+		limit, ok = integerArg(v, 1, 100)
 		if !ok {
 			return nil, ErrInvalid
 		}

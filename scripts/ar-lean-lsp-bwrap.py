@@ -33,13 +33,15 @@ NAME = rf"{IDENT}(?:\.{IDENT})*"
 # Do not anchor declaration keywords: attributes, private/protected modifiers,
 # line breaks and `... in theorem` must not let a helper escape the gate.
 COMMAND = re.compile(
-    rf"(?<![\w'!?])(?P<decl>theorem|lemma)(?![\w'!?])|"
+    rf"(?<![\w'!?.])(?:(?P<decl>theorem|lemma)|"
+    rf"def|abbrev|structure|inductive|class|instance|example|opaque|axiom)(?![\w'!?])|"
     rf"^[ \t]*(?:(?:public|noncomputable)[ \t]+)*(?P<scope>namespace|section|end)"
     rf"(?:[ \t]+(?P<name>{NAME}))?[ \t]*$",
     re.MULTILINE,
 )
 DECL_NAME = re.compile(rf"\s*(?P<name>{NAME}|«[^»]+»)")
-LOCAL_BINDING = re.compile(r"(?:let|have|suffices)\b")
+LOCAL_BINDING = re.compile(r"(?:letI?|haveI?|set|obtain)\b")
+PROOF_START = re.compile(r"where\b|\|(?=(?:[^|:]|:(?!=))*?=>)")
 CLOSERS = {"(": ")", "[": "]", "{": "}", "⟨": "⟩", "⦃": "⦄"}
 
 
@@ -55,10 +57,9 @@ def _header(mask: str, start: int, limit: int) -> tuple[int, int]:
         elif char in CLOSERS.values():
             if not stack or char != stack.pop():
                 raise ValueError("unbalanced declaration")
-        elif not stack and colon is not None and char in "lhs" and mask[pos - 1].isspace():
-            if LOCAL_BINDING.match(mask, pos):
-                assignments += 1
-        elif char == ":" and not stack:
+        elif stack:
+            continue
+        elif char == ":":
             if mask.startswith(":=", pos):
                 if colon is None:
                     break
@@ -68,35 +69,55 @@ def _header(mask: str, start: int, limit: int) -> tuple[int, int]:
                 return colon, pos
             if colon is None:
                 colon = pos
+        elif colon is not None and mask[pos - 1].isspace():
+            if PROOF_START.match(mask, pos, limit):
+                return colon, pos
+            if LOCAL_BINDING.match(mask, pos, limit):
+                assignments += 1
     # A malformed/ambiguous header is not evidence that the file has no helpers.
     raise ValueError("expected explicit declaration type and proof")
 
 
-def _statement(source: str, mask: str, start: int, limit: int) -> str:
+def _binder_groups(text: str):
+    """Split only outer binders; _header already checked delimiter balance."""
+    depth = 0
+    for pos, char in enumerate(text):
+        if not depth:
+            if char.isspace():
+                continue
+            if char not in "({":
+                yield ""  # Preserve the entire unsupported telescope verbatim.
+                return
+            start = pos + 1
+        if char in CLOSERS:
+            depth += 1
+        elif char in CLOSERS.values():
+            depth -= 1
+            if not depth:
+                yield text[start:pos]
+
+
+def _statement(mask: str, start: int, limit: int) -> str:
     colon, end = _header(mask, start, limit)
-    body = source[colon + 1 : end].strip()
+    body = mask[colon + 1 : end].strip()
     if not body:
         raise ValueError("empty theorem type")
-    binders = source[start:colon].strip()
+    binders = mask[start:colon].strip()
     if not binders:
         return body
     # Canonicalize explicit arithmetic parameters and named premises into the
     # same forall/arrow form as blueprint statements. Keep other binders intact
     # so the translator can explicitly record inconclusive_unsupported.
     params, premises = [], []
-    for match in re.finditer(r"\([^()]*\)", binders):
-        group = match[0]
-        key, sep, value = group[1:-1].partition(":")
+    for group in _binder_groups(binders):
+        key, sep, value = group.partition(":")
         if not sep or not key.strip() or not value.strip():
-            break
-        if not premises and value.strip() in ("ℕ", "ℤ", "ℝ", "Nat", "Int", "Real"):
-            params.append(group)
+            return f"∀ {binders}, {body}"
+        if value.strip() in ("ℕ", "ℤ", "ℝ", "Nat", "Int", "Real"):
+            params.append(f"({group})")
         else:
-            premises.append(group)
-    if "".join(("".join(params + premises)).split()) != "".join(binders.split()):
-        return f"∀ {binders}, {body}"
-    for premise in reversed(premises):
-        hypothesis = premise[1:-1].split(":", 1)[1].strip()
+            premises.append(value.strip())
+    for hypothesis in reversed(premises):
         body = f"({hypothesis}) → {body}"
     return (f"∀ {' '.join(params)}, " if params else "") + body
 
@@ -113,14 +134,17 @@ def screen_files(files: dict[str, str]) -> list[dict[str, str]]:
         for i, cmd in enumerate(commands):
             scope = cmd["scope"]
             if scope == "end":
-                if scopes:
-                    scopes.pop()
+                del scopes[-len((cmd["name"] or "").split(".")) :]
                 continue
             if scope:
-                scopes.append(cmd["name"] if scope == "namespace" else "")
+                scopes.extend(cmd["name"].split(".") if scope == "namespace" else [""])
+                continue
+            if not cmd["decl"]:
                 continue
             match = DECL_NAME.match(mask, cmd.end())
             if not match:
+                if source[cmd.end() :].lstrip().startswith(":"):  # structure field `lemma : T`
+                    continue
                 raise ValueError("unsupported declaration name")
             name = source[match.start("name") : match.end("name")]
             if name.startswith("_root_."):
@@ -128,7 +152,7 @@ def screen_files(files: dict[str, str]) -> list[dict[str, str]]:
             else:
                 name = ".".join([s for s in scopes if s] + [name])
             limit = commands[i + 1].start() if i + 1 < len(commands) else len(mask)
-            statement = _statement(source, mask, match.end(), limit)
+            statement = _statement(mask, match.end(), limit)
             result.append({"file": path, "name": name, "lean_statement": statement})
     return result
 

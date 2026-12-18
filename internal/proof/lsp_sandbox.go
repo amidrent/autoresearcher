@@ -238,6 +238,27 @@ type frozenArtifact struct {
 	sha256 string
 }
 
+// Called only with the permanent branch lock held. Never remove a foreign
+// directory, symlink or regular file in place of an abandoned projection.
+func clearLakeResidue(parent *PinnedDir, branch string) error {
+	for _, path := range []string{branch, branch + ".build"} {
+		d, err := parent.subdir(path, false)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err = errors.Join(d.Verify(), d.Close()); err != nil {
+			return err
+		}
+		if err = parent.root.RemoveAll(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func newLakeStage(root, branch string) (*lakeStage, error) {
 	if !branchPattern.MatchString(branch) {
 		return nil, ErrUnsafePath
@@ -256,7 +277,10 @@ func newLakeStage(root, branch string) (*lakeStage, error) {
 		parent.Close()
 		return nil, err
 	}
-	if err = parent.root.Mkdir(branch, 0700); err != nil {
+	if err = clearLakeResidue(parent, branch); err == nil {
+		err = parent.root.Mkdir(branch, 0700)
+	}
+	if err != nil {
 		lock.Close()
 		parent.Close()
 		return nil, err
@@ -362,6 +386,21 @@ func (s *lakeStage) compile(ctx context.Context, lr *leanRuntime, source string)
 	}
 	return s.publish(buildPath+"/"+strings.TrimSuffix(source, ".lean")+".olean", data)
 }
+
+// Keep the branch/evidence path unchanged. Only the compiler and MCP see
+// the layout selected by verifier.buildSolutionEntries.
+func stagedSolutionPath(files map[string][]byte, path string) string {
+	if path != "Solution/Solution.lean" {
+		return path
+	}
+	for _, data := range files {
+		if slices.Contains(verifier.ParseImports(string(data)), "Solution.Solution") {
+			return path
+		}
+	}
+	return "Solution.lean"
+}
+
 func solutionImports(files map[string][]byte, target string) ([]string, error) {
 	deps := map[string][]string{}
 	var visit func(string) error
@@ -489,10 +528,55 @@ func RepairBranchFile(ctx context.Context, o BranchRepairOptions) (BranchRepairR
 	return result, nil
 }
 
+// Enclose the entire cascade (including its per-invocation bwrap monitors)
+// in one PID namespace. Even setsid children of a timed-out inner monitor
+// must be gone when the outer bwrap reaps PID 1 and runDomain returns.
+func apolloArgs(b *domainBinds, repo string, lr *leanRuntime, stage *PinnedDir, target string) ([]string, error) {
+	args := domainArgs()
+	for _, mount := range []struct {
+		dir        *PinnedDir
+		mode, dest string
+	}{
+		{lr.toolchain, "--ro-bind-fd", "/opt/elan/toolchains/" + filepath.Base(lr.toolchain.path)},
+		{lr.lake, "--ro-bind-fd", "/opt/verification/lean/.lake"},
+		{stage, "--bind-fd", "/workspace"},
+	} {
+		fd, err := b.directory(mount.dir)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, mount.mode, fd, mount.dest)
+	}
+	for _, group := range []struct {
+		dir   string
+		names []string
+	}{
+		{"engine/v6", []string{"apollo_cascade.py", "lean_lsp.py", "path_guard.py", "sandbox.py"}},
+		{"verification/lean", []string{"lean-toolchain", "lakefile.toml"}},
+	} {
+		d, err := pinDir(filepath.Join(repo, group.dir), false, true)
+		if err != nil {
+			return nil, err
+		}
+		b.owned = append(b.owned, d)
+		for _, name := range group.names {
+			fd, err := b.file(d, name)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, "--ro-bind-fd", fd, "/opt/"+group.dir+"/"+name)
+		}
+	}
+	return append(args, "--setenv", "ELAN_HOME", "/opt/elan", "--setenv", "LAKE_NO_CACHE", "true", "--chdir", "/opt",
+		"--", "/usr/bin/python3", "-B", "-s", "-S", "-m", "engine.v6.apollo_cascade",
+		"--file=/workspace/"+target, "--out=/workspace/Repaired.lean", "--challenge=/workspace/Challenge.lean",
+		"--solution-root=/workspace/Solution", "--lean-root=/opt/verification/lean", "--timeout=90"), nil
+}
+
 func (o BranchRepairOptions) runApollo(ctx context.Context, stage *PinnedDir) (BranchRepairResult, error) {
 	var result BranchRepairResult
 	r := o.Screen.Falsifier.Runtime
-	repo, runtime, err := r.roots()
+	repo, _, err := r.roots()
 	if err != nil {
 		return result, err
 	}
@@ -501,11 +585,13 @@ func (o BranchRepairOptions) runApollo(ctx context.Context, stage *PinnedDir) (B
 		return result, err
 	}
 	defer lr.close()
-	args := []string{"-B", "-s", "-S", "-m", "engine.v6.apollo_cascade",
-		"--file=" + filepath.Join(stage.path, o.Target), "--out=" + filepath.Join(stage.path, "Repaired.lean"),
-		"--challenge=" + filepath.Join(stage.path, "Challenge.lean"), "--solution-root=" + filepath.Join(stage.path, "Solution"),
-		"--lean-root=" + filepath.Join(runtime, "verification/lean"), "--timeout=90"}
-	raw, runErr := novelty.RunCommand(ctx, repo, "/usr/bin/python3", args, nil, nil)
+	var binds domainBinds
+	defer binds.close()
+	args, err := apolloArgs(&binds, repo, lr, stage, o.Target)
+	if err != nil {
+		return result, err
+	}
+	raw, runErr := runDomain(ctx, &binds, args, nil)
 	if err = errors.Join(ctx.Err(), lr.toolchain.Verify(), lr.lake.Verify(), stage.Verify()); err != nil {
 		return result, err
 	}
@@ -513,7 +599,8 @@ func (o BranchRepairOptions) runApollo(ctx context.Context, stage *PinnedDir) (B
 		return result, errors.Join(errors.New("APOLLO sandbox or compile failure"), runErr)
 	}
 	// The legacy CLI also exits 1 for a successful compile with no gains.
-	if runErr != nil && (result.PartialProgress || result.CompiledOK) {
+	var exit *domainExit
+	if runErr != nil && (!errors.As(runErr, &exit) || exit.code != 1 || result.PartialProgress || result.CompiledOK) {
 		return result, runErr
 	}
 	if result.SorryAfter < 0 || result.SorryBefore < result.SorryAfter || result.CompiledOK != (result.SorryAfter == 0) || result.PartialProgress != (result.SorryAfter > 0 && result.SorryAfter < result.SorryBefore) {
@@ -552,12 +639,12 @@ func (s *lakeStage) prepare(ctx context.Context, lr *leanRuntime, o ToolProxyOpt
 		if !solutionFile(path) {
 			return ErrUnsafePath
 		}
-		if err = s.publish(path, frozen.Files[path]); err != nil {
+		if err = s.publish(stagedSolutionPath(frozen.Files, path), frozen.Files[path]); err != nil {
 			return err
 		}
 	}
 	for _, path := range imports {
-		if err = s.compile(ctx, lr, path); err != nil {
+		if err = s.compile(ctx, lr, stagedSolutionPath(frozen.Files, path)); err != nil {
 			return err
 		}
 	}
@@ -864,6 +951,9 @@ func (s *lspSession) call(ctx context.Context, tool string, args map[string]any)
 			}
 		}
 	}()
+	if _, root := s.stage.inventory["Solution.lean"]; root && args["file_path"] == "/workspace/Solution/Solution.lean" {
+		args["file_path"] = "/workspace/Solution.lean"
+	}
 	result, err := s.rpc(ctx, "tools/call", map[string]any{"name": tool, "arguments": args})
 	cancel()
 	if err = errors.Join(err, <-done, s.stage.verify()); err != nil {

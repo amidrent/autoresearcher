@@ -130,6 +130,78 @@ theorem answer : True := by sorry
 	}
 }
 
+func TestHelperHeaderBoundaries(t *testing.T) {
+	src := `namespace A.B
+structure S where
+  lemma : Nat
+  theorem : Nat
+def f (s : S) := s.lemma + s.theorem
+theorem id_nat : ∀ n : Nat, n = n
+  | 0 => rfl
+  | n + 1 => rfl
+end B
+theorem ok : True ∧ True where
+  left := trivial
+  right := trivial
+end A
+lemma magnitude (x : ℝ) : |x| ≥ 0 := by sorry
+namespace C.D
+end C.D
+theorem last : True := trivial
+`
+	headers, err := fixtureScanner(t)(t.Context(), map[string]string{"Solution/Main.lean": src})
+	must(t, err)
+	want := []struct{ name, statement string }{
+		{"A.B.id_nat", "∀ n : Nat, n = n"}, {"A.ok", "True ∧ True"},
+		{"magnitude", "∀ (x : ℝ), |x| ≥ 0"}, {"last", "True"},
+	}
+	if len(headers) != len(want) {
+		t.Fatal(headers)
+	}
+	for i, h := range headers {
+		if h.Name != want[i].name || h.Statement != want[i].statement {
+			t.Fatal(h)
+		}
+	}
+	if _, err = fixtureScanner(t)(t.Context(), map[string]string{"Solution/Main.lean": "lemma broken : False\ndef dummy := 1"}); err == nil {
+		t.Fatal("proof delimiter borrowed from following declaration")
+	}
+}
+
+func TestFalseArithmeticHeadersBlockElaboration(t *testing.T) {
+	for _, tc := range []struct{ source, statement string }{
+		{"theorem bad : ∀ x : ℤ, x < 0\n  | x => by sorry\ndef dummy : Nat := 1", "∀ x : ℤ, x < 0"},
+		{"lemma bad : ∀ x : Int, x > 0 → x < 0 | x, _ => aux x\nwhere\n  aux (y : Int) : y < 0 := by sorry", "∀ x : Int, x > 0 → x < 0"},
+		{"lemma bad (x : ℝ) (hx : x > 0) (y : ℝ) (hy : y > 0) : x + y < 0 := by sorry", "∀ (x : ℝ) (y : ℝ), (x > 0) → (y > 0) → x + y < 0"},
+		{"lemma bad (x : ℝ) (hx : (x + 1) > 0) : x < -2 := by sorry", "∀ (x : ℝ), ((x + 1) > 0) → x < -2"},
+		{"lemma bad {x : ℤ} -- parameter\n (hx : x > 0) : /- claim -/ x < 0 := by sorry", "∀ (x : ℤ), (x > 0) → x < 0"},
+	} {
+		p, path := proxyFixture(t, "formalizer")
+		writeTest(t, path, []byte(tc.source))
+		p.gate.check = func(ctx context.Context, branch string, s SubLemmaCheckSpec) (SubLemmaScreenRecord, error) {
+			if s.LeanStatement != tc.statement {
+				t.Fatalf("got %q, want %q", s.LeanStatement, tc.statement)
+			}
+			if lean := os.Getenv("AR_V6_TEST_LEAN_ROOT"); lean != "" {
+				f := Falsifier{Runtime: ToolRuntime{RuntimeRoot: filepath.Dir(filepath.Dir(lean))}}
+				return f.Check(ctx, branch, s)
+			}
+			r, err := fixtureCheck(ctx, branch, s)
+			if err == nil {
+				r.Verdict, r.WitnessReplayed = "falsified", true
+				r.Witness = map[string]string{"x": "1"}
+				if strings.Contains(tc.statement, "(y : ℝ)") {
+					r.Witness["y"] = "1"
+				}
+			}
+			return r, err
+		}
+		if _, err := p.Dispatch(t.Context(), diagnostic("Solution/Main.lean")); !errors.Is(err, ErrHelperFalsified) {
+			t.Fatalf("%s: %v", tc.source, err)
+		}
+	}
+}
+
 func TestPlannedAndImportedHelpersBeforeDiagnostics(t *testing.T) {
 	p, path := proxyFixture(t, "formalizer")
 	imported := filepath.Join(filepath.Dir(path), "Vault/Fact.lean")
@@ -248,6 +320,15 @@ func TestProxyRejectsReplacedBranchAndReapsBeforeSwitch(t *testing.T) {
 	writeTest(t, path, []byte("import Challenge\n"))
 	if _, err = p.Dispatch(t.Context(), diagnostic("Solution/Main.lean")); !errors.Is(err, ErrUnsafePath) {
 		t.Fatal("replacement accepted", err)
+	}
+}
+
+func TestCompletionsResolveDetails(t *testing.T) {
+	for _, v := range []any{0, float64(0), 1, -1, 257, 0.5, "0"} {
+		_, _, err := leanArguments(ToolRequest{"lean_completions", map[string]any{"file_path": "Solution/Main.lean", "line": 1, "column": 1, "resolve_details": v}})
+		if (err == nil) != (v == 0 || v == float64(0) || v == 1) {
+			t.Fatalf("resolve_details=%#v: %v", v, err)
+		}
 	}
 }
 

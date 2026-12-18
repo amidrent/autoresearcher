@@ -120,6 +120,12 @@ func TestCmdLoogleLocalOfflineBuildAndQuery(t *testing.T) {
 	if got := call(0, "--build"); got != "{\"indexed\":2}\n" {
 		t.Fatal(got)
 	}
+	writeToolFile(t, filepath.Join(lean, "lakefile.toml"), []byte(`name = "fixture"`))
+	cfg.repoRoot = base
+	out.Reset()
+	if code, err := cmdLoogleLocal(t.Context(), []string{"--trust-dir", trust, "--query", "(?a → ?b) → List ?a → List ?b"}, cfg); err != nil || code != 0 || !strings.Contains(out.String(), "List.map") {
+		t.Fatal("repo root ignored", code, err, out.String())
+	}
 	var hits []proof.LoogleHit
 	if err := json.Unmarshal([]byte(call(0, "--query", "(?a → ?b) → List ?a → List ?b")), &hits); err != nil || len(hits) != 1 || hits[0].Name != "List.map" {
 		t.Fatal(hits, err)

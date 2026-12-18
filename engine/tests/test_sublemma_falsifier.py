@@ -105,6 +105,11 @@ def test_correct_sha_does_not_authorize_a_different_formula(bad):
     assert not out["witness_replayed"]
 
 
+def test_smt_core_symbols_as_variables():
+    ir = lean.translate_lean_statement("∀ (distinct xor : ℤ), distinct < xor")
+    assert "(< |distinct| |xor|)" in solver.build_smt2(ir)
+
+
 def test_structured_smt_derived_and_negated_once():
     check = spec(
         "∀ x : ℤ, x ≤ 2 → x + 1 < 2",

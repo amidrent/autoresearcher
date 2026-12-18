@@ -123,6 +123,29 @@ def branch(tmp_path, monkeypatch):
     }
 
 
+@pytest.mark.parametrize("module", ["Solution", "Solution.Solution"])
+def test_solution_module_layout(branch, module):
+    solution = branch["solution_root"]
+    (solution / "Solution.lean").write_text("import Challenge\ntheorem helper : True := trivial\n")
+    branch["input_path"].write_text(f"import {module}\nexample : True := helper\n")
+    expected = Path(module.replace(".", "/"))
+
+    def run(spec, binary, args, *, timeout):
+        src = Path(args[-1])
+        output = Path(args[args.index("-o") + 1])
+        modules = Path(spec.lean_path.split(":")[1])
+        if src.name == "Solution.lean":
+            assert src == Path(spec.work_dir) / expected.with_suffix(".lean")
+            assert output == modules / expected.with_suffix(".olean")
+        if src.name == "Main.lean":
+            assert (modules / expected.with_suffix(".olean")).is_file()
+        output.write_bytes(b"compiled")
+        return SandboxResult(0, "", "", 1)
+
+    with patch.object(apollo, "run_sandboxed_tool", side_effect=run):
+        assert apollo.repair_branch_file(**branch)["compiled_ok"]
+
+
 @pytest.mark.parametrize("complete", [True, False])
 def test_branch_build_and_progress(branch, complete):
     calls = []

@@ -100,7 +100,11 @@ func cmdLoogleLocal(ctx context.Context, args []string, cfg runConfig) (int, err
 		return 2, errors.New("loogle-local requires --trust-dir and exactly one of --build or --query; limit 1..100")
 	}
 	if *lean == "" {
-		root, err := verifier.FindLeanRoot("")
+		hint := ""
+		if cfg.repoRoot != "" {
+			hint = filepath.Join(cfg.repoRoot, "verification", "lean")
+		}
+		root, err := verifier.FindLeanRoot(hint)
 		if err != nil {
 			return 2, err
 		}

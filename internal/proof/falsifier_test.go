@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -35,6 +36,14 @@ func TestLeanToFalsifyIR(t *testing.T) {
 		if _, err := TranslateLeanStatement(s); !errors.Is(err, ErrUnsupportedStatement) {
 			t.Errorf("accepted %q: %v", s, err)
 		}
+	}
+}
+
+func TestSMTCoreSymbols(t *testing.T) {
+	ir, err := TranslateLeanStatement("∀ (distinct xor : ℤ), distinct < xor")
+	must(t, err)
+	if got := ir.Conclusion.smt(); got != "(< |distinct| |xor|)" {
+		t.Fatal(got)
 	}
 }
 
@@ -108,6 +117,46 @@ func TestSolverBridgeRejectsFalseAuthority(t *testing.T) {
 	}
 }
 
+func TestSolverResourceReceipts(t *testing.T) {
+	// Exercise the real status decoder and process exit, even in offline CI
+	// where nested namespaces are unavailable. A status-less exit is not proof.
+	const monitor = `
+if [ "$1" != missing ]; then
+  printf '{"child-pid":%s,"pid-namespace":42,"net-namespace":43}\n' "$$" >&3
+  printf '{"exit-code":%s}\n' "$1" >&3
+fi
+exit "$2"`
+	for _, tc := range []struct {
+		receipt, code     string
+		deadline, timeout bool
+	}{
+		{"152", "152", false, true}, {"137", "137", false, true}, {"134", "134", false, true},
+		{"1", "1", true, true}, {"1", "1", false, false}, {"missing", "137", false, false},
+		{"134", "137", false, false},
+	} {
+		got, err := (Falsifier{}).check(t.Context(), "b01", checkSpec("False"), func(ctx context.Context, _ []byte) ([]byte, error) {
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", monitor, "monitor", tc.receipt, tc.code)
+			p, err := startDomain(cmd, &domainBinds{})
+			must(t, err)
+			err = p.wait()
+			if tc.deadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 0)
+				defer cancel()
+			}
+			return nil, p.outcome(ctx, err)
+		})
+		if tc.timeout {
+			must(t, err)
+			if got.Verdict != "inconclusive_timeout" || !got.SandboxEnforced || got.WitnessReplayed {
+				t.Fatal(tc, got)
+			}
+		} else if err == nil {
+			t.Fatal("unconfirmed resource exit accepted", tc, got)
+		}
+	}
+}
+
 func TestSolverLimitsAndRuntime(t *testing.T) {
 	s := checkSpec("False")
 	for _, d := range []time.Duration{-1, 15*time.Second + 1} {
@@ -157,6 +206,17 @@ func TestFalsifierRequiresTrustedRuntime(t *testing.T) {
 	}
 	if root := os.Getenv("AR_V6_TEST_LEAN_ROOT"); root != "" {
 		f := Falsifier{Runtime: ToolRuntime{RuntimeRoot: filepath.Dir(filepath.Dir(root))}}
+		for _, script := range []string{"kill -XCPU $$", "kill -ABRT $$", "kill -KILL $$", "sleep 10"} {
+			limit := Falsifier{Timeout: 2 * time.Second}
+			got, err := limit.check(t.Context(), "b01", checkSpec("False"), func(ctx context.Context, _ []byte) ([]byte, error) {
+				args := append(domainArgs(), "--", "/bin/sh", "-c", script)
+				return runDomain(ctx, &domainBinds{}, args, nil)
+			})
+			must(t, err)
+			if got.Verdict != "inconclusive_timeout" || !got.SandboxEnforced {
+				t.Fatal(script, got)
+			}
+		}
 		for _, kind := range []string{"smt2_structured", "sympy", "finite_grid"} {
 			s := checkSpec(typedStatement)
 			s.Kind = kind

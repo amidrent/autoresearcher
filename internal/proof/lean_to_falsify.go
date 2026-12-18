@@ -321,7 +321,7 @@ func (t *IRTerm) smt() string {
 	case "num":
 		return t.Value
 	case "var":
-		if simpleSMTName.MatchString(t.Value) && !oneOf(t.Value, "true", "false", "let", "and", "or", "not", "div", "ite", "assert", "exists", "as") {
+		if simpleSMTName.MatchString(t.Value) && !oneOf(t.Value, "true", "false", "let", "and", "or", "not", "div", "ite", "distinct", "xor", "assert", "exists", "as") {
 			return t.Value
 		}
 		return "|" + t.Value + "|"

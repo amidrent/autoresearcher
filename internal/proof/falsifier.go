@@ -151,16 +151,25 @@ func domainArgs() []string {
 type domainProcess struct {
 	cmd        *exec.Cmd
 	child      atomic.Pointer[os.Process]
+	ready      chan struct{}
 	statusDone chan error
+	confirmed  bool // published by closing ready, even if the child already exited
+	exitCode   *int
 }
 
 func (p *domainProcess) kill() error {
+	// Do not race the initial PID receipt: killing the monitor between fork
+	// and publication of child-pid would lose the namespace waitpid barrier.
+	<-p.ready
 	if child := p.child.Load(); child != nil {
 		if err := child.Kill(); err == nil || errors.Is(err, os.ErrProcessDone) {
 			return nil
 		}
 	}
-	// Before --json-status-fd reports a child, --die-with-parent covers startup.
+	if p.confirmed {
+		// A short-lived namespace may have already exited.
+		return os.ErrProcessDone
+	}
 	return p.cmd.Process.Kill()
 }
 func (p *domainProcess) readStatus(r *os.File) error {
@@ -172,6 +181,7 @@ func (p *domainProcess) readStatus(r *os.File) error {
 		NetNS uint64 `json:"net-namespace"`
 	}
 	if decoder.Decode(&start) != nil || start.PID <= 1 || start.PIDNS == 0 || start.NetNS == 0 {
+		close(p.ready)
 		return errors.New("missing bwrap PID/network namespace receipt")
 	}
 	// Linux os.FindProcess retains a pidfd. Check parentage before publishing
@@ -185,12 +195,15 @@ func (p *domainProcess) readStatus(r *os.File) error {
 			child.Release()
 		}
 	}
+	p.confirmed = true
+	close(p.ready)
 	var exit struct {
 		Code *int `json:"exit-code"`
 	}
 	if decoder.Decode(&exit) != nil || exit.Code == nil {
 		return errors.New("missing bwrap exit receipt")
 	}
+	p.exitCode = exit.Code
 	return nil
 }
 func startDomain(cmd *exec.Cmd, b *domainBinds) (*domainProcess, error) {
@@ -202,12 +215,12 @@ func startDomain(cmd *exec.Cmd, b *domainBinds) (*domainProcess, error) {
 		return nil, err
 	}
 	defer w.Close()
-	p := &domainProcess{cmd: cmd, statusDone: make(chan error, 1)}
+	p := &domainProcess{cmd: cmd, ready: make(chan struct{}), statusDone: make(chan error, 1)}
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
 	cmd.ExtraFiles = append([]*os.File{w}, b.files...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = p.kill
-	cmd.WaitDelay = 2 * time.Second
+	// No WaitDelay fallback SIGKILL of the monitor: it must reap PID 1.
 	if err = cmd.Start(); err != nil {
 		r.Close()
 		return nil, err
@@ -252,6 +265,42 @@ func (w outputStream) Write(data []byte) (int, error) {
 	}
 	return len(data), nil
 }
+
+// Only a confirmed namespace can produce a domainExit. A nonzero exit must
+// match the monitor's receipt, never just an error string or a launch failure.
+type domainExit struct {
+	code  int
+	cause error
+}
+
+func (e *domainExit) Error() string { return "Domain B execution: " + e.cause.Error() }
+func (e *domainExit) Unwrap() error { return e.cause }
+
+func (e *domainExit) resourceLimit() bool {
+	switch syscall.Signal(e.code - 128) {
+	case syscall.SIGXCPU, syscall.SIGABRT, syscall.SIGKILL:
+		return true
+	}
+	return false
+}
+
+func (p *domainProcess) outcome(ctx context.Context, waitErr error) error {
+	if ctx.Err() != nil {
+		if p.confirmed && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return &domainExit{-1, ctx.Err()}
+		}
+		return ctx.Err()
+	}
+	if waitErr != nil {
+		var exit *exec.ExitError
+		if p.confirmed && p.exitCode != nil && errors.As(waitErr, &exit) && exit.ExitCode() == *p.exitCode {
+			return &domainExit{*p.exitCode, waitErr}
+		}
+		return fmt.Errorf("Domain B execution: %w", waitErr)
+	}
+	return nil
+}
+
 func runDomain(ctx context.Context, b *domainBinds, args []string, input []byte) ([]byte, error) {
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -264,17 +313,14 @@ func runDomain(ctx context.Context, b *domainBinds, args []string, input []byte)
 	if err != nil {
 		return nil, err
 	}
-	err = errors.Join(proc.wait(), b.verify())
+	err = proc.wait()
+	if verifyErr := b.verify(); verifyErr != nil {
+		return nil, verifyErr
+	}
 	if out.overflow {
 		return nil, errors.New("Domain B output exceeds 1 MiB")
 	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		return nil, fmt.Errorf("Domain B execution: %w", err)
-	}
-	return out.stdout.Bytes(), nil
+	return out.stdout.Bytes(), proc.outcome(ctx, err)
 }
 
 // Falsifier has no unsandboxed fallback or caller-controlled executable.
@@ -398,12 +444,15 @@ func (f Falsifier) check(ctx context.Context, branchID string, s SubLemmaCheckSp
 	}
 	ir, translation := TranslateSubLemma(s)
 	raw, err := invoke(bounded, input)
-	if ctx.Err() != nil {
+	var exit *domainExit
+	enforced := err == nil || errors.As(err, &exit)
+	if ctx.Err() != nil && !(enforced && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
 		return record, ctx.Err()
 	}
 	var result solverResult
-	enforced := err == nil
 	switch {
+	case exit != nil && exit.resourceLimit():
+		result.Verdict = "inconclusive_timeout"
 	case err != nil && !errors.Is(err, context.DeadlineExceeded):
 		return record, err
 	case errors.Is(err, context.DeadlineExceeded) || bounded.Err() != nil:

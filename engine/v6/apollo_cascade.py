@@ -41,7 +41,6 @@ from engine.v6.sandbox import (
     resolve_sandboxed_lean_context,
     run_sandboxed_tool,
 )
-from engine.v6.telemetry_db import log_event
 
 CHEAP_TACTIC_CASCADE: tuple[str, ...] = (
     "rfl",
@@ -398,6 +397,8 @@ def repair_file(
     }
 
     if telemetry_db is not None:
+        from engine.v6.telemetry_db import log_event
+
         log_event(
             telemetry_db,
             {
@@ -489,12 +490,15 @@ def _branch_snapshot(challenge: pathlib.Path, solution: pathlib.Path) -> dict:
         files["Solution/" + rel.as_posix()] = _branch_read(path)
     for name, (text, _) in files.items():
         assert_static_safe(text, allow_sorry=name != "Challenge.lean", label=name)
-        assert_static_safe(strip_comments_preserve_offsets(text), label=name)
+        assert_static_safe(
+            strip_comments_preserve_offsets(text), allow_sorry=name != "Challenge.lean", label=name
+        )
     return files
 
 
-def _branch_order(files: dict) -> list[str]:
+def _branch_order(files: dict) -> tuple[list[str], bool]:
     pending = {}
+    nested_solution = False
     for name, (text, _) in files.items():
         masked = strip_comments_preserve_offsets(text)
         deps = set()
@@ -502,6 +506,7 @@ def _branch_order(files: dict) -> list[str]:
         while match := _HEADER.match(masked, pos):
             mod = match[2] or ""
             if mod == "Solution" or mod.startswith("Solution."):
+                nested_solution |= mod == "Solution.Solution"
                 dep = (
                     "Solution/Solution.lean"
                     if mod == "Solution"
@@ -521,7 +526,7 @@ def _branch_order(files: dict) -> list[str]:
         for name in ready:
             order.append(name)
             del pending[name]
-    return order
+    return order, nested_solution
 
 
 class _BranchBuild:
@@ -639,7 +644,7 @@ def repair_branch_file(
     files = _branch_snapshot(challenge_path, solution)
     if target not in files:
         raise ValueError("input is not a Solution module")
-    order = _branch_order(files)
+    order, nested_solution = _branch_order(files)
     source = files[target][0]
     holes = extract_sorry_holes(source)
     total = sum(len(extract_sorry_holes(text)) for text, _ in files.values())
@@ -659,16 +664,20 @@ def repair_branch_file(
         build = _BranchBuild(pathlib.Path(tmp), find_lean_root(lean_root), started + timeout)
         for name in order:
             text = files[name][0]
+            # Match verifier.buildSolutionEntries without changing evidence paths.
+            staged = (
+                "Solution.lean" if name == "Solution/Solution.lean" and not nested_solution else name
+            )
             if name == target and holes:
                 probes = {h.index: f"apollo_probe_ {h.index}" for h in holes}
                 probe_src = _insert_probe_preamble(_replace_holes(source, probes))
-                probe = build.run(name, probe_src, probe=True)
+                probe = build.run(staged, probe_src, probe=True)
                 winners, hits, attempts, _ = _probe_hits(
                     probe.stdout + "\n" + probe.stderr, set(probes), probe.elapsed_ms
                 )
                 repaired_src = text = _repaired(source, winners)
                 assert_static_safe(text, allow_sorry=True, label=target)
-            check = build.run(name, text)
+            check = build.run(staged, text)
             result["sandbox_enforced"] = check.sandbox_enforced
             if check.returncode != 0:
                 result.update(failed_module=name, diagnostics=(check.stdout + check.stderr)[:4096])

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -55,6 +56,27 @@ func TestLakeStageImmutableAndPinned(t *testing.T) {
 	must(t, s.close())
 	if _, err = os.Stat(s.project.path); !os.IsNotExist(err) {
 		t.Fatal("stale stage")
+	}
+}
+
+func TestLakeStageCrashRecovery(t *testing.T) {
+	root := t.TempDir()
+	must(t, InitProofLogs(root))
+	base := filepath.Join(root, proofDir, ".lsp_proj")
+	for _, dir := range []string{"b01", "b01.build"} {
+		writeTest(t, filepath.Join(base, dir, "stale.olean"), []byte("stale"))
+	}
+	s, err := newLakeStage(root, "b01")
+	must(t, err)
+	defer s.close()
+	for _, path := range []string{"b01/stale.olean", "b01.build"} {
+		if _, err = os.Lstat(filepath.Join(base, path)); !os.IsNotExist(err) {
+			t.Fatal(path, err)
+		}
+	}
+	must(t, os.Symlink(t.TempDir(), filepath.Join(base, "b02.build")))
+	if _, err = newLakeStage(root, "b02"); err == nil {
+		t.Fatal("cleaned an untrusted staging link")
 	}
 }
 
@@ -117,6 +139,18 @@ func TestSolutionImports(t *testing.T) {
 	}
 }
 
+func TestSolutionRootLayout(t *testing.T) {
+	const source = "Solution/Solution.lean"
+	for mod, want := range map[string]string{"Solution": "Solution.lean", "Solution.Solution": source} {
+		files := map[string][]byte{source: []byte("import Challenge"), "Solution/Other.lean": []byte("import " + mod)}
+		imports, err := solutionImports(files, "Solution/Other.lean")
+		must(t, err)
+		if !slices.Equal(imports, []string{source}) || stagedSolutionPath(files, imports[0]) != want {
+			t.Fatal(mod, imports)
+		}
+	}
+}
+
 func TestProcTreeGuardCountsOSChildren(t *testing.T) {
 	if _, err := countLeanProcs(-1); err == nil {
 		t.Fatal("invalid PID accepted")
@@ -168,6 +202,67 @@ func TestInteractiveLeaseReleasedAfterWait(t *testing.T) {
 	must(t, lease.Close())
 }
 
+// Follow task children rather than process groups: both Python and inner
+// bwrap can start sessions that escape a killpg of the controller's child.
+func leanLineage(pid string) []string {
+	base := "/proc/" + pid
+	if comm, _ := os.ReadFile(base + "/comm"); string(comm) == "lean\n" {
+		return []string{pid}
+	}
+	paths, _ := filepath.Glob(base + "/task/*/children")
+	for _, path := range paths {
+		raw, _ := os.ReadFile(path)
+		for _, child := range strings.Fields(string(raw)) {
+			if chain := leanLineage(child); len(chain) > 0 {
+				return append(chain, pid)
+			}
+		}
+	}
+	return nil
+}
+
+func checkBatchCancel(t *testing.T, o BranchRepairOptions) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := RepairBranchFile(ctx, o)
+		done <- err
+	}()
+	var chain []string
+	for len(chain) == 0 {
+		select {
+		case err := <-done:
+			t.Fatal("no active Lean process observed", err)
+		case <-time.After(10 * time.Millisecond):
+			chain = leanLineage(strconv.Itoa(os.Getpid()))
+		}
+	}
+	if permit, err := o.Budget.try([]int{2}); !errors.Is(err, syscall.EWOULDBLOCK) {
+		cancel()
+		if permit != nil {
+			permit.Close()
+		}
+		<-done
+		t.Fatal("batch slot not held", err)
+	}
+	cancel()
+	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	permit, err := o.Budget.acquire(wait, []int{2})
+	must(t, err)
+	defer permit.Close()
+	for _, pid := range chain[:len(chain)-1] {
+		if _, err := os.Stat("/proc/" + pid); !os.IsNotExist(err) {
+			t.Errorf("batch slot returned before reaping pid %s (chain %v)", pid, chain)
+		}
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal("batch cancellation", err)
+	}
+}
+
 func TestBranchRepairGate(t *testing.T) {
 	p, path := proxyFixture(t, "formalizer")
 	o := BranchRepairOptions{Screen: p.opts.Screen, Budget: p.opts.Budget, ChallengeSHA256: p.opts.ChallengeSHA256, Target: "Solution/Main.lean"}
@@ -182,6 +277,9 @@ func TestBranchRepairGate(t *testing.T) {
 	}
 	if lean := os.Getenv("AR_V6_TEST_LEAN_ROOT"); lean != "" {
 		t.Run("installed", func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("ELAN_HOME", "")
+			must(t, os.Unsetenv("ELAN_HOME"))
 			budget, err := NewBudget()
 			must(t, err)
 			defer budget.Close()
@@ -191,9 +289,11 @@ func TestBranchRepairGate(t *testing.T) {
 			o.ChallengeSHA256 = digest(challenge)
 			writeTest(t, filepath.Join(o.Screen.RunRoot, "01_intake/Challenge.lean"), challenge)
 			helper := filepath.Join(filepath.Dir(path), "Helper.lean")
-			writeTest(t, helper, []byte("import Challenge\ntheorem helper : True := trivial\n"))
+			writeTest(t, filepath.Join(filepath.Dir(path), "Solution.lean"), []byte("import Challenge\ndef rootFact : True := trivial\n"))
+			writeTest(t, helper, []byte("import Solution\ntheorem helper : True := rootFact\n"))
 			source := []byte("import Solution.Helper\n/-! Docstring. -/\nexample (x : ℝ) : 0 ≤ x^2 := by sorry\nexample (α β : Type) (f : α → β) (a b : α) (h : a = b) : f a = f b := by sorry\nexample : False := by sorry\n")
 			writeTest(t, path, source)
+			checkBatchCancel(t, o)
 			res, err := RepairBranchFile(t.Context(), o)
 			must(t, err)
 			if !res.PartialProgress || res.CompiledOK || res.SorryAfter != 1 || res.Replacements["0"] != "positivity" || res.Replacements["1"] != "grind" || !bytes.Contains(res.Source, []byte("import Mathlib.Tactic.Positivity")) || !bytes.Equal(readTest(t, path), source) {
@@ -231,13 +331,14 @@ func TestDomainBPreflight(t *testing.T) {
 			writeTest(t, filepath.Join(opts.Screen.RunRoot, "01_intake/Challenge.lean"), []byte(challenge))
 			writeTest(t, path, []byte("import Solution.Fact\ntheorem answer : True := by\n  sorry\n"))
 			fact := filepath.Join(filepath.Dir(path), "Fact.lean")
-			writeTest(t, fact, []byte("import Challenge\ntheorem fact (x : ℝ) : x = x := by rfl\n"))
+			writeTest(t, filepath.Join(filepath.Dir(path), "Solution.lean"), []byte("import Challenge\ndef rootFact : True := trivial\n"))
+			writeTest(t, fact, []byte("import Solution\ntheorem fact (x : ℝ) : x = x := by rfl\n"))
 			p, err := NewToolProxy(opts)
 			must(t, err)
 			defer p.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
-			for _, req := range []ToolRequest{diagnostic("Solution/Main.lean"), {Tool: "lean_goal", Arguments: map[string]any{"file_path": "Solution/Main.lean", "line": 3}}, diagnostic("Solution/Fact.lean")} {
+			for _, req := range []ToolRequest{diagnostic("Solution/Main.lean"), {Tool: "lean_goal", Arguments: map[string]any{"file_path": "Solution/Main.lean", "line": 3}}, diagnostic("Solution/Fact.lean"), diagnostic("Solution/Solution.lean")} {
 				raw, err := p.Dispatch(ctx, req)
 				must(t, err)
 				var msg struct {
