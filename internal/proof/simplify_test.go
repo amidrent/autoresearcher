@@ -36,11 +36,16 @@ func polishSource(steps int) []byte {
 	return []byte(b.String())
 }
 
-func polishAudit(body []byte) verifier.Receipt {
+func polishAudit(files map[string][]byte) verifier.Receipt {
+	var inventory []verifier.FileDigest
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		body := files[name]
+		inventory = append(inventory, verifier.FileDigest{Path: name, SHA256: digest(body), LOC: len(sourceLines(body))})
+	}
 	return verifier.Receipt{SchemaVersion: "ar-v6.audit.v1", Status: "verified", ComparatorPass: true, LeancheckerPass: true,
 		SandboxEnforced: true, SandboxBackend: "bwrap-unshare-net", ChallengePath: "Challenge.lean", ChallengeSHA256: digest([]byte(simplifyChallenge)),
 		TargetDecl: simplifyTarget, ResolvedProofDecl: simplifyTarget, ChallengeDecl: "Example.square", ResolvedGoalDecl: "Example.square",
-		SolutionFiles: []verifier.FileDigest{{Path: simplifyFile, SHA256: digest(body), LOC: len(sourceLines(body))}}}
+		SolutionFiles: inventory}
 }
 
 type polishFixture struct {
@@ -59,6 +64,11 @@ func newPolish(t *testing.T, steps int, authoritative bool) *polishFixture {
 }
 
 func polishFixtureWithSource(t *testing.T, body []byte, authoritative bool) *polishFixture {
+	t.Helper()
+	return polishFixtureWithFiles(t, map[string][]byte{simplifyFile: body}, authoritative)
+}
+
+func polishFixtureWithFiles(t *testing.T, files map[string][]byte, authoritative bool) *polishFixture {
 	t.Helper()
 	r := runfixture.New(t)
 	r.P.TargetDecl = simplifyTarget
@@ -81,17 +91,17 @@ func polishFixtureWithSource(t *testing.T, body []byte, authoritative bool) *pol
 	g.Provenance.RunID, g.Provenance.ProverFamily, g.Provenance.Authoritative = r.P.RunID, r.P.ProverFamily, authoritative
 	g.Provenance.ChallengeSHA256 = r.P.ChallengeSHA256
 	g.RunMeta = canonical(t, generationMeta{ProverFamily: r.P.ProverFamily, ContributingFamilies: g.Provenance.ContributingFamilies, Stage4Mode: "imported_verified", SimplifyOutcome: "pending", Status: "proved", WavesUsed: 1, WallMinutes: 4})
-	g.Solution = map[string][]byte{simplifyFile: body}
-	g.AuditReceipt = canonical(t, polishAudit(body))
+	g.Solution = files
+	g.AuditReceipt = canonical(t, polishAudit(files))
 	g.SimplifyReceipt = canonical(t, SimplifyReceipt{SchemaVersion: SimplifyReceiptSchema, Outcome: "pending"})
 	graph := sampleGraph()
 	graph.Phase = "verified"
+	decls, err := paper.SolutionDeclarations(g.Solution)
+	must(t, err)
 	for i, name := range []string{simplifyTarget, "Solution.support"} {
 		n := &graph.Nodes[i]
 		n.Name, n.LeanDeclID, n.Kind, n.Status = name, name, "theorem", "verified"
-		n.File, n.LiveSourcePath, n.SourceSHA256 = simplifyFile, proofDir+"/"+simplifyFile, digest(body)
-		decls, err := paper.SolutionDeclarations(g.Solution)
-		must(t, err)
+		n.File, n.LiveSourcePath, n.SourceSHA256 = simplifyFile, proofDir+"/"+simplifyFile, digest(files[simplifyFile])
 		for _, d := range decls {
 			if d.Name == name {
 				n.Start, n.End = d.LineStart, d.LineEnd
@@ -111,7 +121,12 @@ func polishFixtureWithSource(t *testing.T, body []byte, authoritative bool) *pol
 			t.Fatal("unbound verification", o)
 		}
 		assertBatchLease(t, budget)
-		return polishAudit(readTest(t, filepath.Join(o.SolutionPath, "Main.lean"))), ctx.Err()
+		dir, err := PinDir(o.SolutionPath)
+		must(t, err)
+		defer dir.Close()
+		candidate, err := harvestSolution(dir)
+		must(t, err)
+		return polishAudit(candidate), ctx.Err()
 	}
 	f.tools.explore = func(context.Context, *simplifier) ([]string, error) { return nil, nil }
 	f.opts.Runner = func(context.Context, SimplifyTurn) ([]byte, error) {
@@ -154,7 +169,11 @@ func (f *polishFixture) stages(t *testing.T, candidates ...[]byte) {
 		}
 		var names []string
 		for i, body := range candidates {
-			must(t, s.work.WriteAtomic(fmt.Sprintf("snapshots/%d/%s", i, simplifyFile), body))
+			files := maps.Clone(f.baseline.Solution)
+			files[simplifyFile] = body
+			dir, err := s.copySolution(fmt.Sprintf("snapshots/%d", i), files)
+			must(t, err)
+			must(t, dir.Close())
 			names = append(names, fmt.Sprintf("stage%d", i+1))
 		}
 		return names, nil
@@ -256,8 +275,8 @@ func TestSimplifyTier2RegressionKeepsVerifiedTier1(t *testing.T) {
 	f.editor(t, polishSource(375))
 	r, err := f.run(t)
 	must(t, err)
-	if r.Outcome != "tier1_only" || r.Tier1LOCAfter != 376 || r.Tier2LOCAfter != 376 || r.Tier2Passes != 1 || f.verifies != 2 {
-		t.Fatal(r)
+	if r.Outcome != "tier1_only" || r.Tier1LOCAfter != 376 || r.Tier2LOCAfter != 376 || r.Tier2Passes != 1 || f.verifies != 1 {
+		t.Fatal(r, f.verifies)
 	}
 	f.assertGeneration(t, polishSource(370), r)
 	entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
@@ -476,6 +495,12 @@ func TestSimplifyAntiGolf(t *testing.T) {
 		{"comment", base + "/- remove /- foo -/ me -/\n", base, false},
 		{"trivia", base + "\n", strings.Replace(base, "  exact", "  /- x -/ exact", 1), false},
 		{"chained", base, strings.Replace(good, "exact support", "skip; exact support", 1), false},
+		{"leading continuation", base, strings.Replace(good, "exact support", "skip\n  ; exact support", 1), false},
+		{"leading packed", base, strings.Replace(good, "exact support", "skip\n  ; skip; exact support", 1), false},
+		{"packed", strings.Replace(base, "exact support", "skip; exact support", 1), strings.Replace(good, "exact support", "skip; skip; exact support", 1), false},
+		{"more chained lines", strings.Replace(base, "exact support", "skip; skip; exact support", 1), strings.Replace(good, "exact support", "skip; skip\n  skip; exact support", 1), false},
+		{"unmask combinator", strings.Replace(base, "exact support", "skip <;> exact support", 1), strings.Replace(good, "exact support", "skip; exact support", 1), false},
+		{"string separators", base, good + "def text := \"; ; <;>\"\n", true},
 		{"combinator", base, strings.Replace(good, "exact support", "skip <;> exact support", 1), false},
 		{"only commented chains", base, good + "-- skip; rfl <;> trivial", true},
 		{"rename public", base, strings.ReplaceAll(good, "support", "newName"), false},
@@ -495,6 +520,158 @@ func TestSimplifyAntiGolf(t *testing.T) {
 		if antiGolf(module(base), module(good), simplifyTarget, ids, f) == nil {
 			t.Fatal("untraced finding", ids)
 		}
+	}
+}
+
+func TestSimplifyGolfRejectedBeforeTier2Verify(t *testing.T) {
+	f := newPolish(t, 310, true)
+	f.editor(t, bytes.Replace(polishSource(1), []byte("exact support"), []byte("; skip; exact support"), 1))
+	r, err := f.run(t)
+	must(t, err)
+	if r.Outcome != "rolled_back" || r.Tier2Passes != 1 || f.verifies != 1 {
+		t.Fatal("expected only Tier 1 verification", r, f.verifies)
+	}
+	f.assertGeneration(t, polishSource(310), r)
+}
+
+func TestSimplifyModulePrivateBridges(t *testing.T) {
+	main := func(steps int) []byte {
+		body := bytes.Replace(polishSource(steps), []byte("import Challenge"), []byte("import Solution.A\nimport Solution.B"), 1)
+		return bytes.Replace(body, []byte("fun _ => rfl"), []byte("fun x => Eq.trans (viaA x) (viaB x)"), 1)
+	}
+	files := map[string][]byte{simplifyFile: main(3)}
+	for _, mod := range []string{"A", "B"} {
+		files["Solution/"+mod+".lean"] = []byte(fmt.Sprintf(`import Challenge
+namespace Solution
+lemma base%[1]s : Example.square := fun _ => rfl
+private lemma aux : Example.square := base%[1]s
+lemma via%[1]s : Example.square := aux
+end Solution
+`, mod))
+	}
+	for _, mod := range []string{"A", "B"} {
+		inlined := maps.Clone(files)
+		file := "Solution/" + mod + ".lean"
+		inlined[file] = bytes.Replace(files[file], []byte(":= base"+mod), []byte(":= fun _ => rfl"), 1)
+		if err := antiGolf(files, inlined, simplifyTarget, []string{"edit"}, nil); err == nil || !strings.Contains(err.Error(), "Solution.base"+mod) {
+			t.Fatal("lost public dependency behind private bridge", mod, err)
+		}
+	}
+	f := polishFixtureWithFiles(t, files, true)
+	f.stages(t, main(0))
+	r, err := f.run(t)
+	must(t, err)
+	if r.Outcome != "tier1_only" {
+		t.Fatal(r)
+	}
+	f.assertGeneration(t, main(0), r)
+	var graph ProofGraph
+	must(t, Decode(readTest(t, f.Path(proofDir+"/"+graphName)), &graph))
+	byID := map[string]ProofNode{}
+	for _, n := range graph.Nodes {
+		byID[n.ID] = n
+	}
+	for _, mod := range []string{"A", "B"} {
+		via := byID["lean:Solution.via"+mod]
+		if len(via.Deps) != 1 {
+			t.Fatal(via)
+		}
+		aux := byID[via.Deps[0]]
+		if aux.Name != "Solution.aux" || aux.File != via.File || !slices.Equal(aux.Deps, []string{"lean:Solution.base" + mod}) {
+			t.Fatal("cross-module dependency", via, aux)
+		}
+	}
+}
+
+func TestSimplifyPreservesHistoricalNodeIDs(t *testing.T) {
+	f := newPolish(t, 4, true)
+	var graph ProofGraph
+	must(t, Decode(f.baseline.ProofGraph, &graph))
+	graph.GraphVersion++
+	const name = "Solution.extracted"
+	history := ProofNode{LeanNode: LeanNode{ID: "lean:" + name, Name: name, Kind: "lemma"}, Status: "falsified",
+		NodeRevision: 1, LeanStatementSHA256: digest([]byte("False")), UpdatedUTC: testTime}
+	graph.Nodes = append(graph.Nodes, history)
+	f.baseline.ProofGraph = canonical(t, graph)
+	must(t, CommitGeneration(f.Dir, f.auth, f.baseline))
+	body := bytes.Replace(polishSource(0), []byte("theorem square"), []byte("private lemma extracted : Example.square := support\ntheorem square"), 1)
+	f.stages(t, bytes.Replace(body, []byte("exact support"), []byte("exact extracted"), 1))
+	r, err := f.run(t)
+	must(t, err)
+	_, err = VerifyProvenance(f.Dir, f.auth.Policy)
+	must(t, err)
+	must(t, Decode(readTest(t, f.Path(proofDir+"/"+graphName)), &graph))
+	if r.Outcome != "tier1_only" || len(graph.Nodes) != 4 || !bytes.Equal(canonical(t, history), canonical(t, graph.Nodes[2])) {
+		t.Fatal("historical node lost", r, graph)
+	}
+	added := graph.Nodes[3]
+	if added.ID == history.ID || added.Name != name || added.Status != "verified" || !slices.Equal(graph.Nodes[0].Deps, []string{added.ID}) {
+		t.Fatal("invalid extracted helper", graph)
+	}
+}
+
+func TestSimplifyPreCommitErrorClosesLaunch(t *testing.T) {
+	f := newPolish(t, 3, true)
+	f.stages(t, polishSource(1))
+	verify := f.tools.verify
+	f.tools.verify = func(ctx context.Context, o verifier.Options) (verifier.Receipt, error) {
+		audit, err := verify(ctx, o)
+		f.Put(t, admission.ChallengePath, []byte("-- changed during verification\n"))
+		return audit, err
+	}
+	if _, err := f.run(t); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "challenge changed") {
+		t.Fatal("missed publication failure", err)
+	}
+	if _, err := os.Lstat(f.Path(proofDir + "/" + simplifyWork)); !os.IsNotExist(err) {
+		t.Fatal("workspace survived failed publication", err)
+	}
+	entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
+	must(t, err)
+	if len(entries) != 3 || entries[1].Event != "simplify_launch" || entries[2].Event != "simplify_rollback" {
+		t.Fatal("unclosed attempt", entries)
+	}
+	p, err := VerifyProvenance(f.Dir, f.auth.Policy)
+	must(t, err)
+	if p.Status != "proved" || p.LedgerHeadSeq != 1 || p.AuditReceiptSHA256 != digest(f.baseline.AuditReceipt) {
+		t.Fatal("lost verified baseline", p)
+	}
+}
+
+func TestSimplifyPostHeadLedgerGuard(t *testing.T) {
+	for _, event := range []string{"recovery_preserved_proved", "simplify_launch", "simplify_rollback"} {
+		t.Run(event, func(t *testing.T) {
+			f := newPolish(t, 3, true)
+			entry := RunLedgerEntry{RunID: f.P.RunID, Event: event}
+			if event == "simplify_launch" {
+				entry.Role = "compressor"
+			}
+			_, err := AppendRunLedger(f.Dir, f.auth, entry)
+			must(t, err)
+			p, err := VerifyProvenance(f.Dir, f.auth.Policy)
+			must(t, err)
+			if p.LedgerHeadSeq != 1 {
+				t.Fatal("expected post-head event")
+			}
+			f.stages(t, polishSource(1))
+			if event != "recovery_preserved_proved" {
+				f.tools.explore = func(context.Context, *simplifier) ([]string, error) {
+					t.Fatal("signed attempt ignored despite pending state")
+					return nil, nil
+				}
+			}
+			r, err := f.run(t)
+			must(t, err)
+			entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
+			must(t, err)
+			if event == "recovery_preserved_proved" {
+				if r.Outcome != "tier1_only" || f.verifies != 1 || len(entries) != 3 || entries[2].Event != "simplify_launch" {
+					t.Fatal("recovery consumed fresh attempt", r, entries)
+				}
+				f.assertGeneration(t, polishSource(1), r)
+			} else if r.Outcome != "pending" || f.verifies != 0 || entries[len(entries)-1].Event != "simplify_rollback" {
+				t.Fatal("expected recovery only", r, entries)
+			}
+		})
 	}
 }
 

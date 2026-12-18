@@ -40,7 +40,11 @@ func proofSimplifyWithRunner(ctx context.Context, args []string, cfg runConfig, 
 	if err := a.parse(flags, args, cfg.stderr); err != nil {
 		return 2, err
 	}
-	o.RunDir, o.PolicyPath = a.runDir, a.policy
+	runDir, err := filepath.Abs(a.runDir)
+	if err != nil {
+		return 2, err
+	}
+	o.RunDir, o.PolicyPath = runDir, a.policy
 	if o.TrustDir == "" {
 		o.TrustDir = filepath.Dir(a.policy)
 	}

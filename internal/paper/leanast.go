@@ -127,6 +127,15 @@ func addShape(groups map[string]int, kind string, lines []string) {
 	}
 }
 
+// SolutionKey is the identity used in SolutionDeclarations dependency edges.
+// Keep the source name for display; only private names need a module scope.
+func (d LeanDecl) SolutionKey() string {
+	if d.Visibility == "private" {
+		return fmt.Sprintf("private:%q:%s", d.File, d.Name)
+	}
+	return d.Name
+}
+
 // SolutionDeclarations links only Solution modules. Unlike the routing
 // metrics, public-name protection and graph publication must fail closed if
 // a source span or a reference cannot be established by the parser.
@@ -134,7 +143,7 @@ func SolutionDeclarations(files map[string][]byte) ([]LeanDecl, error) {
 	modules := make(map[string]*leanModule, len(files))
 	for file, src := range files {
 		name := strings.ReplaceAll(strings.TrimSuffix(file, ".lean"), "/", ".")
-		if !strings.HasPrefix(file, "Solution/") || modules[name] != nil {
+		if !fs.ValidPath(file) || !strings.HasPrefix(file, "Solution/") || !strings.HasSuffix(file, ".lean") || strings.ContainsAny(file, "\\%\x00") || modules[name] != nil {
 			return nil, errors.New("invalid or duplicate solution module")
 		}
 		m, err := parseLean(file, string(src))
@@ -143,12 +152,12 @@ func SolutionDeclarations(files map[string][]byte) ([]LeanDecl, error) {
 		}
 		modules[name] = m
 	}
-	idx, err := indexModules(modules)
+	idx, err := indexModules(modules, LeanDecl.SolutionKey)
 	if err != nil {
 		return nil, err
 	}
-	for _, d := range idx.decls {
-		if err := idx.link(d, &TacticMetrics{}); err != nil {
+	for _, m := range modules {
+		if err := idx.linkSolutionModule(m); err != nil {
 			return nil, err
 		}
 	}
@@ -158,6 +167,34 @@ func SolutionDeclarations(files map[string][]byte) ([]LeanDecl, error) {
 		decls = append(decls, idx.decls[name].LeanDecl)
 	}
 	return decls, nil
+}
+
+// Resolve source spellings with this module's private names in scope, then
+// store stable keys before computing recursive edges across the whole index.
+func (idx leanIndex) linkSolutionModule(m *leanModule) error {
+	local := idx
+	if slices.ContainsFunc(m.decls, func(d *leanSyntax) bool { return d.Visibility == "private" }) {
+		local.decls = maps.Clone(idx.decls)
+		for _, d := range m.decls {
+			if d.Visibility != "private" {
+				continue
+			}
+			if other := idx.decls[d.Name]; other != nil && other.module == m {
+				return fmt.Errorf("duplicate Lean declaration %s", d.Name)
+			}
+			local.decls[d.Name] = d
+		}
+	}
+	for _, d := range m.decls {
+		if err := local.link(d, &TacticMetrics{}); err != nil {
+			return err
+		}
+		for i, name := range d.Dependencies {
+			d.Dependencies[i] = local.decls[name].SolutionKey()
+		}
+		slices.Sort(d.Dependencies)
+	}
+	return nil
 }
 
 func verifiedInventory(r verifier.Receipt) bool {
@@ -268,15 +305,16 @@ func (s *proofSources) addModule(file, name, hash string) error {
 	return nil
 }
 
-func indexModules(modules map[string]*leanModule) (leanIndex, error) {
+func indexModules(modules map[string]*leanModule, key func(LeanDecl) string) (leanIndex, error) {
 	idx := leanIndex{decls: map[string]*leanSyntax{}, imports: map[*leanModule]map[*leanModule]bool{}}
 	for _, name := range slices.Sorted(maps.Keys(modules)) {
 		m := modules[name]
 		for _, d := range m.decls {
-			if idx.decls[d.Name] != nil {
+			id := key(d.LeanDecl)
+			if idx.decls[id] != nil {
 				return idx, fmt.Errorf("duplicate Lean declaration %s", d.Name)
 			}
-			idx.decls[d.Name] = d
+			idx.decls[id] = d
 		}
 		visible := map[*leanModule]bool{}
 		pending := slices.Clone(m.imports)
@@ -301,7 +339,7 @@ func matchesTarget(name, target string) bool {
 }
 
 func (p *ProofProfile) analyze(modules map[string]*leanModule) error {
-	idx, err := indexModules(modules)
+	idx, err := indexModules(modules, func(d LeanDecl) string { return d.Name })
 	if err != nil {
 		return err
 	}

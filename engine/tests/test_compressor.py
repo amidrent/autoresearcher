@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from engine.v6 import compressor as c
-from engine.v6.sandbox import SandboxResult, build_bwrap_args
+from engine.v6.sandbox import SandboxResult, SandboxTimeoutError, build_bwrap_args
 
 
 @pytest.fixture
@@ -99,6 +99,32 @@ def test_fast_lean_trials_precompile_local_imports(problem, monkeypatch, tmp_pat
     (solution / "Fact.lean").write_text("import Solution.Main\n")
     assert not trials.check(solution, file, src)
     assert len(calls) == 7
+
+
+def test_single_trial_timeout_does_not_disable_siblings(problem, monkeypatch, tmp_path):
+    challenge, solution, _ = problem
+    trials = c._LeanTrials(tmp_path / "lean", challenge, tmp_path, c.time.monotonic() + 120)
+    trials.context = SimpleNamespace(lean_bin="/usr/bin/lean", lean_path="/olean", sysroot="/usr", ro_binds=())
+    calls = []
+
+    def invoke(spec, binary, args, timeout):
+        calls.append(pathlib.Path(args[-1]).name)
+        if len(calls) == 1:
+            raise SandboxTimeoutError("single-file timeout")
+        return SandboxResult(0, "", "", 1.0)
+
+    monkeypatch.setattr(c, "run_sandboxed_tool", invoke)
+    for name in ("Heavy", "Light"):
+        file = solution / f"{name}.lean"
+        file.write_text(f"theorem {name} : True := trivial\n")
+        assert trials.check(solution, file, file.read_text()) == (name == "Light")
+        assert not trials.disabled
+    assert calls == ["Heavy.lean", "Light.lean"]
+
+
+def test_stage2b_collapses_adjacent_aliases():
+    src = "  have h1 := x\n  have h2 := h1\n  exact h2\n"
+    assert c.stage2b_tactic_chain_simplify(src, lambda _: True) == "  exact x\n"
 
 
 def test_failed_trials_cannot_delete_needed_code():

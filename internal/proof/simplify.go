@@ -138,10 +138,13 @@ func (m *RunMutation) simplify(ctx context.Context, o SimplifyOptions, tools sim
 		return zero, err
 	}
 	defer s.work.Close()
-	if err = s.polish(ctx); err != nil {
-		return zero, err
+	if err = s.polish(ctx); err == nil {
+		err = s.publishGeneration()
 	}
-	if err = s.publishGeneration(); err != nil {
+	if err != nil {
+		if s.tools.stop == nil { // Injected crashes must leave their durable boundary intact.
+			err = errors.Join(err, s.recoverOnly())
+		}
 		return zero, err
 	}
 	return s.receipt, nil
@@ -310,8 +313,15 @@ func (s *simplifier) load() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	// The mutable reservation is not a capability to reset a signed launch.
-	if journal || state.Attempted || uint64(len(entries)) != s.provenance.LedgerHeadSeq {
+	if err := s.provenance.checkHead(entries); err != nil {
+		return false, err
+	}
+	// Recovery may precede the first simplification. A signed simplification
+	// event still blocks compute even if the mutable reservation was reset.
+	attempted := slices.ContainsFunc(entries[s.provenance.LedgerHeadSeq:], func(e RunLedgerEntry) bool {
+		return oneOf(e.Event, "simplify_launch", "simplify_rollback")
+	})
+	if journal || state.Attempted || attempted {
 		return true, s.recoverOnly()
 	}
 	files := make(map[string][]byte, len(s.audit.SolutionFiles))
@@ -328,13 +338,19 @@ func (s *simplifier) recoverOnly() error {
 	if err := s.RecoverCommit(s.auth); err != nil {
 		return err
 	}
+	// A cleanup or fsync error can come after the commit became durable.
+	// Never reset a newly published generation to pending or roll it back.
+	live, err := s.stage.ReadFile(provenanceName, maxArtifact)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(live, s.baseline[provenanceName]) {
+		return nil
+	}
 	if err := s.markAttempted(); err != nil {
 		return err
 	}
-	if err := s.recordRollback(s.auth, s.provenance); err != nil {
-		return err
-	}
-	return s.clearDirs(simplifyWork)
+	return errors.Join(s.recordRollback(s.auth, s.provenance), s.clearDirs(simplifyWork))
 }
 
 func (s *simplifier) markAttempted() error {
@@ -465,7 +481,12 @@ func (s *simplifier) tier1(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return s.promote(check, candidate, stages[:count], nil)
+	ids := stages[:count]
+	candidate.metrics, err = s.checkCandidate(candidate.files, ids, nil)
+	if err != nil {
+		return false, err
+	}
+	return s.promote(check, candidate, ids)
 }
 
 var errKernelRejected = errors.New("combined verification failed")
@@ -618,6 +639,10 @@ func (s *simplifier) semanticPass(ctx context.Context, pass int) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	metrics, err := s.checkCandidate(files, applied.IDs, byID)
+	if err != nil {
+		return false, err
+	}
 	frozen, err := s.copySolution(fmt.Sprintf("verify%d", pass), files)
 	if err != nil {
 		return false, err
@@ -632,7 +657,11 @@ func (s *simplifier) semanticPass(ctx context.Context, pass int) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return s.promote(ctx, candidate, applied.IDs, byID)
+	if !maps.EqualFunc(files, candidate.files, bytes.Equal) {
+		return false, fmt.Errorf("%w: candidate changed after static checks", ErrInvalid)
+	}
+	candidate.metrics = metrics
+	return s.promote(ctx, candidate, applied.IDs)
 }
 
 func (s *simplifier) copySolution(parent string, files map[string][]byte) (*PinnedDir, error) {
@@ -704,17 +733,18 @@ func (s *simplifier) verifyDir(ctx context.Context, d *PinnedDir) (verifiedSolut
 	if err := bound.checkAudit(s.provenance); err != nil {
 		return zero, err
 	}
-	return verifiedSolution{files, raw, paper.AnalyzeSolutionBytes(s.challenge, files)}, nil
+	return verifiedSolution{files: files, audit: raw}, nil
 }
 
-func (s *simplifier) promote(ctx context.Context, candidate verifiedSolution, ids []string, findings map[string]SimplifyFinding) (bool, error) {
-	before, after := s.best.metrics, candidate.metrics
+func (s *simplifier) checkCandidate(files map[string][]byte, ids []string, findings map[string]SimplifyFinding) (paper.SolutionMetrics, error) {
+	before, after := s.best.metrics, paper.AnalyzeSolutionBytes(s.challenge, files)
 	if after.SolutionLOC > before.SolutionLOC || after.SolutionLOC == before.SolutionLOC && after.SolutionDeclCount >= before.SolutionDeclCount {
-		return false, errors.New("no strict simplification gain")
+		return after, errors.New("no strict simplification gain")
 	}
-	if err := antiGolf(s.best.files, candidate.files, s.audit.ResolvedProofDecl, ids, findings); err != nil {
-		return false, err
-	}
+	return after, antiGolf(s.best.files, files, s.audit.ResolvedProofDecl, ids, findings)
+}
+
+func (s *simplifier) promote(ctx context.Context, candidate verifiedSolution, ids []string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -777,14 +807,23 @@ func lineDelta(a, b []string, removed, added func(int)) error {
 	return nil
 }
 
-type golfCounts struct{ combinators, chains int }
+type golfCounts struct{ combinators, semicolons, chains int }
 
 func (g *golfCounts) code(raw []byte) []string {
 	lines := strings.Split(verifier.StripLeanCommentsAndStrings(string(raw)), "\n")
 	for i, line := range lines {
 		g.combinators += strings.Count(line, "<;>")
 		plain := strings.ReplaceAll(line, "<;>", " ")
-		if left, right, ok := strings.Cut(plain, ";"); ok && nonempty(left) && nonempty(right) {
+		g.semicolons += strings.Count(plain, ";")
+		// Packing more steps on one line and spreading the same number of
+		// separators across more chained lines are independent regressions.
+		steps := 0
+		for part := range strings.SplitSeq(plain, ";") {
+			if nonempty(part) {
+				steps++
+			}
+		}
+		if steps > 1 {
 			g.chains++
 		}
 		lines[i] = strings.Join(strings.Fields(line), "")
@@ -842,10 +881,7 @@ func (s *simplifier) publishGeneration() error {
 	if s.tools.stop != nil {
 		return s.commit(s.auth, g, s.tools.stop)
 	}
-	if err := s.CommitGeneration(s.auth, g); err != nil {
-		return errors.Join(err, s.RecoverCommit(s.auth))
-	}
-	return nil
+	return s.CommitGeneration(s.auth, g)
 }
 
 // Preserve historical nodes and their identities, not stale locations in
@@ -863,11 +899,13 @@ func (s *simplifier) refreshGraph(graph *ProofGraph) error {
 	if err != nil {
 		return err
 	}
-	byName := map[string]int{}
+	byKey := map[string]int{}
 	signatures := map[string]string{}
+	usedIDs := map[string]bool{}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for i := range graph.Nodes {
 		n := &graph.Nodes[i]
+		usedIDs[n.ID] = true
 		if n.File == "" {
 			continue
 		}
@@ -877,7 +915,8 @@ func (s *simplifier) refreshGraph(graph *ProofGraph) error {
 		}
 		for _, d := range old {
 			if d.File == n.File && (d.Name == n.Name || d.Name == n.LeanDeclID || strings.HasSuffix(d.Name, "."+n.Name) && d.LineStart <= n.End && d.LineEnd >= n.Start) {
-				byName[d.Name], signatures[d.Name] = i, d.Signature
+				key := d.SolutionKey()
+				byKey[key], signatures[key] = i, d.Signature
 				break
 			}
 		}
@@ -885,23 +924,36 @@ func (s *simplifier) refreshGraph(graph *ProofGraph) error {
 		n.Status, n.UpdatedUTC = "superseded", now
 	}
 	for _, d := range decls {
-		if _, ok := byName[d.Name]; !ok {
-			byName[d.Name] = len(graph.Nodes)
-			graph.Nodes = append(graph.Nodes, ProofNode{LeanNode: LeanNode{ID: "lean:" + d.Name}, LeanDeclID: d.Name})
+		key := d.SolutionKey()
+		if _, ok := byKey[key]; ok {
+			continue
 		}
+		base := "lean:" + d.Name
+		id := base
+		for suffix := 2; usedIDs[id]; suffix++ {
+			id = base + ":" + strconv.Itoa(suffix)
+		}
+		usedIDs[id] = true
+		byKey[key] = len(graph.Nodes)
+		graph.Nodes = append(graph.Nodes, ProofNode{LeanNode: LeanNode{ID: id}, LeanDeclID: d.Name})
 	}
 	for _, d := range decls {
-		n := &graph.Nodes[byName[d.Name]]
+		key := d.SolutionKey()
+		n := &graph.Nodes[byKey[key]]
 		n.Name, n.Kind, n.Status, n.UpdatedUTC = d.Name, d.Kind, "verified", now
 		n.File, n.Start, n.End = d.File, d.LineStart, d.LineEnd
 		n.LiveSourcePath, n.SourceSHA256, n.SorryCount = proofDir+"/"+d.File, digest(s.best.files[d.File]), 0
-		if signatures[d.Name] != d.Signature {
+		if signatures[key] != d.Signature {
 			n.NodeRevision++
 			n.LeanStatementSHA256 = digest([]byte(d.Signature))
 		}
 		n.Deps = nil
 		for _, dep := range d.Dependencies {
-			n.Deps = append(n.Deps, graph.Nodes[byName[dep]].ID)
+			index, ok := byKey[dep]
+			if !ok {
+				return fmt.Errorf("%w: unknown dependency %s", ErrInvalid, dep)
+			}
+			n.Deps = append(n.Deps, graph.Nodes[index].ID)
 		}
 	}
 	return graph.Validate()
@@ -916,7 +968,7 @@ func publicSurface(files map[string][]byte, target string) (map[string]string, e
 	}
 	index := make(map[string]paper.LeanDecl, len(decls))
 	for _, d := range decls {
-		index[d.Name] = d
+		index[d.SolutionKey()] = d
 	}
 	public := map[string]string{}
 	visited := map[string]bool{}
@@ -965,7 +1017,7 @@ func antiGolf(before, after map[string][]byte, target string, ids []string, find
 		}
 		changed[name] = touched
 	}
-	if len(changed) == 0 || next.combinators > old.combinators || next.chains > old.chains {
+	if len(changed) == 0 || next.combinators > old.combinators || next.semicolons > old.semicolons || next.chains > old.chains {
 		return fmt.Errorf("%w: cosmetic diff or increased tactic chains", ErrInvalid)
 	}
 	if findings != nil {

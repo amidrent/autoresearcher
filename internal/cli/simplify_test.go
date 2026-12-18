@@ -72,6 +72,7 @@ func TestProofSimplifyCLIRecoveryAndClosedFlags(t *testing.T) {
 			t.Fatal(args, err)
 		}
 	}
+	flags[1] = r.Dir + "/"
 	for _, timeout := range []string{"480", "480s", "8m"} {
 		out.Reset()
 		code, err := cmdProofSimplify(t.Context(), append(flags, "--json", "--verify-timeout", timeout), cfg)

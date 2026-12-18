@@ -214,6 +214,47 @@ def name := "rcases h"
 	}
 }
 
+func TestSolutionDeclarationsModulePrivateNames(t *testing.T) {
+	files := map[string][]byte{
+		"Solution/A.lean":    []byte("namespace S\nprivate lemma aux : True := trivial\nlemma first : True := aux\n"),
+		"Solution/B.lean":    []byte("import Solution.A\nnamespace S\nprivate lemma aux : True := first\nlemma second : True := aux\n"),
+		"Solution/Main.lean": []byte("import Solution.B\ntheorem goal : True := S.second\n"),
+	}
+	decls, err := SolutionDeclarations(files)
+	if err != nil || len(decls) != 5 {
+		t.Fatal(decls, err)
+	}
+	byKey := map[string]LeanDecl{}
+	for _, d := range decls {
+		byKey[d.SolutionKey()] = d
+	}
+	for name, file := range map[string]string{"S.first": "Solution/A.lean", "S.second": "Solution/B.lean"} {
+		deps := byKey[name].Dependencies
+		if len(deps) != 1 || byKey[deps[0]].File != file || byKey[deps[0]].Name != "S.aux" {
+			t.Fatalf("%s resolved the wrong private helper: %+v", name, decls)
+		}
+	}
+	files["Solution/Main.lean"] = []byte("import Solution.B\ntheorem goal : True := S.aux\n")
+	decls, err = SolutionDeclarations(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range decls {
+		if d.Name == "goal" && len(d.Dependencies) != 0 {
+			t.Fatal("private helper leaked across import", d)
+		}
+	}
+	for _, file := range []string{"Solution/../A.lean", "Solution/A.txt", "Solution//A.lean"} {
+		if _, err := SolutionDeclarations(map[string][]byte{file: files["Solution/A.lean"]}); err == nil {
+			t.Fatal("accepted invalid module", file)
+		}
+	}
+	files["Solution/Main.lean"] = files["Solution/A.lean"]
+	if _, err := SolutionDeclarations(files); err == nil {
+		t.Fatal("accepted duplicate public declaration")
+	}
+}
+
 func TestBSUT1PrivateHelpers(t *testing.T) {
 	// noiseFloor and transitionRatio are verbatim BSU T-1 proofs. Only the
 	// challenge and final wrapper are narrowed to the transition-ratio claim.

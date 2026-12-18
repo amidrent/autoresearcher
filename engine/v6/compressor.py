@@ -26,6 +26,7 @@ from engine.v6.path_guard import reject_symlink_chain
 from engine.v6.sandbox import (
     SandboxError,
     SandboxSpec,
+    SandboxTimeoutError,
     StaticForbiddenError,
     assert_static_safe,
     resolve_sandboxed_lean_context,
@@ -149,6 +150,7 @@ def stage2b_tactic_chain_simplify(src: str, trial: Trial) -> str:
         replacement = [indent + step + "\n"]
         if trial("".join(lines[:i] + replacement + lines[i + 2:])):
             lines[i:i + 2] = replacement
+            code[i:i + 2] = [indent + step]
     return "".join(lines)
 
 
@@ -224,10 +226,10 @@ class _LeanTrials:
             else:
                 name = "Solution"
             return self._compile(name, src, files, (), False) is not None
+        except (SandboxTimeoutError, StaticForbiddenError):
+            return False
         except (OSError, SandboxError):
             self.disabled = True
-        except StaticForbiddenError:
-            pass
         return False
 
     def _compile(self, name: str, src: str, files: dict[str, pathlib.Path],
