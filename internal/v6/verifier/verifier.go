@@ -1648,7 +1648,7 @@ func (p *verifyPipeline) compileExpectedStage() *verifyReject {
 	stub := p.helper.ExpectedType
 	in := filepath.Join(d.challengeSrc, "V6Expected.lean")
 	out := filepath.Join(d.challengeOlean, "V6Expected.olean")
-	src := string(stub) + "\ndef V6ExpectedSource : String := " + strconv.Quote(string(stub)) + "\n"
+	src := string(stub) + "\ndef _root_.V6ExpectedSource : String := " + strconv.Quote(string(stub)) + "\n"
 	if err := writeFileAtomicRoot(in, []byte(src), 0444, "expected type"); err != nil {
 		return &verifyReject{code: "COMPILE_ERROR", err: err}
 	}

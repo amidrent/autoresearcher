@@ -2,6 +2,7 @@ package proof
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"os"
 	"path/filepath"
 	"slices"
@@ -154,6 +155,27 @@ func TestCitationAndSimplifyEvidence(t *testing.T) {
 	}
 	r.FindingsApplied = []string{"f1"}
 	must(t, r.Validate())
+	for _, ids := range [][]string{{""}, {"f1", "f1"}} {
+		r.FindingsApplied = ids
+		if r.Validate() == nil {
+			t.Fatalf("promoted with invalid finding IDs: %q", ids)
+		}
+	}
+}
+
+func TestLegacyEnvelopeSignatureSize(t *testing.T) {
+	h := digest(nil)
+	a := LegacyRunAttestation{SchemaVersion: LegacyRunAttestationSchema, RunID: "old", LegacyEngineVersion: "0.3.0",
+		ChallengeSHA256: h, AuditReceiptSHA256: h, RunMetaSHA256: h, GuardStateSHA256: h, SourceSolutionSHA256: h,
+		SourceAuthoritative: true, SourceProverFamily: "openai", SourceContributingFamilies: []string{"openai"}}
+	env := LegacyEnvelope{Attestation: a, Signature: make([]byte, ed25519.SignatureSize)}
+	must(t, env.Validate())
+	for _, size := range []int{0, ed25519.SignatureSize - 1, ed25519.SignatureSize + 1} {
+		env.Signature = make([]byte, size)
+		if env.Validate() == nil {
+			t.Fatalf("accepted %d-byte signature", size)
+		}
+	}
 }
 
 func TestClosedRecords(t *testing.T) {

@@ -234,13 +234,13 @@ func rewriteNamespace(source []byte, old, new string) ([]byte, error) {
 		return source, nil
 	}
 	prefix := vaultNamespace + old
-	pattern := regexp.MustCompile(`(^|[^\pL\pN_'.])` + regexp.QuoteMeta(prefix) + `\b`)
+	pattern := regexp.MustCompile(`(^|[^\pL\pN_'.])` + regexp.QuoteMeta(prefix) + `($|[^\pL\pN_'])`)
 	code := verifier.StripLeanCommentsAndStrings(string(source))
 	matches := pattern.FindAllIndex(source, -1)
 	if len(matches) == 0 || len(matches) != len(pattern.FindAllStringIndex(code, -1)) {
 		return nil, ErrInvalid
 	}
-	return pattern.ReplaceAll(source, []byte("${1}"+vaultNamespace+new)), nil
+	return pattern.ReplaceAll(source, []byte("${1}"+vaultNamespace+new+"${2}")), nil
 }
 
 func (c VaultCandidate) allocate(idx VaultIndex, src []byte) (VaultEntry, []byte, bool, error) {

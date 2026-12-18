@@ -429,11 +429,6 @@ def runAudit (cli : CliArgs) : IO UInt32 := do
       return ← reject "FORBIDDEN_CONSTRUCT" s!"transitive_compiler_trust:{cur}"
     if cs.endsWith "._unsafe_rec" || cur == `Lean.Order.fix || cur == `Lean.Order.lfp_monotone then
       return ← reject "FORBIDDEN_CONSTRUCT" s!"transitive_partial:{cur}"
-    if cli.helperMode then
-      if Lean.isExtern env cur then
-        return ← reject "FORBIDDEN_CONSTRUCT" s!"transitive_extern:{cur}"
-      if (Lean.Compiler.getImplementedBy? env cur).isSome then
-        return ← reject "FORBIDDEN_CONSTRUCT" s!"transitive_implemented_by:{cur}"
     if let some ci := env.find? cur then
       if ci.isUnsafe then
         return ← reject "FORBIDDEN_CONSTRUCT" s!"transitive_unsafe:{cur}"

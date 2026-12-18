@@ -1,6 +1,7 @@
 package proof
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"regexp"
@@ -380,7 +381,7 @@ func (r SimplifyReceipt) Validate() error {
 	if r.Attempted && !hashes(r.BaselineAuditSHA256, r.FinalAuditSHA256) {
 		return ErrInvalid
 	}
-	if r.Outcome == "promoted" && (!r.Tier2Triggered || r.Tier2Passes == 0 || len(r.FindingsApplied) == 0 || !r.AntiGolfPass || !r.ComparatorPass || !r.LeancheckerPass || !r.SandboxEnforced) {
+	if r.Outcome == "promoted" && (!r.Tier2Triggered || r.Tier2Passes == 0 || len(r.FindingsApplied) == 0 || !unique(r.FindingsApplied) || !r.AntiGolfPass || !r.ComparatorPass || !r.LeancheckerPass || !r.SandboxEnforced) {
 		return ErrInvalid
 	}
 	return nil
@@ -506,7 +507,12 @@ func (a LegacyRunAttestation) Validate() error {
 	}
 	return nil
 }
-func (a LegacyEnvelope) Validate() error { return a.Attestation.Validate() }
+func (a LegacyEnvelope) Validate() error {
+	if len(a.Signature) != ed25519.SignatureSize {
+		return ErrInvalid
+	}
+	return a.Attestation.Validate()
+}
 func (a LegacyEnvelope) Verify(policy novelty.Policy) error {
 	if a.Validate() != nil || !novelty.VerifyV3(policy, novelty.V4LegacyRunAttestation, a.Attestation, a.Signature) {
 		return ErrInvalid

@@ -35,6 +35,17 @@ func mockHelper(_ context.Context, h verifier.HelperOptions) (verifier.Receipt, 
 	return verifier.Receipt{SchemaVersion: "ar-v6.helper-audit.v1", Status: "verified", ComparatorPass: true, LeancheckerPass: true, SandboxEnforced: true, SandboxBackend: "bwrap-unshare-net", ChallengeSHA256: digest([]byte(testChallenge)), TargetDecl: h.Decl, ResolvedProofDecl: h.Decl, ResolvedGoalDecl: "V6Expected", SolutionFiles: []verifier.FileDigest{{Path: "Solution/Vault/" + h.Slug + ".lean", SHA256: digest(h.Source)}}}, nil
 }
 
+func TestRewriteNamespacePreservesIdentifierBoundaries(t *testing.T) {
+	const refs = "Solution.Vault.base'.fact Solution.Vault.baseα.fact Solution.Vault.base_1.fact"
+	src := "namespace Solution.Vault.base\n#check Solution.Vault.base.fact\n#check " + refs + "\nend Solution.Vault.base"
+	want := "namespace Solution.Vault.base_12345678\n#check Solution.Vault.base_12345678.fact\n#check " + refs + "\nend Solution.Vault.base_12345678"
+	got, err := rewriteNamespace([]byte(src), "base", "base_12345678")
+	must(t, err)
+	if string(got) != want {
+		t.Fatalf("unexpected namespace rewrite: %q", got)
+	}
+}
+
 func TestVaultCreditCollisionAndVendoring(t *testing.T) {
 	root, b := t.TempDir(), testBudget(t, t.TempDir())
 	c := testCandidate(t, root)

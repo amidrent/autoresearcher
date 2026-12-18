@@ -42,6 +42,48 @@ func TestHostVault(t *testing.T) {
 	}
 }
 
+func TestHostVaultMathHelpers(t *testing.T) {
+	chal := filepath.Join(t.TempDir(), "Challenge.lean")
+	challenge := []byte("import Mathlib.Data.Real.Basic\ndef target : Prop := ∀ x : ℝ, x + 0 = x\n")
+	writeTest(t, chal, challenge)
+	r := testkeys.Lean(t, chal, "target", "control")
+	opts := verifier.Options{ChallengePath: chal, Clearance: r.Config, TargetDecl: r.TargetDecl, ProblemID: r.ProblemID, Track: r.Track, LeanRoot: os.Getenv("AR_V6_TEST_LEAN_ROOT")}
+	for _, tc := range []struct{ name, statement, proof string }{
+		{"Nat.add", "∀ n : Nat, n + 0 = n", "Nat.add_zero"},
+		{"Mathlib.Real", "∀ x : ℝ, x + 0 = x", "fun x => add_zero x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			must(t, InitVault(root))
+			c := VaultCandidate{BranchID: "b01", Slug: "base", Decl: "Solution.Vault.base.fact", Options: opts,
+				ExpectedType: []byte("import Challenge\ndef V6Expected : Prop := " + tc.statement + "\n")}
+			src := helperSource("theorem fact : " + tc.statement + " := " + tc.proof)
+			rec, err := verifier.VerifyHelper(t.Context(), verifier.HelperOptions{Options: opts, Slug: c.Slug, Decl: c.Decl, Source: src, ExpectedType: c.ExpectedType})
+			if err != nil || rec.Status != "verified" || !rec.ComparatorPass || !rec.LeancheckerPass || !rec.SandboxEnforced {
+				t.Fatalf("VerifyHelper: %v: %+v", err, rec)
+			}
+			writeTest(t, branchFile(root, c.BranchID, c.Slug), src)
+			e, credit, err := HarvestVault(t.Context(), root, testBudget(t, t.TempDir()), c)
+			if err != nil || !credit || e.Decl != c.Decl || e.SourceSHA256 != digest(src) {
+				t.Fatalf("HarvestVault: %v, credit=%t, entry=%+v", err, credit, e)
+			}
+			_, err = VerifyVault(root, digest(challenge))
+			must(t, err)
+		})
+	}
+}
+
+func TestHostExpectedSourceWithOpenNamespace(t *testing.T) {
+	root := t.TempDir()
+	c := testCandidate(t, root)
+	c.ExpectedType = append(c.ExpectedType, "namespace StillOpen\n"...)
+	writeTest(t, branchFile(root, c.BranchID, c.Slug), helperSource("theorem fact : 1 = 1 := rfl"))
+	_, credit, err := HarvestVault(t.Context(), root, testBudget(t, t.TempDir()), c)
+	if err != nil || !credit {
+		t.Fatalf("expected root marker despite open namespace: %v", err)
+	}
+}
+
 func TestHostRejectStubLocalShadow(t *testing.T) {
 	root, budget := t.TempDir(), testBudget(t, t.TempDir())
 	c := testCandidate(t, root)
