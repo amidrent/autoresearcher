@@ -1,0 +1,1194 @@
+package proof
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"autoresearcher/internal/admission"
+	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/paper"
+	"autoresearcher/internal/v6/tracks"
+	"autoresearcher/internal/v6/verifier"
+)
+
+const (
+	Tier1Reserve   = 8 * time.Minute
+	Tier2Reserve   = 25 * time.Minute
+	transformLimit = 2 * time.Minute
+	verifyReserve  = 6 * time.Minute
+	simplifyWork   = ".simplify_work"
+)
+
+// SimplifyTurn is the trusted adapter boundary, not model-supplied IPC. The
+// finder gets byte copies only. The editor gets a pin to a disposable Solution
+// directory; the adapter must bind its descriptor and wait for exit on cancel.
+type SimplifyTurn struct {
+	RunID, ControllerTabID, Role, Family, TargetDecl string
+	Pass                                             int
+	EvidenceFiles                                    map[string][]byte
+	Findings                                         SimplifyFindings
+	RWDir                                            string
+	Solution                                         *PinnedDir
+}
+
+// SimplifyRunner returns only the role's structured_json, never a verifier result.
+type SimplifyRunner func(context.Context, SimplifyTurn) ([]byte, error)
+
+type SimplifyOptions struct {
+	RunDir, PolicyPath, TrustDir, RepoRoot, LeanRoot string
+	FinderFamily, EditorFamily                       string
+	VerifyTimeout                                    time.Duration
+	Runner                                           SimplifyRunner
+}
+
+// Only in-package tests can replace the kernel, clock-independent batch
+// authority, or deterministic transformer. None is reachable from CLI flags.
+type simplifyTools struct {
+	budget  *Budget
+	explore func(context.Context, *simplifier) ([]string, error)
+	verify  func(context.Context, verifier.Options) (verifier.Receipt, error)
+	stop    func(string) error
+}
+
+type verifiedSolution struct {
+	files   map[string][]byte
+	audit   []byte
+	metrics paper.SolutionMetrics
+}
+
+type simplifier struct {
+	*RunMutation
+	options    SimplifyOptions
+	tools      simplifyTools
+	auth       Authority
+	problem    admission.Problem
+	challenge  []byte
+	provenance ProofProvenance
+	baseline   generationFiles
+	audit      verifier.Receipt
+	best       verifiedSolution
+	receipt    SimplifyReceipt
+	work       *PinnedDir
+}
+
+// Simplify is the standalone entry point. A missing proof is not permission
+// to bootstrap a new 04_proof directory or create an empty ledger.
+func Simplify(ctx context.Context, o SimplifyOptions) (SimplifyReceipt, error) {
+	stage, err := openStage(o.RunDir, false)
+	if err != nil {
+		return SimplifyReceipt{}, err
+	}
+	defer stage.Close()
+	// Every v4 bootstrap already created the permanent lock. Do not add
+	// files to an unauthenticated legacy directory just to reject it.
+	if _, err := stage.root.Lstat(mutationLock); err != nil {
+		return SimplifyReceipt{}, err
+	}
+	m, err := AcquireRunMutationExclusive(o.RunDir)
+	if err != nil {
+		return SimplifyReceipt{}, err
+	}
+	defer m.Close()
+	if err = stage.Verify(); err != nil {
+		return SimplifyReceipt{}, err
+	}
+	return m.Simplify(ctx, o)
+}
+
+// Simplify also supports a proof-run controller already holding LOCK_EX.
+func (m *RunMutation) Simplify(ctx context.Context, o SimplifyOptions) (SimplifyReceipt, error) {
+	return m.simplify(ctx, o, simplifyTools{explore: runCompressor, verify: verifier.Verify})
+}
+
+func (m *RunMutation) simplify(ctx context.Context, o SimplifyOptions, tools simplifyTools) (SimplifyReceipt, error) {
+	var zero SimplifyReceipt
+	s := &simplifier{RunMutation: m, options: o, tools: tools}
+	if err := s.admit(ctx); err != nil {
+		return zero, err
+	}
+	recovered, err := s.load()
+	if err != nil {
+		return zero, err
+	}
+	if recovered {
+		return s.receipt, nil
+	}
+	if s.tools.budget == nil {
+		s.tools.budget, err = NewBudget()
+		if err != nil {
+			return zero, err
+		}
+		defer s.tools.budget.Close()
+	}
+	if err = s.reserve(ctx); err != nil {
+		return zero, err
+	}
+	defer s.work.Close()
+	if err = s.polish(ctx); err == nil {
+		err = s.publishGeneration()
+	}
+	if err != nil {
+		if s.tools.stop == nil { // Injected crashes must leave their durable boundary intact.
+			err = errors.Join(err, s.recoverOnly())
+		}
+		return zero, err
+	}
+	return s.receipt, nil
+}
+
+func (s *simplifier) writable() error {
+	if !s.exclusive {
+		return fs.ErrPermission
+	}
+	if err := s.identity(); err != nil {
+		return err
+	}
+	for _, dir := range []string{"06_paper", "07_referee"} {
+		if _, err := s.root.root.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("proof-simplify requires %s absent", dir)
+		}
+	}
+	return nil
+}
+
+// Evaluate replays the signed live clearance (policy TTL <= 24h), exact
+// manifest, local Layer 1 and falsification receipt. A Stage 3 prefix PASS
+// alone allows HOLD, so also require a matching on-disk positive scorecard.
+func (s *simplifier) admit(ctx context.Context) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
+	o := &s.options
+	if o.VerifyTimeout == 0 {
+		o.VerifyTimeout = Tier1Reserve
+	}
+	if o.VerifyTimeout < 0 || o.VerifyTimeout > Tier1Reserve {
+		return errors.New("invalid verification timeout")
+	}
+	root, err := filepath.Abs(o.RunDir)
+	if err != nil || root != s.root.path {
+		return ErrUnsafePath
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p, err := admission.ValidateIntake(root, o.PolicyPath)
+	if err != nil {
+		return err
+	}
+	card, err := admission.Evaluate(root, o.PolicyPath)
+	raw, encErr := novelty.Canonical(p)
+	if err != nil || encErr != nil || !card.Admitted() || card.HardFail || !card.NoveltyClearance || card.ProblemSHA256 != digest(raw) {
+		return errors.New("proof-simplify requires fresh positive live admission")
+	}
+	if err = admission.CheckScorecard(root, card); err != nil {
+		return err
+	}
+	s.problem = p
+	s.challenge, err = s.root.ReadFile(admission.ChallengePath, 32<<20)
+	if err != nil || digest(s.challenge) != p.ChallengeSHA256 {
+		return fmt.Errorf("%w: changed challenge", ErrInvalid)
+	}
+	rel, err := filepath.Rel(root, o.TrustDir)
+	if err != nil || filepath.IsLocal(rel) {
+		return errors.New("external trust directory required")
+	}
+	s.auth.TrustDir = o.TrustDir
+	s.auth.Policy, err = novelty.LoadPolicy(o.PolicyPath)
+	return err
+}
+
+// Do not start a new compute turn on the strength of an admission that
+// expired while waiting for a lease, verifier, or earlier model turn.
+func (s *simplifier) freshClearance() error {
+	raw, err := s.root.ReadFile(admission.ClearancePath, 32<<20)
+	if err != nil {
+		return err
+	}
+	var bundle novelty.ClearanceBundle
+	manifest, err := s.problem.ToCandidateManifest()
+	if err != nil || novelty.Decode(raw, &bundle) != nil || !reflect.DeepEqual(bundle.Manifest, manifest) {
+		return fmt.Errorf("%w: clearance changed", ErrInvalid)
+	}
+	return novelty.VerifyClearance(bundle, s.auth.Policy, s.problem.ProverFamily, time.Now())
+}
+
+// Even a prepared journal must not authorize writes to a non-authoritative
+// run. Authenticate the complete previous generation before undoing any swap.
+func (s *simplifier) loadBaseline() (bool, error) {
+	raw, err := s.stage.ReadFile(journalName, maxArtifact)
+	journal := err == nil
+	if !journal && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	var j commitJournal
+	if journal && (novelty.Decode(raw, &j) != nil || !j.HasPrevGeneration || !oneOf(j.Phase, "prepared", "committed")) {
+		return false, ErrRecoveryRequired
+	}
+	if j.Phase == "prepared" {
+		prev, err := s.stage.subdir(prevDir, false)
+		if err != nil {
+			return false, err
+		}
+		defer prev.Close()
+		s.baseline, _, err = s.previous(prev, j)
+		if err != nil {
+			return false, err
+		}
+	} else if s.baseline, _, err = s.liveFiles(); err != nil {
+		return false, err
+	}
+	p, err := s.verifyFiles(s.auth.Policy, s.baseline)
+	if err != nil {
+		return false, err
+	}
+	if !p.Authoritative || p.Status != "proved" || p.RunID != s.problem.RunID || p.ChallengeSHA256 != s.problem.ChallengeSHA256 || p.ProverFamily != s.problem.ProverFamily {
+		return false, errors.New("proof-simplify requires an authoritative proved generation for this intake")
+	}
+	s.provenance = p
+	for _, family := range []*string{&s.options.FinderFamily, &s.options.EditorFamily} {
+		if *family == "" {
+			*family = p.ProverFamily
+		}
+		if !slices.Contains(p.ContributingFamilies, *family) {
+			return false, errors.New("simplification family did not contribute to this proof")
+		}
+	}
+	return journal, nil
+}
+
+func (s *simplifier) boundAudit(a verifier.Receipt) bool {
+	goal := s.problem.ChallengeDecl
+	if goal == "" {
+		goal = s.problem.TargetDecl
+	}
+	return a.TargetDecl == s.problem.TargetDecl && a.ChallengeSHA256 == s.problem.ChallengeSHA256 &&
+		(a.ResolvedProofDecl == a.TargetDecl || strings.HasSuffix(a.ResolvedProofDecl, "."+a.TargetDecl)) &&
+		(a.ResolvedGoalDecl == goal || a.ResolvedGoalDecl == "Challenge."+goal) &&
+		(a.ChallengeDecl == s.problem.ChallengeDecl || s.problem.ChallengeDecl == "" && a.ChallengeDecl == a.ResolvedGoalDecl) &&
+		local(a.ChallengePath) && filepath.Base(a.ChallengePath) == "Challenge.lean"
+}
+
+func (s *simplifier) load() (bool, error) {
+	journal, err := s.loadBaseline()
+	if err != nil {
+		return false, err
+	}
+	var state SimplifyState
+	if Decode(s.baseline[stateName], &state) != nil || Decode(s.baseline[simplifyName], &s.receipt) != nil ||
+		novelty.Decode(s.baseline[auditName], &s.audit) != nil || !s.boundAudit(s.audit) || state.Status != s.receipt.Outcome {
+		return false, fmt.Errorf("%w: unbound simplification input", ErrInvalid)
+	}
+	// Test signing on the authenticated payload before reserving the attempt
+	// or undoing a swap. A wrong trust root must not leave a partial rollback.
+	if _, err := novelty.SignV3(s.auth.TrustDir, s.auth.Policy, novelty.V4ProofMeta, s.provenance); err != nil {
+		return false, err
+	}
+	if journal {
+		if err := s.RecoverCommit(s.auth); err != nil {
+			return false, err
+		}
+		if state.Status != "pending" {
+			return true, nil
+		}
+	}
+	if state.Status != "pending" {
+		return false, errors.New("proof simplification already completed")
+	}
+	entries, err := readLedger(s.stage, s.auth.Policy, s.provenance.RunID)
+	if err != nil {
+		return false, err
+	}
+	if err := s.provenance.checkHead(entries); err != nil {
+		return false, err
+	}
+	// Recovery may precede the first simplification. A signed simplification
+	// event still blocks compute even if the mutable reservation was reset.
+	attempted := slices.ContainsFunc(entries[s.provenance.LedgerHeadSeq:], func(e RunLedgerEntry) bool {
+		return oneOf(e.Event, "simplify_launch", "simplify_rollback")
+	})
+	if journal || state.Attempted || attempted {
+		return true, s.recoverOnly()
+	}
+	files := make(map[string][]byte, len(s.audit.SolutionFiles))
+	for _, f := range s.audit.SolutionFiles {
+		files[f.Path] = s.baseline[f.Path]
+	}
+	s.best = verifiedSolution{files, s.baseline[auditName], paper.AnalyzeSolutionBytes(s.challenge, files)}
+	return false, nil
+}
+
+// Recovery preserves the exact signed generation, including its pending
+// receipt. Only the durable reservation and append-only suffix record the crash.
+func (s *simplifier) recoverOnly() error {
+	if err := s.RecoverCommit(s.auth); err != nil {
+		return err
+	}
+	// A cleanup or fsync error can come after the commit became durable.
+	// Never reset a newly published generation to pending or roll it back.
+	live, err := s.stage.ReadFile(provenanceName, maxArtifact)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(live, s.baseline[provenanceName]) {
+		return nil
+	}
+	if err := s.markAttempted(); err != nil {
+		return err
+	}
+	return errors.Join(s.recordRollback(s.auth, s.provenance), s.clearDirs(simplifyWork))
+}
+
+func (s *simplifier) markAttempted() error {
+	data, err := novelty.Canonical(SimplifyState{SchemaVersion: SimplifyStateSchema, Status: "pending", Attempted: true})
+	if err != nil {
+		return err
+	}
+	return s.stage.WriteAtomic(stateName, data)
+}
+
+func (s *simplifier) reserve(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.options.Runner == nil && triggerTier2(s.best.metrics) {
+		return errors.New("mandatory simplification runner unavailable")
+	}
+	if _, err := s.stage.root.Lstat(simplifyWork); !errors.Is(err, fs.ErrNotExist) {
+		return ErrUnsafePath
+	}
+	if err := s.writable(); err != nil {
+		return err
+	}
+	if err := s.freshClearance(); err != nil {
+		return err
+	}
+	if err := s.markAttempted(); err != nil {
+		return err
+	}
+	if err := s.launch("compressor", "", ""); err != nil {
+		return err
+	}
+	var err error
+	s.work, err = s.stage.subdir(simplifyWork, true)
+	return err
+}
+
+func (s *simplifier) launch(role, family, id string) error {
+	_, err := appendLedger(s.stage, s.auth, RunLedgerEntry{RunID: s.problem.RunID, Event: "simplify_launch", Role: role, Family: family, ControllerTabID: id})
+	return err
+}
+
+func triggerTier2(m paper.SolutionMetrics) bool {
+	return m.SolutionLOC > 300 || m.CaseSplitCount >= 12 || m.RepetitionGroupCount > 0
+}
+
+func secondPass(promoted bool, before, after int, remaining time.Duration) bool {
+	return promoted && (before-after)*10 >= before && after > 300 && remaining >= verifyReserve
+}
+
+func (s *simplifier) polish(ctx context.Context) error {
+	start := time.Now()
+	m := s.best.metrics
+	s.receipt = SimplifyReceipt{SchemaVersion: SimplifyReceiptSchema, Attempted: true, Outcome: "no_gain",
+		Tier1LOCBefore: m.SolutionLOC, DeclsBefore: m.SolutionDeclCount, BaselineAuditSHA256: digest(s.best.audit)}
+	tier1, cancel := context.WithTimeout(ctx, Tier1Reserve)
+	gain, err := s.tier1(tier1)
+	cancel()
+	if err = s.recordResult(gain, err, "tier1_only"); err != nil {
+		return err
+	}
+	r := &s.receipt
+	r.Tier1LOCAfter = s.best.metrics.SolutionLOC
+	r.Tier2LOCBefore = r.Tier1LOCAfter
+	r.Tier2Triggered = triggerTier2(s.best.metrics)
+	// Start from the parent, never from the expired Tier 1 context.
+	if r.Tier2Triggered {
+		if err := s.tier2(ctx); err != nil {
+			return err
+		}
+	}
+	r.Tier2LOCAfter, r.DeclsAfter = s.best.metrics.SolutionLOC, s.best.metrics.SolutionDeclCount
+	r.FinalAuditSHA256 = digest(s.best.audit)
+	var final verifier.Receipt
+	if err := novelty.Decode(s.best.audit, &final); err != nil {
+		return err
+	}
+	r.ComparatorPass, r.LeancheckerPass, r.SandboxEnforced = final.ComparatorPass, final.LeancheckerPass, final.SandboxEnforced
+	r.SorryCount, r.ElapsedMS = final.SorryCount, time.Since(start).Milliseconds()
+	return r.Validate()
+}
+
+func (s *simplifier) recordResult(gain bool, err error, outcome string) error {
+	if gain {
+		s.receipt.Outcome, s.receipt.AntiGolfPass = outcome, true
+	} else if err != nil {
+		if !s.receipt.AntiGolfPass {
+			s.receipt.Outcome = "rolled_back"
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				s.receipt.Outcome = "skipped_budget"
+			}
+		}
+		return s.recordRollback(s.auth, s.provenance)
+	}
+	return nil
+}
+
+func (s *simplifier) tier1(ctx context.Context) (bool, error) {
+	explore, cancel := context.WithTimeout(ctx, transformLimit)
+	defer cancel()
+	lease, err := s.tools.budget.AcquireBatch(explore)
+	if err != nil {
+		return false, err
+	}
+	defer lease.Close()
+	stages, err := s.tools.explore(explore, s)
+	if err = errors.Join(err, explore.Err()); err != nil {
+		return false, err
+	}
+	cancel()
+	if len(stages) > 6 || !unique(stages) {
+		return false, ErrInvalid
+	}
+	check, done := context.WithTimeout(ctx, verifyReserve)
+	defer done()
+	if len(stages) == 0 {
+		// A no-op exploration still gets one combined check, never a
+		// promotion based on the absence of findings.
+		dir, err := s.copySolution("unchanged", s.best.files)
+		if err != nil {
+			return false, err
+		}
+		defer dir.Close()
+		_, err = s.verifyDir(check, dir)
+		return false, err
+	}
+	candidate, count, err := s.verifyPrefixes(check, len(stages))
+	if err != nil {
+		return false, err
+	}
+	ids := stages[:count]
+	candidate.metrics, err = s.checkCandidate(candidate.files, ids, nil)
+	if err != nil {
+		return false, err
+	}
+	return s.promote(check, candidate, ids)
+}
+
+var errKernelRejected = errors.New("combined verification failed")
+
+// One combined verification, then and only then a bounded prefix bisect on
+// kernel failure. The original signed baseline never needs to be re-verified.
+func (s *simplifier) verifyPrefixes(ctx context.Context, count int) (verifiedSolution, int, error) {
+	var best verifiedSolution
+	low, high, n := 0, count, count
+	for {
+		dir, err := s.work.subdir(fmt.Sprintf("snapshots/%d/Solution", n-1), false)
+		if err != nil {
+			return best, 0, err
+		}
+		candidate, err := s.verifyDir(ctx, dir)
+		dir.Close()
+		if err == nil {
+			low, best = n, candidate
+		} else if errors.Is(err, errKernelRejected) {
+			high = n
+		} else {
+			return best, 0, err
+		}
+		if ctx.Err() != nil {
+			return best, 0, ctx.Err()
+		}
+		if high-low <= 1 {
+			if low == 0 {
+				return best, 0, err
+			}
+			return best, low, nil
+		}
+		n = (high + low) / 2
+	}
+}
+
+func (s *simplifier) tier2(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, Tier2Reserve)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	for pass := 1; pass <= 2; pass++ {
+		if err := ctx.Err(); err != nil {
+			return s.recordResult(false, err, "")
+		}
+		s.receipt.Tier2Passes++
+		before := s.best.metrics.SolutionLOC
+		gain, err := s.semanticPass(ctx, pass)
+		if err = s.recordResult(gain, err, "promoted"); err != nil {
+			return err
+		}
+		if !secondPass(gain, before, s.best.metrics.SolutionLOC, time.Until(deadline)) {
+			break
+		}
+	}
+	return nil
+}
+
+func (s *simplifier) turn(ctx context.Context, turn SimplifyTurn) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.options.Runner == nil || s.writable() != nil {
+		return nil, ErrInvalid
+	}
+	if err := s.freshClearance(); err != nil {
+		return nil, err
+	}
+	repo, err := tracks.FindRepoRoot(s.options.RepoRoot)
+	if err != nil {
+		return nil, err
+	}
+	code, err := PinDir(repo)
+	if err != nil {
+		return nil, err
+	}
+	defer code.Close()
+	const skillPath = "skills/proof-simplify/SKILL.md"
+	skill, err := code.ReadFile(skillPath, 64<<10)
+	if err != nil || len(skill) == 0 {
+		return nil, fmt.Errorf("%w: missing proof-simplify skill", ErrInvalid)
+	}
+	turn.ControllerTabID = "simplify-" + rand.Text()
+	turn.RunID, turn.TargetDecl = s.problem.RunID, s.problem.TargetDecl
+	turn.EvidenceFiles = map[string][]byte{"Challenge.lean": bytes.Clone(s.challenge), skillPath: skill}
+	if turn.Solution == nil {
+		for name, raw := range s.best.files {
+			turn.EvidenceFiles[name] = bytes.Clone(raw)
+		}
+	} else {
+		turn.RWDir = turn.Solution.path
+		if err := turn.Solution.Verify(); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.launch(turn.Role, turn.Family, turn.ControllerTabID); err != nil {
+		return nil, err
+	}
+	result, err := s.options.Runner(ctx, turn)
+	if len(result) > 16<<20 {
+		return nil, ErrInvalid
+	}
+	return result, errors.Join(err, ctx.Err())
+}
+
+func (s *simplifier) semanticPass(ctx context.Context, pass int) (bool, error) {
+	data, err := s.turn(ctx, SimplifyTurn{Role: "simplify-finder", Family: s.options.FinderFamily, Pass: pass})
+	if err != nil {
+		return false, err
+	}
+	var findings SimplifyFindings
+	if err := Decode(data, &findings); err != nil {
+		return false, err
+	}
+	if len(findings.Findings) == 0 {
+		return false, nil
+	}
+	byID := map[string]SimplifyFinding{}
+	lines := map[string]int{}
+	for file, raw := range s.best.files {
+		lines[file] = len(sourceLines(raw))
+	}
+	for _, f := range findings.Findings {
+		if f.End > lines[f.File] || !oneOf(f.Axis, "repetition", "tactics", "private", "imports", "algebra") || slices.Contains(s.receipt.FindingsApplied, f.FindingID) {
+			return false, ErrInvalid
+		}
+		byID[f.FindingID] = f
+	}
+	dir, err := s.copySolution(fmt.Sprintf("pass%d", pass), s.best.files)
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
+	data, err = s.turn(ctx, SimplifyTurn{Role: "simplify-editor", Family: s.options.EditorFamily, Pass: pass, Solution: dir, Findings: findings})
+	if err != nil {
+		return false, err
+	}
+	var applied struct {
+		IDs []string `json:"findings_applied"`
+	}
+	if novelty.Decode(data, &applied) != nil || len(applied.IDs) == 0 || !unique(applied.IDs) {
+		return false, ErrInvalid
+	}
+	for _, id := range applied.IDs {
+		if _, known := byID[id]; !known {
+			return false, fmt.Errorf("%w: unknown applied finding", ErrInvalid)
+		}
+	}
+	// The kernel never operates on the editor's former writable mount.
+	files, err := harvestSolution(dir)
+	if err != nil {
+		return false, err
+	}
+	metrics, err := s.checkCandidate(files, applied.IDs, byID)
+	if err != nil {
+		return false, err
+	}
+	frozen, err := s.copySolution(fmt.Sprintf("verify%d", pass), files)
+	if err != nil {
+		return false, err
+	}
+	defer frozen.Close()
+	lease, err := s.tools.budget.AcquireBatch(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer lease.Close()
+	candidate, err := s.verifyDir(ctx, frozen)
+	if err != nil {
+		return false, err
+	}
+	if !maps.EqualFunc(files, candidate.files, bytes.Equal) {
+		return false, fmt.Errorf("%w: candidate changed after static checks", ErrInvalid)
+	}
+	candidate.metrics = metrics
+	return s.promote(ctx, candidate, applied.IDs)
+}
+
+func (s *simplifier) copySolution(parent string, files map[string][]byte) (*PinnedDir, error) {
+	for name, raw := range files {
+		if !solutionFile(name) {
+			return nil, ErrUnsafePath
+		}
+		if err := s.work.WriteAtomic(parent+"/"+name, raw); err != nil {
+			return nil, err
+		}
+	}
+	return s.work.subdir(parent+"/Solution", false)
+}
+
+func harvestSolution(d *PinnedDir) (map[string][]byte, error) {
+	files := generationFiles{}
+	if err := collectSolution(d, "Solution/", files); err != nil {
+		return nil, err
+	}
+	remaining := maxArtifact
+	for _, data := range files {
+		remaining -= len(data)
+		if len(data) == 0 || len(data) > 32<<20 || remaining < 0 || !utf8.Valid(data) {
+			return nil, ErrInvalid
+		}
+	}
+	if len(files) == 0 || len(files) >= 256 {
+		return nil, ErrInvalid
+	}
+	return files, nil
+}
+
+func (s *simplifier) verifyDir(ctx context.Context, d *PinnedDir) (verifiedSolution, error) {
+	var zero verifiedSolution
+	files, err := harvestSolution(d)
+	if err != nil {
+		return zero, err
+	}
+	p := s.problem
+	o := verifier.Options{ChallengePath: filepath.Join(s.root.path, admission.ChallengePath), SolutionPath: d.path,
+		TargetDecl: p.TargetDecl, ChallengeDecl: p.ChallengeDecl, Track: p.Track, ProblemID: p.ProblemID,
+		LeanRoot: s.options.LeanRoot, Timeout: s.options.VerifyTimeout,
+		Clearance: novelty.Config{Domain: p.DomainProfile, ProverFamily: p.ProverFamily, PolicyPath: s.options.PolicyPath,
+			ClearancePath: filepath.Join(s.root.path, admission.ClearancePath)}}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	check, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+	audit, err := s.tools.verify(check, o)
+	if identity := errors.Join(check.Err(), d.Verify()); identity != nil {
+		return zero, identity
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return zero, err
+		}
+		return zero, errors.Join(errKernelRejected, err)
+	}
+	if !s.boundAudit(audit) || audit.ResolvedProofDecl != s.audit.ResolvedProofDecl || audit.ResolvedGoalDecl != s.audit.ResolvedGoalDecl {
+		return zero, fmt.Errorf("%w: verifier declaration drift", ErrInvalid)
+	}
+	raw, err := novelty.Canonical(audit)
+	if err != nil {
+		return zero, err
+	}
+	bound := generationFiles(maps.Clone(files))
+	bound[auditName] = raw
+	if err := bound.checkAudit(s.provenance); err != nil {
+		return zero, err
+	}
+	return verifiedSolution{files: files, audit: raw}, nil
+}
+
+func (s *simplifier) checkCandidate(files map[string][]byte, ids []string, findings map[string]SimplifyFinding) (paper.SolutionMetrics, error) {
+	before, after := s.best.metrics, paper.AnalyzeSolutionBytes(s.challenge, files)
+	if after.SolutionLOC > before.SolutionLOC || after.SolutionLOC == before.SolutionLOC && after.SolutionDeclCount >= before.SolutionDeclCount {
+		return after, errors.New("no strict simplification gain")
+	}
+	return after, antiGolf(s.best.files, files, s.audit.ResolvedProofDecl, ids, findings)
+}
+
+func (s *simplifier) promote(ctx context.Context, candidate verifiedSolution, ids []string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if s.receipt.Outcome != "promoted" {
+		s.receipt.FindingsApplied = nil
+	}
+	s.receipt.FindingsApplied = append(s.receipt.FindingsApplied, ids...)
+	s.best = candidate
+	return true, nil
+}
+
+func sourceLines(raw []byte) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+}
+
+// Visit unmatched lines of a shortest insertion/deletion script. Merely
+// comparing the longest line or a set of old lines would permit a new long
+// line in another hunk, or a duplicate of a grandfathered one. Bound the
+// quadratic part after trimming identical edges; never waive a check on size.
+func lineDelta(a, b []string, removed, added func(int)) error {
+	offset := 0
+	for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
+		a, b, offset = a[1:], b[1:], offset+1
+	}
+	for len(a) > 0 && len(b) > 0 && a[len(a)-1] == b[len(b)-1] {
+		a, b = a[:len(a)-1], b[:len(b)-1]
+	}
+	width := len(b) + 1
+	if (len(a)+1)*width > 8<<20 {
+		return fmt.Errorf("%w: oversized diff", ErrInvalid)
+	}
+	lcs := make([]uint16, (len(a)+1)*width)
+	for i, left := range a {
+		for j, right := range b {
+			k := (i+1)*width + j + 1
+			if left == right {
+				lcs[k] = 1 + lcs[k-width-1]
+			} else {
+				lcs[k] = max(lcs[k-width], lcs[k-1])
+			}
+		}
+	}
+	for i, j := len(a), len(b); i > 0 || j > 0; {
+		k := i*width + j
+		switch {
+		case i > 0 && j > 0 && a[i-1] == b[j-1]:
+			i--
+			j--
+		case j > 0 && (i == 0 || lcs[k-1] >= lcs[k-width]):
+			j--
+			added(offset + j)
+		default:
+			i--
+			removed(offset + i)
+		}
+	}
+	return nil
+}
+
+type golfCounts struct{ combinators, semicolons, chains int }
+
+func (g *golfCounts) code(raw []byte) []string {
+	lines := strings.Split(verifier.StripLeanCommentsAndStrings(string(raw)), "\n")
+	for i, line := range lines {
+		g.combinators += strings.Count(line, "<;>")
+		plain := strings.ReplaceAll(line, "<;>", " ")
+		g.semicolons += strings.Count(plain, ";")
+		// Packing more steps on one line and spreading the same number of
+		// separators across more chained lines are independent regressions.
+		steps := 0
+		for part := range strings.SplitSeq(plain, ";") {
+			if nonempty(part) {
+				steps++
+			}
+		}
+		if steps > 1 {
+			g.chains++
+		}
+		lines[i] = strings.Join(strings.Fields(line), "")
+	}
+	return lines
+}
+
+func checkLineLengths(before, after []byte) error {
+	lines := sourceLines(after)
+	long := func(line string) bool { return utf8.RuneCountInString(strings.TrimSuffix(line, "\r")) > 120 }
+	if !slices.ContainsFunc(lines, long) {
+		return nil
+	}
+	bad := false
+	err := lineDelta(sourceLines(before), lines, func(int) {}, func(i int) { bad = bad || long(lines[i]) })
+	if bad {
+		return fmt.Errorf("%w: added or modified line exceeds 120 characters", ErrInvalid)
+	}
+	return err
+}
+
+func (s *simplifier) publishGeneration() error {
+	if err := s.writable(); err != nil {
+		return err
+	}
+	if err := s.work.Verify(); err != nil {
+		return err
+	}
+	challenge, err := s.root.ReadFile(admission.ChallengePath, 32<<20)
+	if err != nil || !bytes.Equal(challenge, s.challenge) {
+		return fmt.Errorf("%w: challenge changed during simplification", ErrInvalid)
+	}
+	var graph ProofGraph
+	var meta generationMeta
+	if Decode(s.baseline[graphName], &graph) != nil || novelty.Decode(s.baseline[metaName], &meta) != nil {
+		return ErrInvalid
+	}
+	graph.GraphVersion++
+	graph.CheckpointEvent = "simplify_commit"
+	if s.receipt.AntiGolfPass {
+		if err := s.refreshGraph(&graph); err != nil {
+			return err
+		}
+	}
+	meta.SimplifyOutcome = s.receipt.Outcome
+	state := SimplifyState{SchemaVersion: SimplifyStateSchema, Attempted: true, Status: meta.SimplifyOutcome}
+	g := Generation{Solution: s.best.files, AuditReceipt: s.best.audit, GuardState: s.baseline[guardName], Provenance: s.provenance}
+	for dst, value := range map[*[]byte]any{&g.RunMeta: meta, &g.ProofGraph: graph, &g.SimplifyState: state, &g.SimplifyReceipt: s.receipt} {
+		data, err := novelty.Canonical(value)
+		if err != nil {
+			return err
+		}
+		*dst = data
+	}
+	if s.tools.stop != nil {
+		return s.commit(s.auth, g, s.tools.stop)
+	}
+	return s.CommitGeneration(s.auth, g)
+}
+
+// Preserve historical nodes and their identities, not stale locations in
+// rewritten files. Removed helpers become unmaterialized superseded nodes.
+func (s *simplifier) refreshGraph(graph *ProofGraph) error {
+	decls, err := paper.SolutionDeclarations(s.best.files)
+	if err != nil {
+		return err
+	}
+	original := make(map[string][]byte, len(s.audit.SolutionFiles))
+	for _, f := range s.audit.SolutionFiles {
+		original[f.Path] = s.baseline[f.Path]
+	}
+	old, err := paper.SolutionDeclarations(original)
+	if err != nil {
+		return err
+	}
+	byKey := map[string]int{}
+	signatures := map[string]string{}
+	usedIDs := map[string]bool{}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for i := range graph.Nodes {
+		n := &graph.Nodes[i]
+		usedIDs[n.ID] = true
+		if n.File == "" {
+			continue
+		}
+		if oneOf(n.Status, "falsified", "pruned", "superseded") {
+			n.File, n.LiveSourcePath, n.SourceSHA256, n.Start, n.End = "", "", "", 0, 0
+			continue
+		}
+		for _, d := range old {
+			if d.File == n.File && (d.Name == n.Name || d.Name == n.LeanDeclID || strings.HasSuffix(d.Name, "."+n.Name) && d.LineStart <= n.End && d.LineEnd >= n.Start) {
+				key := d.SolutionKey()
+				byKey[key], signatures[key] = i, d.Signature
+				break
+			}
+		}
+		n.File, n.LiveSourcePath, n.SourceSHA256, n.Start, n.End = "", "", "", 0, 0
+		n.Status, n.UpdatedUTC = "superseded", now
+	}
+	for _, d := range decls {
+		key := d.SolutionKey()
+		if _, ok := byKey[key]; ok {
+			continue
+		}
+		base := "lean:" + d.Name
+		id := base
+		for suffix := 2; usedIDs[id]; suffix++ {
+			id = base + ":" + strconv.Itoa(suffix)
+		}
+		usedIDs[id] = true
+		byKey[key] = len(graph.Nodes)
+		graph.Nodes = append(graph.Nodes, ProofNode{LeanNode: LeanNode{ID: id}, LeanDeclID: d.Name})
+	}
+	for _, d := range decls {
+		key := d.SolutionKey()
+		n := &graph.Nodes[byKey[key]]
+		n.Name, n.Kind, n.Status, n.UpdatedUTC = d.Name, d.Kind, "verified", now
+		n.File, n.Start, n.End = d.File, d.LineStart, d.LineEnd
+		n.LiveSourcePath, n.SourceSHA256, n.SorryCount = proofDir+"/"+d.File, digest(s.best.files[d.File]), 0
+		if signatures[key] != d.Signature {
+			n.NodeRevision++
+			n.LeanStatementSHA256 = digest([]byte(d.Signature))
+		}
+		n.Deps = nil
+		for _, dep := range d.Dependencies {
+			index, ok := byKey[dep]
+			if !ok {
+				return fmt.Errorf("%w: unknown dependency %s", ErrInvalid, dep)
+			}
+			n.Deps = append(n.Deps, graph.Nodes[index].ID)
+		}
+	}
+	return graph.Validate()
+}
+
+// Public declarations must remain reachable, not just survive as unused
+// declarations beside an inlined target. Follow private bridges as well.
+func publicSurface(files map[string][]byte, target string) (map[string]string, error) {
+	decls, err := paper.SolutionDeclarations(files)
+	if err != nil {
+		return nil, err
+	}
+	index := make(map[string]paper.LeanDecl, len(decls))
+	for _, d := range decls {
+		index[d.SolutionKey()] = d
+	}
+	public := map[string]string{}
+	visited := map[string]bool{}
+	pending := []string{target}
+	for len(pending) > 0 {
+		name := pending[0]
+		pending = pending[1:]
+		if visited[name] {
+			continue
+		}
+		visited[name] = true
+		d := index[name]
+		if d.Visibility != "private" && oneOf(d.Kind, "theorem", "lemma") {
+			public[name] = d.Visibility
+		}
+		pending = append(pending, d.Dependencies...)
+		pending = append(pending, d.RecursiveDependencies...)
+	}
+	if public[target] == "" {
+		return nil, fmt.Errorf("%w: unresolved public target", ErrInvalid)
+	}
+	return public, nil
+}
+
+func antiGolf(before, after map[string][]byte, target string, ids []string, findings map[string]SimplifyFinding) error {
+	if len(ids) == 0 || !unique(ids) {
+		return fmt.Errorf("%w: no unique applied findings", ErrInvalid)
+	}
+	var old, next golfCounts
+	changed := map[string]map[int]bool{}
+	for name := range mergedPaths(before, after) {
+		if err := checkLineLengths(before[name], after[name]); err != nil {
+			return err
+		}
+		a, b := old.code(before[name]), next.code(after[name])
+		if strings.Join(a, "") == strings.Join(b, "") {
+			continue
+		}
+		touched := map[int]bool{}
+		if err := lineDelta(a, b, func(i int) {
+			if a[i] != "" {
+				touched[i+1] = true
+			}
+		}, func(int) {}); err != nil {
+			return err
+		}
+		changed[name] = touched
+	}
+	if len(changed) == 0 || next.combinators > old.combinators || next.semicolons > old.semicolons || next.chains > old.chains {
+		return fmt.Errorf("%w: cosmetic diff or increased tactic chains", ErrInvalid)
+	}
+	if findings != nil {
+		for _, id := range ids {
+			f, ok := findings[id]
+			if !ok || !touchesFinding(changed[f.File], f) {
+				return fmt.Errorf("%w: finding not applied at its source", ErrInvalid)
+			}
+		}
+	}
+	required, err := publicSurface(before, target)
+	if err != nil {
+		return err
+	}
+	kept, err := publicSurface(after, target)
+	if err != nil {
+		return err
+	}
+	for name, visibility := range required {
+		if kept[name] != visibility {
+			return fmt.Errorf("%w: missing or inlined public reference %s", ErrInvalid, name)
+		}
+	}
+	return nil
+}
+
+func touchesFinding(changed map[int]bool, f SimplifyFinding) bool {
+	for line := range changed {
+		if line >= f.Start && line <= f.End {
+			return true
+		}
+	}
+	return false
+}
+
+func mergedPaths(before, after map[string][]byte) map[string][]byte {
+	names := maps.Clone(before)
+	maps.Copy(names, after)
+	return names
+}
+
+// Run Python offline under the same batch lease as its serial bwrap Lean
+// trials. The only writable host mount contains unaudited stage snapshots.
+func runCompressor(ctx context.Context, s *simplifier) ([]string, error) {
+	repo, err := tracks.FindRepoRoot(s.options.RepoRoot)
+	if err != nil {
+		return nil, err
+	}
+	lean, err := verifier.FindLeanRoot(s.options.LeanRoot)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.stageCompressor(repo, lean); err != nil {
+		return nil, err
+	}
+	tc, err := s.work.ReadFile("code/verification/lean/lean-toolchain", 256)
+	if err != nil {
+		return nil, err
+	}
+	toolchain := strings.NewReplacer("/", "--", ":", "---").Replace(strings.TrimSpace(string(tc)))
+	elan := os.Getenv("ELAN_HOME")
+	if elan == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		elan = filepath.Join(home, ".elan")
+	}
+	args := []string{"--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session", "--tmpfs", "/",
+		"--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+		"--setenv", "HOME", "/tmp", "--setenv", "ELAN_HOME", "/elan", "--setenv", "LANG", "C.UTF-8"}
+	var descriptors []*os.File
+	var pins []*PinnedDir
+	for _, mount := range []struct {
+		src, dst string
+		runtime  bool
+	}{
+		{"code", "/code", false}, {"input", "/input", false}, {"snapshots", "/snapshots", false},
+		{filepath.Join(lean, ".lake"), "/code/verification/lean/.lake", true},
+		{filepath.Join(elan, "toolchains", toolchain), "/elan/toolchains/" + toolchain, true},
+	} {
+		var pin *PinnedDir
+		if mount.runtime {
+			pin, err = PinRuntimeRoot(mount.src, mount.src)
+		} else {
+			pin, err = s.work.subdir(mount.src, true)
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer pin.Close()
+		fd, err := pin.BindFile()
+		if err != nil {
+			return nil, err
+		}
+		defer fd.Close()
+		bind := "--ro-bind"
+		if mount.src == "snapshots" {
+			bind = "--bind"
+		}
+		args = append(args, bind, fmt.Sprintf("/proc/self/fd/%d", 3+len(descriptors)), mount.dst)
+		pins, descriptors = append(pins, pin), append(descriptors, fd)
+	}
+	args = append(args, "--chdir", "/code", "--", "/usr/bin/python3", "-B", "-s", "-c",
+		"from engine.v6.compressor import controller_main; controller_main()",
+		"--lean-root", "/code/verification/lean", "--challenge-decl", s.problem.ChallengeDecl,
+		"--verify-timeout", strconv.FormatFloat(s.options.VerifyTimeout.Seconds(), 'f', -1, 64)+"s")
+	cmd := exec.CommandContext(ctx, "/usr/bin/bwrap", args...)
+	cmd.ExtraFiles, cmd.Env = descriptors, []string{"PATH=/usr/bin:/bin"}
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	for _, pin := range pins {
+		if err := pin.Verify(); err != nil {
+			return nil, err
+		}
+	}
+	var stages []string
+	if len(out) > 4096 || novelty.Decode(out, &stages) != nil {
+		return nil, ErrInvalid
+	}
+	return stages, nil
+}
+
+func (s *simplifier) stageCompressor(repo, lean string) error {
+	code, err := PinDir(repo)
+	if err != nil {
+		return err
+	}
+	defer code.Close()
+	root, err := PinDir(lean)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, name := range []string{"lean-toolchain", "lake-manifest.json"} {
+		expected, err := code.ReadFile("verification/lean/"+name, 4<<20)
+		if err != nil {
+			return err
+		}
+		actual, err := root.ReadFile(name, 4<<20)
+		if err != nil || !bytes.Equal(actual, expected) {
+			return ErrUnsafePath
+		}
+		if err := s.work.WriteAtomic("code/verification/lean/"+name, expected); err != nil {
+			return err
+		}
+	}
+	// The parent bind is read-only when bwrap mounts the pinned Lake tree.
+	lake, err := s.work.subdir("code/verification/lean/.lake", true)
+	if err != nil {
+		return err
+	}
+	defer lake.Close()
+	for _, name := range []string{"compressor.py", "sandbox.py", "path_guard.py"} {
+		raw, err := code.ReadFile("engine/v6/"+name, 1<<20)
+		if err != nil {
+			return err
+		}
+		if err := s.work.WriteAtomic("code/engine/v6/"+name, raw); err != nil {
+			return err
+		}
+	}
+	if err := s.work.WriteAtomic("input/Challenge.lean", s.challenge); err != nil {
+		return err
+	}
+	dir, err := s.copySolution("input", s.best.files)
+	if err != nil {
+		return err
+	}
+	return dir.Close()
+}
