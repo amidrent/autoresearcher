@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	n "autoresearcher/internal/novelty"
@@ -93,6 +94,45 @@ func TestV3Authorities(t *testing.T) {
 	}
 	if _, err := n.SignV3(dir, k.P, n.V3Domain("mistyped"), tests[0].value); err == nil {
 		t.Fatal("unknown domain accepted")
+	}
+}
+
+func TestV4Authorities(t *testing.T) {
+	dir, k := v3Keys(t)
+	if len(k.Priv) != 5 {
+		t.Fatal("unexpected trust inventory")
+	}
+	for _, tc := range []struct {
+		domain             n.V3Domain
+		name, schema, role string
+	}{
+		{n.V4ProofMeta, "proof-meta", "ar.proof_provenance.v1", "sweep"},
+		{n.V4RunLedger, "run-ledger", "ar.run_ledger.v1", "sweep"},
+		{n.V4RunLedger, "run-ledger", "ar.import_event.v1", "sweep"},
+		{n.V4LegacyRunAttestation, "legacy-run", "ar.legacy_run_attestation.v1", "owner"},
+	} {
+		t.Run(tc.schema, func(t *testing.T) {
+			payload := map[string]any{"schema_version": tc.schema, "run_id": "control"}
+			want := testkeys.SignDomain(k.Priv[tc.role], "autoresearcher/v4/"+tc.name+"/v1\x00", payload)
+			if tc.domain == n.V4RunLedger {
+				payload["signature"] = []byte{}
+			}
+			sig, err := n.SignV3(dir, k.P, tc.domain, payload)
+			if err != nil || !slices.Equal(sig, want) || !n.VerifyV3(k.P, tc.domain, payload, sig) {
+				t.Fatal("incorrect v4 authority or domain", err)
+			}
+			for _, other := range []n.V3Domain{n.V3OwnerPaperOverride, n.V4LegacyRunAttestation, n.V4ProofMeta, n.V4RunLedger} {
+				if tc.domain != other {
+					if _, err := n.SignV3(dir, k.P, other, payload); err == nil || n.VerifyV3(k.P, other, payload, sig) {
+						t.Fatal("schema replay", other)
+					}
+				}
+			}
+			payload["run_id"] = "other"
+			if n.VerifyV3(k.P, tc.domain, payload, sig) {
+				t.Fatal("mutation accepted")
+			}
+		})
 	}
 }
 

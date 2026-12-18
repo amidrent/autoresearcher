@@ -585,6 +585,61 @@ def esc : String := s!"\{sorryAx\} \{ofReduceBool\} \{trustCompiler\}"
 	})
 }
 
+func TestVerifyHelperFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	chal := filepath.Join(dir, "Challenge.lean")
+	if err := os.WriteFile(chal, []byte("def target : Prop := True\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := testkeys.Lean(t, chal, "target", "control")
+	h := HelperOptions{Options: Options{Clearance: r.Config, ChallengePath: chal, Track: r.Track, ProblemID: r.ProblemID,
+		TargetDecl: r.TargetDecl, BwrapPath: filepath.Join(dir, "missing")},
+		Slug: "base", Decl: "Solution.Vault.base.fact", Source: []byte("theorem Solution.Vault.base.fact : True := trivial"),
+		ExpectedType: []byte("def V6Expected : Prop := True")}
+	check := func(h HelperOptions, code string) {
+		t.Helper()
+		rec, err := VerifyHelper(t.Context(), h)
+		if err == nil || rec.FailureCode != code || rec.Status != "rejected" || rec.LeancheckerPass || rec.ComparatorPass {
+			t.Fatalf("want %s, got %+v, err=%v", code, rec, err)
+		}
+	}
+	check(h, "SANDBOX_ERROR")
+	wrong := h
+	wrong.Options.TargetDecl = "fact"
+	check(wrong, "BLOCKED_CLEARANCE")
+	for _, decl := range []string{"fact", "Other.fact", "Solution.Vault.base2.fact", "Solution.Vault.base...fact"} {
+		wrong = h
+		wrong.Decl = decl
+		check(wrong, "STATEMENT_DRIFT")
+	}
+	for _, src := range []string{"run_cmd IO.println 42", "def hidden := Lean.ofReduceBool", "unsafe def x := true", "import Solution.Stale"} {
+		wrong = h
+		wrong.Source = []byte(src)
+		check(wrong, "FORBIDDEN_CONSTRUCT")
+		wrong = h
+		wrong.ExpectedType = []byte(src)
+		check(wrong, "FORBIDDEN_CONSTRUCT")
+	}
+	wrong = h
+	wrong.Source = []byte("theorem Solution.Vault.base.fact : True := by sorry")
+	check(wrong, "SORRY_DETECTED")
+}
+
+func TestHelperAuditProtocol(t *testing.T) {
+	const decl = "Solution.Vault.base.fact"
+	const ok = "V6_HELPER_AUDIT_OK|decl=" + decl + "|axioms="
+	for _, out := range []string{"", "V6_AUDIT_OK|proof=" + decl + "|goal=V6Expected|axioms=", ok + "Lean.ofReduceBool", ok + "sorryAx", ok + "custom", ok + "\n" + ok, strings.Replace(ok, "base", "different", 1), "V6_REJECT:STATEMENT_DRIFT:bad\n" + ok} {
+		p := verifyPipeline{helper: &HelperOptions{Decl: decl}}
+		if p.handleAuditorOutcome(out, nil) == nil || p.receipt.ComparatorPass {
+			t.Fatal("accepted", out)
+		}
+	}
+	p := verifyPipeline{helper: &HelperOptions{Decl: decl}}
+	if p.handleAuditorOutcome(ok+"propext,Classical.choice,Quot.sound\n", nil) != nil || !p.receipt.ComparatorPass || p.receipt.LeancheckerPass {
+		t.Fatal("auditor marker should clear comparator only")
+	}
+}
+
 func TestVerifierHelperEdgePaths(t *testing.T) {
 	tmp := t.TempDir()
 	// rejectSymlinkChain: empty, relative clean, relative symlink, absolute symlink

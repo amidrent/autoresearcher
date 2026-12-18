@@ -181,6 +181,9 @@ structure CliArgs where
   solutionMods  : Array String := #[]
   leanPath      : String := ""
   sysroot       : String := ""
+  helperMode    : Bool := false
+  decl          : String := ""
+  expectedTypeFile : String := ""
 
 def parseCliArgs (args : List String) : Except String CliArgs :=
   go args ({} : CliArgs)
@@ -188,6 +191,9 @@ where
   go : List String → CliArgs → Except String CliArgs
     | [], acc => .ok acc
     | "--target" :: v :: rest, acc => go rest { acc with target := v }
+    | "--helper-mode" :: rest, acc => go rest { acc with helperMode := true }
+    | "--decl" :: v :: rest, acc => go rest { acc with decl := v }
+    | "--expected-type-file" :: v :: rest, acc => go rest { acc with expectedTypeFile := v }
     | "--challenge-decl" :: v :: rest, acc => go rest { acc with challengeDecl := v }
     | "--solution-mods" :: v :: rest, acc =>
       let mods := (v.splitOn ",").filter (fun s => !s.isEmpty) |>.toArray
@@ -207,8 +213,36 @@ def matchesSuffix (n : Name) (suffix : String) : Bool :=
   let s := n.toString
   s == suffix || s.endsWith ("." ++ suffix)
 
+/-- The controller compiles the stub separately, without Solution on LEAN_PATH.
+    Read its isolated data directly, never resolving the obligation in the candidate's
+    environment. The compiler input embeds the exact source to prevent stale pairings. -/
+def helperGoal (file : System.FilePath) : IO (Option GoalInfo) := do
+  let src ← IO.FS.readFile file
+  let (data, _) ← Lean.readModuleData (file.withExtension "olean")
+  let some (.defnInfo marker) := data.constants.find? (·.name == `V6ExpectedSource) | return none
+  unless marker.value == mkStrLit src do return none
+  let some (.defnInfo d) := data.constants.find? (·.name == `V6Expected) | return none
+  unless returnsProp d.type do return none
+  let unfolded := buildUnfoldedDefGoal d.type d.value
+  -- A stub-local constant could have the same name but a different meaning
+  -- in Solution. Only constants from shared imports may occur in the type.
+  for n in unfolded.getUsedConstants do
+    if data.constNames.contains n then return none
+  return some { name := d.name, levelParams := d.levelParams, unfolded, applied? := none }
+
 def runAudit (cli : CliArgs) : IO UInt32 := do
-  if cli.target.isEmpty then
+  let cli := if cli.helperMode && cli.solutionMods.isEmpty then
+      { cli with solutionMods := #[String.intercalate "." ((cli.decl.splitOn ".").take 3)] }
+    else cli
+  if cli.helperMode then
+    unless cli.target.isEmpty && cli.challengeDecl.isEmpty && !cli.decl.isEmpty &&
+        cli.expectedTypeFile.endsWith ".lean" && cli.solutionMods.size == 1 do
+      return ← reject "COMPILE_ERROR" "bad_helper_args"
+    let mod := cli.solutionMods[0]!
+    unless mod.startsWith "Solution.Vault." && (mod.splitOn ".").length == 3 &&
+        cli.decl.startsWith (mod ++ ".") do
+      return ← reject "STATEMENT_DRIFT" "invalid_helper_origin"
+  else if cli.target.isEmpty || !cli.decl.isEmpty || !cli.expectedTypeFile.isEmpty then
     return ← reject "COMPILE_ERROR" "missing_target_arg"
   if cli.solutionMods.isEmpty then
     return ← reject "COMPILE_ERROR" "missing_solution_mods_arg"
@@ -256,12 +290,16 @@ def runAudit (cli : CliArgs) : IO UInt32 := do
       if let some g := extractGoal env n then
         allChallengeGoals := allChallengeGoals.push g
 
-  let targetReq := cli.target
+  let targetReq := if cli.helperMode then cli.decl else cli.target
   let challengeDeclReq := cli.challengeDecl
   let isQualified : Bool := targetReq.contains '.'
 
   let mut matchedGoals : Array GoalInfo := #[]
-  if challengeDeclReq != "" then
+  if cli.helperMode then
+    let some expected ← helperGoal cli.expectedTypeFile |
+      return ← reject "STATEMENT_DRIFT" "invalid_expected_obligation"
+    matchedGoals := matchedGoals.push expected
+  else if challengeDeclReq != "" then
     let chalIsQualified : Bool := challengeDeclReq.contains '.'
     for item in allChallengeGoals do
       let n := item.name
@@ -343,6 +381,10 @@ def runAudit (cli : CliArgs) : IO UInt32 := do
 
   for idx in allLocalMods do
     for n in env.header.moduleData[idx.toNat]!.constNames do
+      -- A self-contained Vault module cannot introduce another module's public names.
+      if cli.helperMode && idx != challengeIdx && !isPrivateName n &&
+          !solModNames[0]!.isPrefixOf n then
+        return ← reject "FORBIDDEN_CONSTRUCT" s!"outside_helper_namespace:{n}"
       -- Compiler helpers are not closure roots. Step 5 still rejects any reachable helper.
       let benignHelper := isBenignCompilerUnsafeRec env idx n
       if !benignHelper then
@@ -387,6 +429,11 @@ def runAudit (cli : CliArgs) : IO UInt32 := do
       return ← reject "FORBIDDEN_CONSTRUCT" s!"transitive_compiler_trust:{cur}"
     if cs.endsWith "._unsafe_rec" || cur == `Lean.Order.fix || cur == `Lean.Order.lfp_monotone then
       return ← reject "FORBIDDEN_CONSTRUCT" s!"transitive_partial:{cur}"
+    if cli.helperMode then
+      if Lean.isExtern env cur then
+        return ← reject "FORBIDDEN_CONSTRUCT" s!"transitive_extern:{cur}"
+      if (Lean.Compiler.getImplementedBy? env cur).isSome then
+        return ← reject "FORBIDDEN_CONSTRUCT" s!"transitive_implemented_by:{cur}"
     if let some ci := env.find? cur then
       if ci.isUnsafe then
         return ← reject "FORBIDDEN_CONSTRUCT" s!"transitive_unsafe:{cur}"
@@ -410,7 +457,10 @@ def runAudit (cli : CliArgs) : IO UInt32 := do
       return ← reject "UNAPPROVED_AXIOM" s!"{a}:in_target:{proofName}"
 
   let axList := String.intercalate "," (targetAxioms.toList.map Name.toString)
-  IO.println s!"V6_AUDIT_OK|proof={proofName}|goal={goal.name}|axioms={axList}"
+  if cli.helperMode then
+    IO.println s!"V6_HELPER_AUDIT_OK|decl={proofName}|axioms={axList}"
+  else
+    IO.println s!"V6_AUDIT_OK|proof={proofName}|goal={goal.name}|axioms={axList}"
   return 0
 
 end V6Auditor

@@ -55,6 +55,18 @@ type Options struct {
 	Timeout          time.Duration
 }
 
+// HelperOptions binds one frozen Vault module to an independently supplied Lean
+// stub defining `V6Expected : Prop` (possibly with parameters). Options carries
+// the original admitted Challenge and target, NOT the helper as a new target.
+// The caller owns publication; no worker path or receipt path is used.
+type HelperOptions struct {
+	Options              Options
+	Slug, Decl           string
+	Source, ExpectedType []byte
+}
+
+var helperSlug = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}(_[a-f0-9]{8})?$`)
+
 // FileDigest records path, SHA-256 hash, and line count of a Solution Lean file.
 type FileDigest struct {
 	Path   string `json:"path"`
@@ -1267,6 +1279,7 @@ type verifyReject struct {
 type verifyPipeline struct {
 	ctx                       context.Context
 	opts                      Options
+	helper                    *HelperOptions
 	start                     time.Time
 	receipt                   Receipt
 	receiptWritable           bool
@@ -1426,6 +1439,44 @@ func (p *verifyPipeline) authorizeAndCollect() *verifyReject {
 		return &verifyReject{code: "FORBIDDEN_CONSTRUCT", detail: err.Error(), err: err}
 	}
 	p.solEntries = solEntries
+	return nil
+}
+
+func (p *verifyPipeline) prepareHelper() *verifyReject {
+	h := p.helper
+	module := "Solution.Vault." + h.Slug
+	if !helperSlug.MatchString(h.Slug) || !validTargetDeclRe.MatchString(h.Decl) || !strings.HasPrefix(h.Decl, module+".") {
+		return &verifyReject{code: "STATEMENT_DRIFT", detail: "invalid helper declaration or namespace"}
+	}
+	if len(h.Source) == 0 || len(h.Source) > maxLeanSourceBytes || len(h.ExpectedType) == 0 || len(h.ExpectedType) > maxLeanSourceBytes {
+		return &verifyReject{code: "COMPILE_ERROR", detail: "missing or oversized helper or expected obligation"}
+	}
+	// Snapshot once before static screening. No later stage consults the
+	// caller's mutable buffers or the original worker directory.
+	source := string(h.Source)
+	h.ExpectedType = bytes.Clone(h.ExpectedType)
+	for _, text := range []string{source, string(h.ExpectedType)} {
+		for _, mod := range ParseImports(text) {
+			if mod == "Solution" || strings.HasPrefix(mod, "Solution.") {
+				return &verifyReject{code: "FORBIDDEN_CONSTRUCT", detail: "non-self-contained helper"}
+			}
+		}
+	}
+	if sorry, forb := ScanStaticForbidden(string(h.ExpectedType)); sorry != 0 || len(forb) != 0 {
+		return &verifyReject{code: "FORBIDDEN_CONSTRUCT", detail: "unsafe expected obligation"}
+	}
+	if err := rejectSymlinkChain(p.opts.ChallengePath, "Challenge.lean"); err != nil {
+		return &verifyReject{code: "FORBIDDEN_CONSTRUCT", detail: err.Error(), err: err}
+	}
+	a, err := p.opts.Preflight(p.ctx)
+	if err != nil || a.Archive() {
+		return &verifyReject{code: "BLOCKED_CLEARANCE", detail: "live challenge clearance required", err: err}
+	}
+	p.authorized, p.challengeBytes = a, a.Bytes()
+	p.receipt.ChallengeSHA256 = a.Snapshot().Digest()
+	path := "Solution/Vault/" + h.Slug + ".lean"
+	p.solEntries = []solutionEntry{{relPath: path, stageRel: path, moduleName: module,
+		content: source, sha256: sha256Hex([]byte(source)), loc: countLOC(source)}}
 	return nil
 }
 
@@ -1589,6 +1640,40 @@ func (p *verifyPipeline) compileChallengeStage() *verifyReject {
 	return nil
 }
 
+// Compile the expected type before Solution exists. Neither the compiler nor
+// the candidate gets write access to the copy read by the auditor. Bind the
+// compiled obligation to the exact original stub, including imports and levels.
+func (p *verifyPipeline) compileExpectedStage() *verifyReject {
+	d := p.dirs
+	stub := p.helper.ExpectedType
+	in := filepath.Join(d.challengeSrc, "V6Expected.lean")
+	out := filepath.Join(d.challengeOlean, "V6Expected.olean")
+	src := string(stub) + "\ndef V6ExpectedSource : String := " + strconv.Quote(string(stub)) + "\n"
+	if err := writeFileAtomicRoot(in, []byte(src), 0444, "expected type"); err != nil {
+		return &verifyReject{code: "COMPILE_ERROR", err: err}
+	}
+	path, sysroot, libs, err := buildLeanPath(p.ctx, p.bwrapBin, p.leanBin, p.toolchainDir, p.leanRoot, p.workRoot, []string{d.challengeOlean}, d.challengeTmp)
+	if err != nil {
+		code, detail := classifySandboxedFailure("expected type leanpath", err.Error(), err)
+		return &verifyReject{code: code, detail: detail, err: err}
+	}
+	spec := sandboxSpec{WorkRoot: p.workRoot, WorkDir: d.challengeSrc, TmpDir: d.challengeTmp,
+		LeanPath: path, Sysroot: sysroot, ROBind: append(append(libs, p.toolchainRO...), d.challengeSrc),
+		RWBind: []string{d.challengeOlean, d.challengeTmp}}
+	log, err := runSandboxedTool(p.ctx, p.bwrapBin, spec, p.leanBin, "--root="+d.challengeSrc, "-o", out, in)
+	if err != nil || strings.Contains(log, "declaration uses 'sorry'") {
+		code, detail := classifySandboxedFailure("expected type", log, err)
+		return &verifyReject{code: code, detail: detail, err: err}
+	}
+	if err := copyFileStrict(out, filepath.Join(d.auditSrc, "V6Expected.olean"), 0444); err != nil {
+		return &verifyReject{code: "COMPILE_ERROR", err: err}
+	}
+	if err := writeFileAtomicRoot(filepath.Join(d.auditSrc, "V6Expected.lean"), stub, 0444, "expected type"); err != nil {
+		return &verifyReject{code: "COMPILE_ERROR", err: err}
+	}
+	return nil
+}
+
 func (p *verifyPipeline) stageSolutionSources() *verifyReject {
 	if err := writeFileAtomicRoot(filepath.Join(p.dirs.solChallengeRO, "Challenge.lean"), p.challengeBytes, 0o444, "ro_challenge_lean"); err != nil {
 		return &verifyReject{code: "COMPILE_ERROR", detail: err.Error(), err: err}
@@ -1690,7 +1775,29 @@ func (p *verifyPipeline) handleAuditorOutcome(auditOut string, auditErr error) *
 	if auditErr != nil {
 		return &verifyReject{code: "COMPILE_ERROR", detail: fmt.Sprintf("auditor failed: %s", strings.TrimSpace(auditOut)), err: auditErr}
 	}
+	if p.helper != nil {
+		return p.applyHelperAuditOK(auditOut)
+	}
 	return p.applyAuditOK(auditOut)
+}
+
+func (p *verifyPipeline) applyHelperAuditOK(out string) *verifyReject {
+	prefix := "V6_HELPER_AUDIT_OK|decl=" + p.helper.Decl + "|axioms="
+	list, ok := strings.CutPrefix(strings.TrimSpace(out), prefix)
+	if !ok || p.receipt.SorryCount != 0 {
+		return &verifyReject{code: "COMPILE_ERROR", detail: "missing or invalid clean helper audit"}
+	}
+	if list != "" {
+		p.receipt.Axioms = strings.Split(list, ",")
+		for _, ax := range p.receipt.Axioms {
+			if ax != "propext" && ax != "Classical.choice" && ax != "Quot.sound" {
+				return &verifyReject{code: "UNAPPROVED_AXIOM", detail: "invalid helper axiom"}
+			}
+		}
+	}
+	p.receipt.ResolvedProofDecl, p.receipt.ResolvedGoalDecl = p.helper.Decl, "V6Expected"
+	p.receipt.ComparatorPass = true
+	return nil
 }
 
 func (p *verifyPipeline) applyAuditOK(auditOut string) *verifyReject {
@@ -1760,19 +1867,45 @@ func (p *verifyPipeline) runAuditStage() *verifyReject {
 		ROBind:   append(append([]string{}, auditBaseRO...), p.dirs.auditSrc, p.dirs.auditOlean),
 		RWBind:   []string{p.dirs.auditTmp},
 	}
-	auditArgs := []string{
-		"--run", stageAuditFile,
-		"--target", p.opts.TargetDecl,
-		"--challenge-decl", p.opts.ChallengeDecl,
-		"--solution-mods", strings.Join(p.order, ","),
-		"--lean-path", auditLeanPath,
-		"--sysroot", auditSysroot,
+	auditArgs := []string{"--run", stageAuditFile}
+	if p.helper != nil {
+		auditArgs = append(auditArgs, "--helper-mode", "--decl", p.helper.Decl,
+			"--expected-type-file", filepath.Join(p.dirs.auditSrc, "V6Expected.lean"))
+	} else {
+		auditArgs = append(auditArgs, "--target", p.opts.TargetDecl, "--challenge-decl", p.opts.ChallengeDecl)
 	}
+	auditArgs = append(auditArgs, "--solution-mods", strings.Join(p.order, ","),
+		"--lean-path", auditLeanPath, "--sysroot", auditSysroot)
 	auditOut, auditErr := runSandboxedTool(p.ctx, p.bwrapBin, auditSpec, p.leanBin, auditArgs...)
 	if rej := p.handleAuditorOutcome(auditOut, auditErr); rej != nil {
 		return rej
 	}
 	return p.runLeanCheckerStage(auditSpec)
+}
+
+// VerifyHelper verifies a single self-contained module. As with Verify, success
+// requires both the pure-data auditor and independent sandboxed kernel replay.
+func VerifyHelper(ctx context.Context, h HelperOptions) (Receipt, error) {
+	if h.Options.Timeout <= 0 {
+		h.Options.Timeout = 4 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, h.Options.Timeout)
+	defer cancel()
+	h.Options.ReceiptPath, h.Options.SolutionPath = "", ""
+	p := newVerifyPipeline(ctx, h.Options, time.Now())
+	defer p.cleanupWorkspace()
+	p.helper = &h
+	p.receipt.SchemaVersion = "ar-v6.helper-audit.v1"
+	p.receipt.TargetDecl = h.Decl
+	for _, stage := range []func() *verifyReject{p.prepareHelper, p.screenStaticAndOrder,
+		p.prepareToolchainAndSandbox, p.compileChallengeStage, p.compileExpectedStage,
+		p.compileSolutionStage, p.runAuditStage} {
+		if rej := stage(); rej != nil {
+			return p.finishReject(rej)
+		}
+	}
+	p.receipt.LeancheckerPass, p.receipt.Status = true, "verified"
+	return p.finalize("", "", nil)
 }
 
 // Verify runs the full Zero-Drift Mathlib Lean 4 verification pipeline with

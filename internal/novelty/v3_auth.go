@@ -17,13 +17,16 @@ import (
 type V3Domain string
 
 const (
-	V3Contour0Receipt    V3Domain = "autoresearcher/v3/contour0-receipt/v1\x00"
-	V3ModeDecision       V3Domain = "autoresearcher/v3/mode-decision/v1\x00"
-	V3PCReview           V3Domain = "autoresearcher/v3/pc-review/v1\x00"
-	V3RoundCheckpoint    V3Domain = "autoresearcher/v3/round-checkpoint/v1\x00"
-	V3RoundReceipt       V3Domain = "autoresearcher/v3/round-receipt/v1\x00"
-	V3PCDecision         V3Domain = "autoresearcher/v3/pc-decision/v1\x00"
-	V3OwnerPaperOverride V3Domain = "autoresearcher/v3/owner-paper-override/v1\x00"
+	V3Contour0Receipt      V3Domain = "autoresearcher/v3/contour0-receipt/v1\x00"
+	V3ModeDecision         V3Domain = "autoresearcher/v3/mode-decision/v1\x00"
+	V3PCReview             V3Domain = "autoresearcher/v3/pc-review/v1\x00"
+	V3RoundCheckpoint      V3Domain = "autoresearcher/v3/round-checkpoint/v1\x00"
+	V3RoundReceipt         V3Domain = "autoresearcher/v3/round-receipt/v1\x00"
+	V3PCDecision           V3Domain = "autoresearcher/v3/pc-decision/v1\x00"
+	V3OwnerPaperOverride   V3Domain = "autoresearcher/v3/owner-paper-override/v1\x00"
+	V4ProofMeta            V3Domain = "autoresearcher/v4/proof-meta/v1\x00"
+	V4RunLedger            V3Domain = "autoresearcher/v4/run-ledger/v1\x00"
+	V4LegacyRunAttestation V3Domain = "autoresearcher/v4/legacy-run/v1\x00"
 )
 
 var errV3Auth = errors.New("invalid v3 signing domain, principal or payload")
@@ -51,6 +54,20 @@ func v3Message(p Policy, domain V3Domain, payload any) (v3Subject, error) {
 	role, pub := "sweep", p.SweepPub
 	inline := true
 	switch domain {
+	case V4ProofMeta:
+		if head.Schema != "ar.proof_provenance.v1" {
+			return bad, errV3Auth
+		}
+		inline = false
+	case V4RunLedger:
+		if head.Schema != "ar.run_ledger.v1" && head.Schema != "ar.import_event.v1" {
+			return bad, errV3Auth
+		}
+	case V4LegacyRunAttestation:
+		if head.Schema != "ar.legacy_run_attestation.v1" {
+			return bad, errV3Auth
+		}
+		role, pub, inline = "owner", p.OwnerPub, false
 	case V3Contour0Receipt:
 		// Attempts share the C0 authority and domain, but have a distinct
 		// mandatory signed schema and cannot be replayed as a sealed receipt.
