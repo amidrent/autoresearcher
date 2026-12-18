@@ -1,12 +1,14 @@
 package pipeline
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -93,23 +95,175 @@ func (e *proofEngine) screenOptions(b *branch) proof.HelperScreenOptions {
 	return o
 }
 
-func (e *proofEngine) proxy(role string, o proof.HelperScreenOptions) (*proof.ToolProxy, error) {
-	return proof.NewToolProxy(proof.ToolProxyOptions{Role: role, TrustDir: e.auth.TrustDir, ChallengeSHA256: e.problem.ChallengeSHA256, Screen: o, Budget: e.tools.budget})
+func (e *proofEngine) proxyOptions(role string, o proof.HelperScreenOptions) proof.ToolProxyOptions {
+	return proof.ToolProxyOptions{Role: role, TrustDir: e.auth.TrustDir, ChallengeSHA256: e.problem.ChallengeSHA256, Screen: o, Budget: e.tools.budget}
+}
+
+type turnProxy interface {
+	Dispatch(context.Context, proof.ToolRequest) (json.RawMessage, error)
+	PeakLeanProcesses() int
+	Close() error
+}
+
+type rpcReply struct {
+	Result json.RawMessage `json:"result"`
+	Error  string          `json:"error"`
+}
+
+func rpcError(err error) string {
+	if err == nil {
+		return ""
+	}
+	for _, known := range []error{proof.ErrToolNotAllowed, proof.ErrHelperFalsified, proof.ErrLeanProcessLimit} {
+		if errors.Is(err, known) {
+			return known.Error()
+		}
+	}
+	return "tool_rejected"
+}
+
+// A ToolSocket normally caches a session until worker exit. Portfolio workers
+// instead keep only the socket inode for the turn. Queue before launchLSP's
+// startup timeout and join Close (namespace waitpid, then permits 0+1) before
+// admitting another request, including on cancellation or a rejected RPC.
+func (e *proofEngine) portfolioRPC(ctx context.Context, opts proof.ToolProxyOptions, req proof.ToolRequest) (rpcReply, error) {
+	e.rpcMu.Lock()
+	defer e.rpcMu.Unlock()
+	if ctx.Err() != nil {
+		return rpcReply{Error: "tool_rejected"}, nil
+	}
+	branch := e.branchPins[opts.Screen.BranchID]
+	if err := branch.Verify(); err != nil {
+		return rpcReply{}, err
+	}
+	var p turnProxy
+	var err error
+	if e.tools.openRPC != nil {
+		p, err = e.tools.openRPC(opts)
+	} else {
+		p, err = proof.NewToolProxy(opts)
+	}
+	if err != nil {
+		return rpcReply{}, err
+	}
+	result, err := p.Dispatch(ctx, req)
+	e.updatePeak(p.PeakLeanProcesses())
+	return rpcReply{result, rpcError(err)}, errors.Join(p.Close(), branch.Verify())
+}
+
+// Same bounded, one-line protocol as proof.ToolSocket. Only Dispatch owns
+// tool authorization, argument validation, helper screening and elaboration.
+func (e *proofEngine) serveRPC(ctx context.Context, c *net.UnixConn, opts proof.ToolProxyOptions) error {
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := bufio.NewReaderSize(c, 64<<10).ReadSlice('\n')
+	var req proof.ToolRequest
+	reply := rpcReply{Error: "invalid_tool_request"}
+	if err == nil && novelty.Decode(line, &req) == nil {
+		reply, err = e.portfolioRPC(ctx, opts, req)
+		if err != nil {
+			return err
+		}
+	}
+	c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_ = json.NewEncoder(c).Encode(reply)
+	return nil
+}
+
+func (e *proofEngine) servePortfolio(ctx context.Context, ln *net.UnixListener, verify func() error, opts proof.ToolProxyOptions) error {
+	stop := context.AfterFunc(ctx, func() { ln.Close() })
+	defer stop()
+	for {
+		c, err := ln.AcceptUnix()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if err := verify(); err != nil {
+			c.Close()
+			return err
+		}
+		if err := e.serveRPC(ctx, c, opts); err != nil {
+			return err
+		}
+	}
+}
+
+func (e *proofEngine) portfolioSocket(ctx context.Context, dir string, req runnerRequest, o proof.HelperScreenOptions) (err error) {
+	pin, err := proof.PinDir(dir)
+	if err != nil {
+		return err
+	}
+	defer pin.Close()
+	fd, err := pin.BindFile()
+	if err != nil {
+		return err
+	}
+	defer fd.Close()
+	path := fmt.Sprintf("/proc/self/fd/%d/ar-tools.sock", fd.Fd())
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return err
+	}
+	ln.SetUnlinkOnClose(false)
+	defer ln.Close()
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 || os.Chmod(path, 0600) != nil {
+		return proof.ErrUnsafePath
+	}
+	verify := func() error {
+		st, err := os.Lstat(path)
+		if err != nil || !os.SameFile(st, info) || st.Mode().Perm() != 0600 || st.Sys().(*syscall.Stat_t).Nlink != 1 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+			return proof.ErrUnsafePath
+		}
+		return pin.Verify()
+	}
+	defer func() {
+		if check := verify(); check != nil {
+			err = errors.Join(err, check)
+		} else {
+			err = errors.Join(err, os.Remove(path))
+		}
+	}()
+	if err := verify(); err != nil {
+		return err
+	}
+	turn, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	req.ToolSocket = filepath.Join(dir, "ar-tools.sock")
+	go func() {
+		defer cancel()
+		done <- e.servePortfolio(turn, ln, verify, e.proxyOptions(req.Role, o))
+	}()
+	_, err = e.callRunner(turn, req)
+	cancel()
+	if serveErr := <-done; serveErr != nil {
+		return serveErr // a failed reap must not be masked by a turn timeout
+	}
+	return err
 }
 
 // Domain A never receives the live run root. Hold the branch pin and the
 // proxy through worker exit, then cancel, drain and reap the MCP namespace.
 func (e *proofEngine) withProxy(ctx context.Context, req runnerRequest, o proof.HelperScreenOptions) ([]byte, error) {
-	proxy, err := e.proxy(req.Role, o)
-	if err != nil {
-		return nil, err
-	}
-	defer proxy.Close()
 	dir, err := os.MkdirTemp("", "ar-proof-socket-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.Remove(dir)
+	if req.Role == "formalizer" && o.BranchID != fastPass {
+		return nil, e.portfolioSocket(ctx, dir, req, o)
+	}
+	proxy, err := proof.NewToolProxy(e.proxyOptions(req.Role, o))
+	if err != nil {
+		return nil, err
+	}
+	defer proxy.Close()
 	socket, err := proxy.Listen(dir)
 	if err != nil {
 		return nil, err
@@ -177,7 +331,28 @@ func (e *proofEngine) prepareBranch(b *branch) error {
 	}
 	b.vendored = map[string]string{}
 	for _, v := range idx.Entries {
-		b.vendored["Solution/Vault/"+v.Slug+".lean"] = v.SourceSHA256
+		path := "Solution/Vault/" + v.Slug + ".lean"
+		b.vendored[path] = v.SourceSHA256
+		// Preserve a sibling's unfinished draft or pre-rewrite original
+		// outside the compiler tree. The verified index supplies both the
+		// canonical slug and any independently audited slug_<sha8> copy.
+		name := branchDir(b.id()) + "/" + path
+		prior, err := e.pin.ReadFile(name, maxSource)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if hash := digest(prior); hash != v.SourceSHA256 {
+			park := fmt.Sprintf("%s/.draft-%d-%s-%s.lean", branchDir(b.id()), e.guard.WavesCompleted, v.Slug, hash)
+			if err := e.root.Rename(name, park); err != nil {
+				return err
+			}
+			if raw, err := e.pin.ReadFile(park, maxSource); err != nil || digest(raw) != hash {
+				return errRotated
+			}
+		}
 	}
 	if err := proof.VendorVaultIntoBranch(e.root.Name(), b.id()); err != nil {
 		return err
@@ -350,6 +525,28 @@ func (e *proofEngine) gate(ctx context.Context, b *branch) (map[string][]byte, e
 	if logErr := e.absorbObstructions(); logErr != nil {
 		return nil, logErr
 	}
+	// Replay surviving edits as well as obstructions. In particular, a
+	// repaired critical helper must not still look refuted when a different
+	// (non-critical) helper blocks this batch. Never adopt a worker's type
+	// as the independent obligation used by the Vault auditor.
+	for _, r := range out.Records {
+		n := graphNode(&e.graph, r.NodeID)
+		if n == nil || n.BlueprintID == "" || n.BranchID != b.id() || r.NodeRevision <= n.NodeRevision || r.Verdict == "falsified" {
+			continue
+		}
+		if r.Validate() != nil || r.BranchID != b.id() {
+			return nil, proof.ErrInvalid
+		}
+		n.NodeRevision, n.LeanStatementSHA256 = r.NodeRevision, r.LeanStatementSHA256
+		n.Status, n.UpdatedUTC, n.ObstructionIDs = "active", timestamp(), nil
+		for i := range b.plan.Nodes {
+			item := &b.plan.Nodes[i]
+			if item.NodeID == n.BlueprintID && item.FalsifySpec.LeanStatementSHA256 == r.LeanStatementSHA256 {
+				item.NodeRevision, item.FalsifySpec.NodeRevision = r.NodeRevision, r.NodeRevision
+				e.screened[screenKey{b.id(), r.StatementRef}] = r
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -375,8 +572,9 @@ func (e *proofEngine) batch(ctx context.Context, b *branch, harvestOnly bool) (b
 		r.scan = screen{}
 		// A refuted unplanned helper blocks elaboration, not necessarily
 		// the entire strategy. Only critical nodes authorize immediate pruning.
-		for _, n := range e.graph.Nodes {
-			if n.BranchID == b.id() && n.Status == "falsified" && n.Critical {
+		for _, item := range b.plan.Nodes {
+			n := graphNode(&e.graph, nodeID(b.id(), item.NodeID))
+			if n != nil && n.Status == "falsified" && n.Critical {
 				b.pruneReason = "critical_node_falsified"
 			}
 		}
@@ -486,6 +684,9 @@ func (e *proofEngine) harvestHelpers(ctx context.Context, b *branch, files map[s
 		harvest = proof.HarvestVault
 	}
 	for _, path := range slices.Sorted(maps.Keys(files)) {
+		if b.vendored[path] != "" && b.vendored[path] == digest(files[path]) {
+			continue // never re-audit a sibling's module against this plan
+		}
 		c, ok := vaultCandidate(b, path, files[path])
 		if !ok {
 			continue
@@ -540,6 +741,35 @@ type splitRequest struct {
 
 var sorrySite = regexp.MustCompile(`\b(?:sorry|admit)\b`)
 
+// Stripping preserves lines but not columns. Tag each candidate with its
+// original byte offset first; the lexer discards tags inside comments and
+// literals along with their tokens. Screened Lean cannot contain NUL.
+func sorryColumns(raw string) map[int]int {
+	if strings.ContainsRune(raw, 0) {
+		return nil
+	}
+	var marked strings.Builder
+	start := 0
+	for _, pos := range sorrySite.FindAllStringIndex(raw, -1) {
+		marked.WriteString(raw[start:pos[0]])
+		fmt.Fprintf(&marked, "\x00%d\x00", pos[0])
+		start = pos[1]
+	}
+	marked.WriteString(raw[start:])
+	columns := map[int]int{}
+	for i, line := range strings.Split(verifier.StripLeanCommentsAndStrings(marked.String()), "\n") {
+		if _, rest, ok := strings.Cut(line, "\x00"); ok {
+			value, _, _ := strings.Cut(rest, "\x00")
+			offset, err := strconv.Atoi(value)
+			if err == nil && offset >= 0 && offset < len(raw) {
+				start := strings.LastIndexByte(raw[:offset], '\n') + 1
+				columns[i+1] = 1 + utf8.RuneCountInString(raw[start:offset])
+			}
+		}
+	}
+	return columns
+}
+
 func splitTarget(b *branch, files map[string][]byte, target string) *splitRequest {
 	decls, err := paper.SolutionDeclarations(files)
 	if err != nil {
@@ -560,18 +790,12 @@ func splitTarget(b *branch, files map[string][]byte, target string) *splitReques
 		if id == "" || depth >= maxDepth || b.splits[id] >= 2 || chosen != nil && chosen.Depth >= depth {
 			continue
 		}
-		raw := string(files[d.File])
-		lines := strings.Split(verifier.StripLeanCommentsAndStrings(raw), "\n")
-		original := strings.Split(raw, "\n")
-		for line := d.LineStart; line <= d.LineEnd && line <= len(lines); line++ {
-			if !sorrySite.MatchString(lines[line-1]) {
+		columns := sorryColumns(string(files[d.File]))
+		for line := d.LineStart; line <= d.LineEnd; line++ {
+			if columns[line] == 0 {
 				continue
 			}
-			pos := sorrySite.FindStringIndex(original[line-1])
-			if pos == nil {
-				continue
-			}
-			chosen = &splitRequest{BranchID: b.id(), Parent: id, Depth: depth, File: d.File, Line: line, Column: 1 + utf8.RuneCountInString(original[line-1][:pos[0]])}
+			chosen = &splitRequest{BranchID: b.id(), Parent: id, Depth: depth, File: d.File, Line: line, Column: columns[line]}
 			break
 		}
 	}
@@ -620,7 +844,7 @@ func decodeGoal(raw []byte, q *splitRequest) error {
 }
 
 func (e *proofEngine) captureGoal(ctx context.Context, o proof.HelperScreenOptions, q *splitRequest) (err error) {
-	proxy, err := e.proxy("formalizer", o)
+	proxy, err := proof.NewToolProxy(e.proxyOptions("formalizer", o))
 	if err != nil {
 		return err
 	}

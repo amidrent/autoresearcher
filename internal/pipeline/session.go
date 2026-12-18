@@ -102,6 +102,10 @@ func (e *proofEngine) strategistRequest(mode string, split *splitRequest) (runne
 	if family == "" {
 		family = e.problem.ProverFamily
 	}
+	active := e.plans()
+	if err := e.alignRevisions(active); err != nil {
+		return runnerRequest{}, err
+	}
 	state, err := novelty.Canonical(struct {
 		Mode      string                  `json:"mode"`
 		Capacity  int                     `json:"max_branches"`
@@ -109,7 +113,7 @@ func (e *proofEngine) strategistRequest(mode string, split *splitRequest) (runne
 		Active    []proof.BlueprintBranch `json:"ranked_active_branches"`
 		Split     *splitRequest           `json:"split,omitzero"`
 		CanLookup bool                    `json:"can_request_lookup"`
-	}{mode, e.schedule.capacity, e.schedule.slots(), e.plans(), split, !e.refined})
+	}{mode, e.schedule.capacity, e.schedule.slots(), active, split, !e.refined})
 	if err != nil {
 		return runnerRequest{}, err
 	}
@@ -234,7 +238,7 @@ func checkDeliveredHits(dispositions []proof.QueryDisposition, evidence map[stri
 }
 
 func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([]proof.BlueprintBranch, proof.ProofGraph, error) {
-	plans := p.Branches
+	plans := slices.Clone(p.Branches)
 	var graph proof.ProofGraph
 	if split != nil {
 		if len(p.Branches) != 1 || p.Branches[0].BranchID != split.BranchID || len(p.AcknowledgedHintIDs) != 0 {
@@ -276,21 +280,46 @@ func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([
 	if p.Mode == "hint_triage" && len(p.AcknowledgedHintIDs) != len(e.inbox) {
 		return nil, graph, errors.New("unresolved delivered hints at triage")
 	}
+	// Validate the model's own revision transition first. A helper may have
+	// consumed that revision even while hint triage was in flight.
+	if err := e.alignRevisions(plans); err != nil {
+		return nil, graph, err
+	}
 	graph, err := e.planGraph(plans)
 	return plans, graph, err
 }
 
 func (e *proofEngine) strategize(ctx context.Context, mode string, split *splitRequest) error {
-	p, err := e.askStrategist(ctx, mode, split)
-	if err != nil {
+	for {
+		p, err := e.askStrategist(ctx, mode, split)
+		if err != nil {
+			return err
+		}
+		if err := e.commitPlan(ctx, p, split); err != errReviseSplit {
+			return err
+		}
+	}
+}
+
+var errReviseSplit = errors.New("revise refuted split")
+
+// Do not hold the interactive gate during the model turn. Serialize only
+// the final log replay, revision allocation and durable screens.
+func (e *proofEngine) commitPlan(ctx context.Context, p proof.BlueprintPlan, split *splitRequest) error {
+	e.rpcMu.Lock()
+	defer e.rpcMu.Unlock()
+	if err := e.absorbObstructions(); err != nil {
 		return err
 	}
 	plans, g, err := e.previewPlan(p, split)
 	if err != nil {
 		return err
 	}
+	var prior proof.BlueprintBranch
 	if split != nil {
-		e.schedule.active[split.BranchID].splits[split.Parent]++
+		b := e.schedule.active[split.BranchID]
+		prior = b.plan
+		b.splits[split.Parent]++
 	}
 	active := map[string]*branch{}
 	for _, bp := range plans {
@@ -308,7 +337,7 @@ func (e *proofEngine) strategize(ctx context.Context, mode string, split *splitR
 	if err = e.writeJSON(blueprintPath, p); err != nil {
 		return err
 	}
-	if err = e.checkpoint("strategist:" + mode); err != nil {
+	if err = e.checkpoint("strategist:" + p.Mode); err != nil {
 		return err
 	}
 	if err = e.appendACKs(p.AcknowledgedHintIDs); err != nil {
@@ -319,7 +348,38 @@ func (e *proofEngine) strategize(ctx context.Context, mode string, split *splitR
 	}
 	// Do not silently consume hints arriving while the planner was working.
 	e.inbox = slices.DeleteFunc(e.inbox, func(h HintEvent) bool { return slices.Contains(p.AcknowledgedHintIDs, h.HintID) })
-	return adjudicate(e.schedule.ranked(), func(b *branch) error { return e.screenPlan(ctx, b, split) })
+	err = adjudicate(e.schedule.ranked(), func(b *branch) error { return e.screenPlan(ctx, b, split) })
+	if err != errReviseSplit {
+		return err
+	}
+	return e.detachSplit(p, prior, split.Parent)
+}
+
+// splitPlan appends children. Undo just those additions and the parent's
+// new dependencies, retaining any sibling revision advances and leaving
+// refuted graph nodes and exact obstruction links in the next turn's evidence.
+func (e *proofEngine) detachSplit(p proof.BlueprintPlan, prior proof.BlueprintBranch, parent string) error {
+	b := e.schedule.active[prior.BranchID]
+	b.pruneReason = ""
+	b.plan.Nodes = b.plan.Nodes[:len(prior.Nodes)]
+	for i, n := range prior.Nodes {
+		if n.NodeID == parent {
+			b.plan.Nodes[i].Deps = n.Deps
+		}
+	}
+	p.Branches = e.plans()
+	g, err := e.planGraph(p.Branches)
+	if err != nil {
+		return err
+	}
+	e.graph = g
+	if err := e.writeJSON(blueprintPath, p); err != nil {
+		return err
+	}
+	if err := e.checkpoint("revise_split:" + b.id() + ":" + parent); err != nil {
+		return err
+	}
+	return errReviseSplit
 }
 
 func (e *proofEngine) screenPlan(ctx context.Context, b *branch, split *splitRequest) error {
@@ -348,7 +408,7 @@ func (e *proofEngine) screenPlan(ctx context.Context, b *branch, split *splitReq
 		if err := e.absorbObstructions(); err != nil {
 			return err
 		}
-		if node := graphNode(&e.graph, record.NodeID); node == nil || node.Status != "falsified" {
+		if node := graphNode(&e.graph, record.NodeID); node == nil || node.Status != "falsified" || node.StatementRef() != record.StatementRef {
 			return errors.New("missing replayed obstruction")
 		}
 		if n.Critical {
@@ -357,6 +417,9 @@ func (e *proofEngine) screenPlan(ctx context.Context, b *branch, split *splitReq
 				b.pruneReason = "recursive_child_falsified"
 			}
 		}
+	}
+	if split != nil && b.pruneReason == "recursive_child_falsified" && b.splits[split.Parent] < 2 {
+		return errReviseSplit
 	}
 	if b.pruneReason != "" {
 		return e.prune(b, b.pruneReason)

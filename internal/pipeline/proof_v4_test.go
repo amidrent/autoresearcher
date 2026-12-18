@@ -3,10 +3,12 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -208,7 +210,8 @@ func TestV4FastPassFrozenWinAndACK(t *testing.T) {
 		}
 		var delivered []HintEvent
 		must(t, novelty.Decode(req.Evidence[hintInbox], &delivered))
-		if !slices.Equal(hintIDs(delivered), []string{"h1"}) || !slices.Equal(hintIDs(delivered), artifact[[]string](t, r, fastPassHints)) {
+		assertAbsent(t, r.Path(fastPassHints))
+		if !slices.Equal(hintIDs(delivered), []string{"h1"}) {
 			t.Fatal(delivered)
 		}
 		entries := engineLedger(t, r)
@@ -220,6 +223,9 @@ func TestV4FastPassFrozenWinAndACK(t *testing.T) {
 	svc.screen = func(ctx context.Context, o proof.HelperScreenOptions) (proof.ScreenedSolution, error) {
 		if !retired {
 			t.Fatal("screened before retirement")
+		}
+		if !slices.Equal(artifact[[]string](t, r, fastPassHints), []string{"h1"}) {
+			t.Fatal("wrong completed delivery")
 		}
 		assertACK(t, r, "h1", fastPassSource)
 		return fixtureScreen(ctx, o)
@@ -270,6 +276,27 @@ func TestV4FastPassFrozenWinAndACK(t *testing.T) {
 	runCheck(t, r, 5, 0, "")
 }
 
+func TestV4FailedFastPassCannotACKOnRecovery(t *testing.T) {
+	t.Parallel()
+	r := sample(t)
+	admit(t, r)
+	queueHint(t, r, "h1")
+	svc := testServices(t, r)
+	crash := errors.New("launch failed")
+	svc.actor = func(context.Context, runnerRequest) ([]byte, error) { return nil, crash }
+	o := proofOptions(r, "")
+	if _, err := runEngine(t.Context(), o, svc, time.Minute); !errors.Is(err, crash) {
+		t.Fatal(err)
+	}
+	o.Recover = true
+	_, err := runEngine(t.Context(), o, svc, time.Minute)
+	must(t, err)
+	assertAbsent(t, r.Path(fastPassHints), r.Path(hintACK))
+	if ids := hintIDs(artifact[[]HintEvent](t, r, hintInbox)); !slices.Equal(ids, []string{"h1"}) {
+		t.Fatal(ids)
+	}
+}
+
 func TestV4EpochReservationAndFastPassTimeout(t *testing.T) {
 	r := sample(t)
 	r.P.BudgetCap = admission.BudgetCap{MaxWallMinutes: 8, MaxWaves: 2, StallWaves: 1}
@@ -304,6 +331,7 @@ func TestV4EpochReservationAndFastPassTimeout(t *testing.T) {
 }
 
 func TestV4MoonshotBranchLocalProgressAndEmptyAttempt(t *testing.T) {
+	t.Parallel()
 	for _, empty := range []bool{false, true} {
 		t.Run(fmt.Sprintf("empty=%v", empty), func(t *testing.T) {
 			r := sample(t)
@@ -357,6 +385,13 @@ func TestV4MoonshotBranchLocalProgressAndEmptyAttempt(t *testing.T) {
 }
 
 func TestV4RecursiveSplitScreensBeforeResume(t *testing.T) {
+	t.Parallel()
+	for _, refuteAgain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refuteAgain=%v", refuteAgain), func(t *testing.T) { recursiveSplit(t, refuteAgain) })
+	}
+}
+
+func recursiveSplit(t *testing.T, refuteAgain bool) {
 	r := sample(t)
 	moonshot(t, r)
 	svc := testServices(t, r)
@@ -366,6 +401,12 @@ func TestV4RecursiveSplitScreensBeforeResume(t *testing.T) {
 	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
 		if req.Role == "formalizer" {
 			n := turns.Add(1)
+			if n == 3 {
+				if refuteAgain || bytes.Count(req.Evidence[falsifyPath], []byte{'\n'}) != 7 {
+					return nil, errors.New("resumed with unscreened or refuted revision")
+				}
+				return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(solution), 0600)
+			}
 			name := "base"
 			if n == 2 {
 				name = "left"
@@ -374,6 +415,9 @@ func TestV4RecursiveSplitScreensBeforeResume(t *testing.T) {
 				return nil, fmt.Errorf("resumed before child screening: %d", got)
 			}
 			body := "namespace Solution.Main\nlemma " + name + " : 1 = 1 := by sorry\nend Solution.Main\n"
+			if !refuteAgain && n == 1 {
+				body += "lemma extra : True := by sorry\n" // progress into the third epoch
+			}
 			return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(body), 0600)
 		}
 		if strings.Contains(req.Task, `"mode":"split_sorry"`) {
@@ -382,15 +426,29 @@ func TestV4RecursiveSplitScreensBeforeResume(t *testing.T) {
 				t.Fatal("missing recursive evidence", req.Task)
 			}
 			children := testChildren("base", 2, "left", "right")
+			if splits > 3 {
+				t.Fatal("third split on left")
+			}
+			if splits == 3 {
+				var prior proof.BlueprintPlan
+				must(t, novelty.Decode(req.Evidence[blueprintPath], &prior))
+				left, _ := nodeByID(prior.Branches[0].Nodes, "left")
+				if len(prior.Branches[0].Nodes) != 3 || len(left.Deps) != 0 || !bytes.Contains(req.Evidence[obstructionPath], []byte("refuted-b01:ll-1")) || !strings.Contains(req.Task, `"parent_node_id":"left"`) {
+					t.Fatal("stale split or missing obstruction", prior)
+				}
+				children = testChildren("left", 3, "newl", "newr")
+			}
 			if splits == 2 {
 				children = testChildren("left", 3, "ll", "lr")
-				refuted := testNode("ll", "∀ (x : ℕ), x < 0")
+			}
+			if splits == 2 || splits == 3 && refuteAgain {
+				refuted := testNode(children[0].NodeID, "∀ (x : ℕ), x < 0")
 				refuted.ParentNodeID, refuted.Depth = "left", 3
 				children[0] = refuted
 			}
 			return novelty.Canonical(testPlan("split_sorry", testBranch("b01", children...)))
 		}
-		if splits == 1 {
+		if splits > 0 {
 			p := artifact[proof.BlueprintPlan](t, r, blueprintPath)
 			p.Mode = "blueprint"
 			return novelty.Canonical(p)
@@ -404,18 +462,155 @@ func TestV4RecursiveSplitScreensBeforeResume(t *testing.T) {
 		return decodeGoal([]byte(`{"structuredContent":{"goals":["n : Nat\n⊢ 1 = 1"]}}`), q)
 	}
 	m, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
-	if !errors.Is(err, ErrGuardStop) || m.Status != barrier || splits != 2 || turns.Load() != 2 {
-		t.Fatal(m, err, splits, turns.Load())
+	if splits != 3 || !slices.Contains(*events, "revise_split:b01:left") || slices.Contains(*events, "pruned:b01:recursive_child_falsified") != refuteAgain {
+		t.Fatal(m, err, splits, *events)
 	}
-	assertEpochs(t, r, 2, 6)
 	g := artifact[proof.ProofGraph](t, r, graphPath)
-	if !slices.Equal(graphNode(&g, "b01:base").Deps, []string{"b01:left", "b01:right"}) || !slices.Equal(graphNode(&g, "b01:left").Deps, []string{"b01:ll", "b01:lr"}) || graphNode(&g, "b01:ll").Status != "falsified" || !slices.Contains(*events, "pruned:b01:recursive_child_falsified") {
+	if !slices.Equal(graphNode(&g, "b01:base").Deps, []string{"b01:left", "b01:right"}) || !slices.Equal(graphNode(&g, "b01:left").Deps, []string{"b01:newl", "b01:newr"}) || graphNode(&g, "b01:ll").Status != "falsified" {
 		t.Fatal(g, *events)
 	}
-	if bytes.Count(load(t, r.Path(falsifyPath)), []byte{'\n'}) != 5 {
+	if bytes.Count(load(t, r.Path(falsifyPath)), []byte{'\n'}) != 7 {
 		t.Fatal("did not screen every split node exactly once")
 	}
-	runCheck(t, r, 5, 5, "")
+	if refuteAgain {
+		if !errors.Is(err, ErrGuardStop) || m.Status != barrier || turns.Load() != 2 || graphNode(&g, "b01:newl").Status != "falsified" {
+			t.Fatal(m, err, turns.Load())
+		}
+		assertEpochs(t, r, 2, 7)
+		runCheck(t, r, 5, 5, "")
+	} else {
+		if err != nil || m.Status != proved || turns.Load() != 3 {
+			t.Fatal(m, err, turns.Load())
+		}
+		assertEpochs(t, r, 3, 9)
+		runCheck(t, r, 5, 0, "")
+	}
+}
+
+func TestV4SplitColumnAndConstraintInsertion(t *testing.T) {
+	prefix := `theorem base : True := by have h := "sorry"; /- λ /- admit -/ sorry -/ `
+	q := splitTarget(newBranch("b01"), map[string][]byte{"Solution/Main.lean": []byte(prefix + "sorry -- admit\n")}, "base")
+	if q == nil || q.Column != len([]rune(prefix))+1 {
+		t.Fatal(q)
+	}
+	old := testNode("x", "∀ (x : ℕ), x > 0 → x = x")
+	if !addedPremise(old, testNode("x", "∀ (x : ℕ), x < 5 → x > 0 → x = x")) || addedPremise(old, testNode("x", "∀ (x : ℕ), x < 5 → x > 1 → x = x")) {
+		t.Fatal("inserted premise must preserve existing constraints")
+	}
+}
+
+func TestV4PlannedHelperRevisions(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"survived", "refuted", "reverted_split"} {
+		t.Run(mode, func(t *testing.T) {
+			r := sample(t)
+			moonshot(t, r)
+			r.P.BudgetCap.MaxWaves = 2
+			admit(t, r)
+			svc := testServices(t, r)
+			watchGraph(t, r, &svc)
+			const original = "∀ (x : ℕ), x ≥ 0"
+			aux := testNode("aux", original)
+			aux.Critical = false
+			var turns int
+			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				var guard GuardState
+				if err := novelty.Decode(req.Evidence[guardPath], &guard); err != nil {
+					return nil, err
+				}
+				if req.Role == "formalizer" {
+					if strings.Contains(req.RWDir, "/b02/") {
+						return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte("sorry\n"), 0600)
+					}
+					turns++
+					body := "lemma base : 1 = 1 := by sorry\n"
+					if guard.WavesCompleted == 2 {
+						body = "lemma pending : True := by sorry\n"
+					}
+					return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(body), 0600)
+				}
+				if strings.Contains(req.Task, `"mode":"split_sorry"`) {
+					return novelty.Canonical(testPlan("split_sorry", testBranch("b01", testChildren("base", 2, "left", "right")...)))
+				}
+				p := testPlan("blueprint", testBranch("b01", testNode("base", "1 = 1"), aux))
+				if mode == "refuted" {
+					// The sibling makes progress even when aux blocks b01.
+					p.Branches = append(p.Branches, testBranch("b02", testNode("b", "True")))
+				}
+				if guard.WavesCompleted == 2 {
+					if !strings.Contains(req.Task, `"node_revision":3`) {
+						return nil, errors.New("stale Strategist revision floor")
+					}
+					if mode == "reverted_split" {
+						must(t, novelty.Decode(req.Evidence[blueprintPath], &p))
+						p.Mode = "blueprint"
+						if len(p.Branches[0].Nodes) != 4 || p.Branches[0].Nodes[1].NodeRevision != 3 {
+							t.Fatal("split lost fixed sibling", p)
+						}
+					} else if mode == "survived" {
+						// This valid 1 -> 2 plan change races the Formalizer's rev 2.
+						n := testNode("aux", "∀ (x : ℕ), x = x")
+						n.Critical, n.NodeRevision, n.FalsifySpec.NodeRevision = false, 2, 2
+						p.Branches[0].Nodes[1] = n
+					}
+				}
+				return novelty.Canonical(p)
+			}
+			var edited bool
+			svc.screen = func(ctx context.Context, o proof.HelperScreenOptions) (proof.ScreenedSolution, error) {
+				if o.BranchID == "b02" {
+					return fixtureScreen(ctx, o)
+				}
+				ref := o.Planned["Solution.Vault.aux.fact"]
+				if turns == 2 && ref.NodeRevision != 3 {
+					return proof.ScreenedSolution{}, fmt.Errorf("stale batch binding: %v", ref)
+				}
+				out, err := fixtureScreen(ctx, o)
+				if err != nil {
+					return out, err
+				}
+				if !edited {
+					edited = true
+					statements := []string{"∀ (x : ℕ), x < 0"}
+					if mode == "survived" {
+						statements[0] = "∀ (x : ℕ), 0 ≤ x"
+					} else if mode == "reverted_split" {
+						statements = append(statements, original)
+					}
+					for _, statement := range statements {
+						ref.NodeRevision++
+						ref.LeanStatementSHA256 = digest([]byte(statement))
+						spec := proof.SubLemmaCheckSpec{SchemaVersion: proof.SubLemmaCheckSchema, StatementRef: ref, LeanStatement: statement, Kind: "auto"}
+						record, err := fixtureCheck(ctx, o.RunRoot, o.BranchID, spec)
+						if err != nil {
+							return proof.ScreenedSolution{}, err
+						}
+						out.Records = []proof.SubLemmaScreenRecord{record}
+					}
+					if mode == "refuted" {
+						return out, proof.ErrHelperFalsified
+					}
+				}
+				return out, nil
+			}
+			if mode == "reverted_split" {
+				svc.goal = func(_ context.Context, _ proof.HelperScreenOptions, q *splitRequest) error {
+					q.Goal = "1 = 1"
+					return nil
+				}
+			}
+			m, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
+			if !errors.Is(err, ErrGuardStop) || m.WavesUsed != 2 || turns != 2 {
+				t.Fatal(m, err, turns)
+			}
+			g := artifact[proof.ProofGraph](t, r, graphPath)
+			n := graphNode(&g, "b01:aux")
+			if n.NodeRevision != 3 || len(n.ObstructionIDs) != 0 || n.Status == "falsified" {
+				t.Fatal(n)
+			}
+			runCheck(t, r, 4, 0, "")
+		})
+	}
 }
 
 func TestV4UnscreenedHelperEditCannotReachBatch(t *testing.T) {
@@ -543,6 +738,7 @@ type proofTransport func(*http.Request) (*http.Response, error)
 func (f proofTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestV4StrategistTokenAndMandatoryQueryDispositions(t *testing.T) {
+	t.Parallel()
 	for _, omit := range []bool{true, false} {
 		t.Run(fmt.Sprintf("omit=%v", omit), func(t *testing.T) {
 			r := sample(t)
@@ -621,7 +817,285 @@ func TestV4StrategistTokenAndMandatoryQueryDispositions(t *testing.T) {
 	}
 }
 
+// Offline substitute for the kernel-only harvest step. Vendoring, receipt
+// replay, index projection, graph checkpoints and terminal checks are real.
+func fixtureVaultEntry(t *testing.T, r *runfixture.Run, c proof.VaultCandidate) proof.VaultEntry {
+	t.Helper()
+	idx := artifact[proof.VaultIndex](t, r, vaultPath)
+	src := load(t, r.Path(branchDir(c.BranchID)+"/Solution/Vault/base.lean"))
+	v := proof.VaultEntry{BranchID: c.BranchID, Slug: c.Slug, OriginalSlug: c.Slug, OriginalSHA256: digest(src), ExpectedTypeSHA256: digest(c.ExpectedType)}
+	if len(idx.Entries) > 0 {
+		v.Slug += "_" + v.OriginalSHA256[:8]
+		src = bytes.ReplaceAll(src, []byte("Solution.Vault.base"), []byte("Solution.Vault."+v.Slug))
+	}
+	v.Decl, v.SourceSHA256 = "Solution.Vault."+v.Slug+".fact", digest(src)
+	audit := verified(r)
+	audit.SchemaVersion, audit.TargetDecl = "ar-v6.helper-audit.v1", v.Decl
+	audit.ResolvedProofDecl, audit.ResolvedGoalDecl = v.Decl, "V6Expected"
+	audit.SolutionFiles = []verifier.FileDigest{{Path: "Solution/Vault/" + v.Slug + ".lean", SHA256: v.SourceSHA256}}
+	receipt := v3Bytes(t, proof.VaultReceipt{SchemaVersion: "ar.lemma_receipt.v1", ExpectedTypeSHA256: v.ExpectedTypeSHA256, Audit: audit})
+	v.ReceiptSHA256 = digest(receipt)
+	const dir = proofDir + "/lemma_vault/"
+	must(t, os.MkdirAll(r.Path(dir+"receipts"), 0700))
+	r.Put(t, dir+v.Slug+".lean", src)
+	r.Put(t, dir+"receipts/"+v.Slug+"-"+v.SourceSHA256[:8]+".json", receipt)
+	idx.Entries = append(idx.Entries, v)
+	testkeys.Write(t, r.Path(vaultPath), idx)
+	return v
+}
+
+func TestV4SameSlugVaultAcrossEpochs(t *testing.T) {
+	t.Parallel()
+	sameSlugVault(t, false)
+}
+
+func sameSlugVault(t *testing.T, host bool) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%v", partial), func(t *testing.T) {
+			r := sample(t)
+			moonshot(t, r)
+			r.P.BudgetCap.MaxWaves, r.P.BudgetCap.MaxWallMinutes = 2, 5
+			admit(t, r)
+			o := proofOptions(r, "")
+			svc := testServices(t, r)
+			watchGraph(t, r, &svc)
+			if host {
+				useHostTools(t, &o, &svc)
+				svc.check, svc.screen = nil, nil
+				svc.harvest = func(ctx context.Context, root string, budget *proof.Budget, c proof.VaultCandidate) (proof.VaultEntry, bool, error) {
+					v, fresh, err := proof.HarvestVault(ctx, root, budget, c)
+					if err != nil {
+						t.Errorf("%s: %v", c.BranchID, err)
+					}
+					return v, fresh, err
+				}
+			} else {
+				svc.harvest = func(_ context.Context, _ string, _ *proof.Budget, c proof.VaultCandidate) (proof.VaultEntry, bool, error) {
+					return fixtureVaultEntry(t, r, c), true, nil
+				}
+			}
+			const a = "import Challenge\nnamespace Solution.Vault.base\ntheorem fact : 1 = 1 := by rfl\nend Solution.Vault.base\n"
+			b := "import Challenge\nnamespace Solution.Vault.base\nprivate theorem h : 2 = 2 := by rfl\ntheorem fact : 2 = 2 := by exact h\nend Solution.Vault.base\n"
+			want := 2
+			if partial {
+				b = strings.Replace(b, "exact h", "sorry", 1)
+				want = 1
+			}
+			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "strategist" {
+					return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "1 = 1")), testBranch("b02", testNode("base", "2 = 2"))))
+				}
+				var g GuardState
+				if err := novelty.Decode(req.Evidence[guardPath], &g); err != nil {
+					return nil, err
+				}
+				path := filepath.Join(req.RWDir, "Vault/base.lean")
+				if g.WavesCompleted == 2 {
+					if data, err := os.ReadFile(path); err != nil || string(data) != a {
+						return nil, errors.New("canonical Vault module missing")
+					}
+					if !partial {
+						slug := "base_" + digest([]byte(b))[:8]
+						data, err := os.ReadFile(filepath.Join(req.RWDir, "Vault", slug+".lean"))
+						if err != nil || !bytes.Contains(data, []byte("namespace Solution.Vault."+slug+"\n")) {
+							return nil, errors.New("collision copy missing")
+						}
+					}
+					return []byte(`{}`), nil
+				}
+				body := a
+				if strings.Contains(req.RWDir, "/b02/") {
+					body = b
+				}
+				if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+					return nil, err
+				}
+				return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte("import Solution.Vault.base\ntheorem pending : True := by sorry\n"), 0600)
+			}
+			m, err := runEngine(t.Context(), o, svc, time.Minute)
+			if !errors.Is(err, ErrGuardStop) || m.WavesUsed != 2 {
+				t.Fatal(m, err)
+			}
+			idx, err := proof.VerifyVault(r.Dir, r.P.ChallengeSHA256)
+			must(t, err)
+			if len(idx.Entries) != want || idx.Entries[0].BranchID != "b01" {
+				t.Fatal(idx)
+			}
+			if got := load(t, r.Path(branchDir("b02")+"/.draft-2-base-"+digest([]byte(b))+".lean")); string(got) != b {
+				t.Fatal("lost local draft")
+			}
+			assertEpochs(t, r, 2, 6)
+			runCheck(t, r, 4, 0, "")
+		})
+	}
+}
+
+func useHostTools(t *testing.T, o *ProofOptions, svc *engineServices) {
+	t.Helper()
+	o.LeanRoot = os.Getenv("AR_V6_TEST_LEAN_ROOT")
+	svc.budget = nil // production host-wide permits
+	runners := filepath.Join(filepath.Dir(o.PolicyPath), "runners")
+	must(t, os.Mkdir(runners, 0700))
+	must(t, os.WriteFile(filepath.Join(runners, "ar-lean-lsp-bwrap.py"), load(t, "../../scripts/ar-lean-lsp-bwrap.py"), 0600))
+}
+
+// Like the real MCP proxy, hold both permits until Close, not just Dispatch.
+type permitProxy struct {
+	budget *proof.Budget
+	lease  *proof.Permit
+}
+
+func (p *permitProxy) Dispatch(ctx context.Context, req proof.ToolRequest) (json.RawMessage, error) {
+	if req.Tool != "lean_goal" {
+		return nil, proof.ErrToolNotAllowed
+	}
+	var err error
+	p.lease, err = p.budget.AcquireInteractive(ctx)
+	return json.RawMessage(`{"structuredContent":{"goals":["n : Nat\n⊢ n = n"]}}`), err
+}
+func (p *permitProxy) PeakLeanProcesses() int { return 2 }
+func (p *permitProxy) Close() error {
+	if p.lease == nil {
+		return nil
+	}
+	return p.lease.Close()
+}
+
+func TestV4ConcurrentPortfolioRPCs(t *testing.T) {
+	t.Parallel()
+	concurrentPortfolioRPCs(t, false)
+}
+
+func concurrentPortfolioRPCs(t *testing.T, host bool) {
+	r := sample(t)
+	moonshot(t, r)
+	r.P.BudgetCap.MaxWaves = 1
+	r.P.BudgetCap.MaxWallMinutes = 5
+	admit(t, r)
+	o := proofOptions(r, "")
+	svc := testServices(t, r)
+	limit := 20 * time.Second
+	if host {
+		limit = 2 * time.Minute
+		useHostTools(t, &o, &svc)
+	} else {
+		svc.openRPC = func(opts proof.ToolProxyOptions) (turnProxy, error) {
+			if opts.Budget != svc.budget || opts.Role != "formalizer" {
+				return nil, proof.ErrInvalid
+			}
+			return &permitProxy{budget: opts.Budget}, nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
+	defer cancel()
+	first, second := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		if req.Role == "strategist" {
+			return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("a", "True")), testBranch("b02", testNode("b", "True"))))
+		}
+		body := "import Challenge\nnamespace Solution.Main\ntheorem base (n : Nat) : n = n := by\n  sorry\nend Solution.Main\n"
+		if err := os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(body), 0600); err != nil {
+			return nil, err
+		}
+		leader := strings.Contains(req.RWDir, "/b01/")
+		if !leader {
+			select {
+			case <-first:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		c, err := net.Dial("unix", req.ToolSocket)
+		if err != nil {
+			return nil, err
+		}
+		defer c.Close()
+		deadline, _ := ctx.Deadline()
+		c.SetDeadline(deadline)
+		if err := json.NewEncoder(c).Encode(proof.ToolRequest{Tool: "lean_goal", Arguments: map[string]any{"file_path": "Solution/Main.lean", "line": 4, "column": 3, "format": "text"}}); err != nil {
+			return nil, err
+		}
+		var resp struct {
+			Result json.RawMessage
+			Error  string
+		}
+		var q splitRequest
+		if err := json.NewDecoder(c).Decode(&resp); err != nil || resp.Error != "" || decodeGoal(resp.Result, &q) != nil || q.Goal != "n = n" {
+			return nil, fmt.Errorf("Lean RPC: %v %s %s", err, resp.Error, resp.Result)
+		}
+		calls.Add(1)
+		if leader {
+			close(first)
+			// b02 must get a real slice while b01's model is still idle.
+			select {
+			case <-second:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		} else {
+			close(second)
+		}
+		return []byte(`{}`), nil
+	}
+	m, err := runEngine(ctx, o, svc, time.Minute)
+	if !errors.Is(err, ErrGuardStop) || m.Status != barrier || calls.Load() != 2 {
+		t.Fatal(m, err, calls.Load())
+	}
+	if peak := artifact[proof.ProofGraph](t, r, graphPath).MaxConcurrentLeanProcs; peak < 1 || peak > 2 {
+		t.Fatal("interactive peak", peak)
+	}
+	assertEpochs(t, r, 1, 3)
+	runCheck(t, r, 4, 0, "")
+}
+
+func TestV4KernelRejectionNotProgress(t *testing.T) {
+	t.Parallel()
+	for _, sandbox := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sandbox=%v", sandbox), func(t *testing.T) {
+			r := sample(t)
+			moonshot(t, r)
+			svc := testServices(t, r)
+			events := watchGraph(t, r, &svc)
+			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "strategist" {
+					return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("a", "True")), testBranch("b02", testNode("b", "True"))))
+				}
+				var g GuardState
+				if err := novelty.Decode(req.Evidence[guardPath], &g); err != nil {
+					return nil, err
+				}
+				body := "theorem task : True := by sorry\n"
+				if strings.Contains(req.RWDir, "/b02/") {
+					body += "theorem aux : True := by sorry\n"
+					if g.WavesCompleted > 1 {
+						body = "theorem task : True := by trivial\n"
+					}
+				}
+				return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(body), 0600)
+			}
+			reject := errors.New("verifier rejected")
+			svc.verify = func(context.Context, verifier.Options) (verifier.Receipt, error) {
+				return verifier.Receipt{Status: "rejected", SandboxEnforced: sandbox, FailureCode: "STATEMENT_DRIFT", FailureDetail: "wrong target"}, reject
+			}
+			m, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
+			if !sandbox {
+				if !errors.Is(err, reject) || slices.Contains(*events, "kernel_rejected:b02") {
+					t.Fatal("sandbox failure treated as a branch miss", err, *events)
+				}
+				return
+			}
+			g := artifact[GuardState](t, r, guardPath)
+			if !errors.Is(err, ErrGuardStop) || m.WavesUsed != 2 || g.BestSorryCount != 1 || g.ConsecutiveStallWaves != 1 || !slices.Contains(*events, "kernel_rejected:b02") || slices.Contains(*events, "reallocate:b02") {
+				t.Fatal(m, err, g, *events)
+			}
+			runCheck(t, r, 4, 0, "")
+		})
+	}
+}
+
 func TestV4SimultaneousWinnersAndEditDuringVerify(t *testing.T) {
+	t.Parallel()
 	for _, change := range []bool{false, true} {
 		t.Run(fmt.Sprintf("edit=%v", change), func(t *testing.T) {
 			r := sample(t)
@@ -680,6 +1154,7 @@ func TestV4SimultaneousWinnersAndEditDuringVerify(t *testing.T) {
 }
 
 func TestV4CriticalPruneReleasesReplacementBeforeLaunch(t *testing.T) {
+	t.Parallel()
 	r := sample(t)
 	r.P.ProverFamily, r.P.ProverModel, r.P.ReviewerFamily = "openai", "gpt-6.3-astra-persistent", "google"
 	r.Rebind(t)

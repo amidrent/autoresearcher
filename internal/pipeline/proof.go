@@ -515,7 +515,13 @@ func readProofLog(root *os.Root, name string) ([]byte, error) {
 	defer f.Close()
 	// Share the writer's inode lock. A parallel interactive screen must
 	// never be decoded halfway through its single durable JSONL append.
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	st, err := f.Stat()

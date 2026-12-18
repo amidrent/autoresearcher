@@ -297,7 +297,7 @@ func (e *proofEngine) simplifyTurn(ctx context.Context, t proof.SimplifyTurn) (o
 			err = errors.Join(err, t.Solution.Verify())
 		}
 	}()
-	screen := proof.HelperScreenOptions{RunRoot: e.root.Name(), BranchID: "b01", SolutionPath: ".simplify_work/Solution", TargetDecl: t.TargetDecl, Falsifier: e.falsifier}
+	screen := proof.HelperScreenOptions{RunRoot: e.root.Name(), BranchID: "b01", SolutionPath: ".simplify_work/Solution", TargetDecl: t.TargetDecl, TargetStatementSHA256: e.graph.Nodes[0].LeanStatementSHA256, Falsifier: e.falsifier}
 	out, err = e.withProxy(ctx, req, screen)
 	if err == nil && t.Solution != nil {
 		// Also screen an editor that never used its interactive socket.

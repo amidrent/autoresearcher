@@ -18,6 +18,9 @@ import (
 	"autoresearcher/internal/v6/verifier"
 )
 
+func TestHostV4ConcurrentPortfolioRPCs(t *testing.T)   { concurrentPortfolioRPCs(t, true) }
+func TestHostV4SameSlugVaultAcrossEpochs(t *testing.T) { sameSlugVault(t, true) }
+
 func TestHostKernelProof(t *testing.T) {
 	t.Parallel()
 	r := sample(t)

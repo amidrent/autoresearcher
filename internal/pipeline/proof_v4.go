@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -25,6 +26,7 @@ import (
 // can substitute a planner, verifier, tool transport or proof authority.
 type engineServices struct {
 	budget    *proof.Budget
+	openRPC   func(proof.ToolProxyOptions) (turnProxy, error)
 	verify    verifyFunc
 	actor     func(context.Context, runnerRequest) ([]byte, error)
 	retire    func(string) error
@@ -52,6 +54,7 @@ type proofEngine struct {
 	schedule     scheduler
 	graph        proof.ProofGraph
 	peak         atomic.Int32
+	rpcMu        sync.Mutex // one portfolio RPC or plan-screen commit at a time
 	observed     int
 	vaultSize    int
 	attempts     []string
@@ -203,16 +206,18 @@ func (e *proofEngine) fastEpoch(parent context.Context, results epochResults) (*
 	if err := e.checkpoint("fast_pass_start"); err != nil {
 		return nil, err
 	}
-	if err := e.writeJSON(fastPassHints, hintIDs(e.inbox)); err != nil {
-		return nil, err
-	}
+	delivered := hintIDs(e.inbox)
 	err := e.runBranches(ctx, []*branch{b})
-	// The controller (never a writable model mount) folds exactly the IDs
-	// supplied at launch, even on the very first successful turn.
-	if ackErr := syncHintsAtBoundary(e.root, 1); ackErr != nil {
-		return nil, ackErr
-	}
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+	if err == nil {
+		// Recovery treats this marker as ACK authority. Publish only after
+		// confirmed completion and retirement, never on a launch or timeout.
+		if err := e.writeJSON(fastPassHints, delivered); err != nil {
+			return nil, err
+		}
+		if err := syncHintsAtBoundary(e.root, 1); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, context.DeadlineExceeded) {
 		return nil, err
 	}
 	result, err := e.fastBatch(parent, ctx, b, err != nil)
@@ -790,7 +795,10 @@ func (e *proofEngine) verifyBranch(ctx context.Context, b *branch, result *branc
 	}
 	e.last = rec
 	if err != nil {
-		if rec.Status != "rejected" || ctx.Err() != nil || errors.Is(err, errRotated) || errors.Is(err, proof.ErrUnsafePath) {
+		// A wall timeout can still reach finishEpoch. Never count unverified
+		// zero-sorry text, even if verification itself was interrupted.
+		result.scan = screen{}
+		if rec.Status != "rejected" || !rec.SandboxEnforced || ctx.Err() != nil || errors.Is(err, errRotated) || errors.Is(err, proof.ErrUnsafePath) {
 			return nil, errors.Join(err, ctx.Err())
 		}
 		result.messages = append(result.messages, rec.FailureCode, rec.FailureDetail)

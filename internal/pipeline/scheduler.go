@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -265,8 +266,16 @@ func addedPremise(old, next proof.BlueprintNode) bool {
 	if err != nil || len(b.Assumptions) <= len(a.Assumptions) {
 		return false
 	}
-	b.Assumptions = b.Assumptions[:len(a.Assumptions)]
-	return a.SHA256() == b.SHA256()
+	if !slices.Equal(a.Variables, b.Variables) || !reflect.DeepEqual(a.Conclusion, b.Conclusion) {
+		return false
+	}
+	matched := 0
+	for _, premise := range b.Assumptions {
+		if matched < len(a.Assumptions) && reflect.DeepEqual(a.Assumptions[matched], premise) {
+			matched++
+		}
+	}
+	return matched == len(a.Assumptions)
 }
 
 func validateHintBindings(previous []proof.BlueprintBranch, p proof.BlueprintPlan, delivered []string) error {
@@ -406,6 +415,43 @@ func plannedNode(b string, n proof.BlueprintNode) proof.ProofNode {
 		BlueprintID: n.NodeID, ParentNodeID: parent, Depth: n.Depth, BranchID: b, Critical: n.Critical, Status: "proposed", UpdatedUTC: timestamp()}
 }
 
+// The Formalizer and Strategist share a revision stream, but only the
+// Strategist defines the obligation. Reuse an exact latest screen (including
+// a reverted edit); otherwise reserve a fresh revision for the planned type.
+// Copy node slices so a preview never changes the active plan or split backup.
+func (e *proofEngine) alignRevisions(plans []proof.BlueprintBranch) error {
+	rows, err := readEvidenceLog[proof.SubLemmaScreenRecord](e.root, falsifyPath, "")
+	if err != nil {
+		return err
+	}
+	latest := map[[2]string]proof.SubLemmaScreenRecord{}
+	for _, r := range rows {
+		key := [2]string{r.BranchID, r.NodeID}
+		if r.Validate() != nil || r.NodeRevision <= latest[key].NodeRevision {
+			return errors.New("conflicting screen revision")
+		}
+		latest[key] = r
+	}
+	for i, b := range plans {
+		plans[i].Nodes = slices.Clone(b.Nodes)
+		for j := range plans[i].Nodes {
+			n := &plans[i].Nodes[j]
+			r := latest[[2]string{b.BranchID, nodeID(b.BranchID, n.NodeID)}]
+			if r.NodeRevision < n.NodeRevision {
+				continue
+			}
+			rev := r.NodeRevision
+			if n.FalsifySpec.LeanStatementSHA256 != r.LeanStatementSHA256 {
+				rev++
+			} else {
+				e.screened[screenKey{b.BranchID, r.StatementRef}] = r
+			}
+			n.NodeRevision, n.FalsifySpec.NodeRevision = rev, rev
+		}
+	}
+	return nil
+}
+
 // A proposed plan is checked as a complete DAG before any ACK or dispatch.
 // Historical attempts survive a pivot, but cannot satisfy new prerequisites.
 func (e *proofEngine) planGraph(plans []proof.BlueprintBranch) (proof.ProofGraph, error) {
@@ -541,10 +587,16 @@ func (e *proofEngine) showAttempt(b *branch, files map[string][]byte) {
 	if err != nil {
 		return // incomplete syntax is not a materialized declaration
 	}
+	owned := map[string]string{}
+	for _, n := range e.graph.Nodes {
+		if n.VaultRef != "" && n.File != "" {
+			owned[n.File] = n.SourceSHA256
+		}
+	}
 	ids := map[string]string{}
 	for _, d := range decls {
 		id := "attempt:" + b.id() + ":" + d.SolutionKey()
-		if v := graphNode(&e.graph, "vault:"+d.Name); v != nil {
+		if v := graphNode(&e.graph, "vault:"+d.Name); v != nil && v.File == d.File && v.SourceSHA256 == digest(files[d.File]) {
 			id = v.ID
 		}
 		ids[d.SolutionKey()] = id
@@ -560,6 +612,11 @@ func (e *proofEngine) showAttempt(b *branch, files map[string][]byte) {
 			if n.LeanStatementSHA256 != prior.LeanStatementSHA256 {
 				n.NodeRevision++
 			}
+		}
+		// Keep branch-local dependency identities even when the immutable
+		// Vault owns this Studio key with different bytes.
+		if sha := owned[d.File]; sha != "" && sha != n.SourceSHA256 {
+			unmaterialize(&n)
 		}
 		for _, key := range d.Dependencies {
 			n.Deps = append(n.Deps, ids[key])
@@ -585,6 +642,14 @@ func (e *proofEngine) showVault(v proof.VaultEntry) error {
 		}
 		n := materialize(d, src, "vault:"+v.Decl, v.BranchID, path)
 		n.Status, n.VaultRef = "verified", v.Slug
+		// A partial sibling may already be projected when this key is
+		// harvested for the first time, before the next showAttempt.
+		for i := range e.graph.Nodes {
+			prior := &e.graph.Nodes[i]
+			if prior.File == file && prior.SourceSHA256 != n.SourceSHA256 && strings.HasPrefix(prior.ID, "attempt:") {
+				unmaterialize(prior)
+			}
+		}
 		setNode(&e.graph, n)
 		return nil
 	}
