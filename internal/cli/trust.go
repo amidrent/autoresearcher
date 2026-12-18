@@ -17,13 +17,16 @@ import (
 	"syscall"
 
 	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/proof"
 	"autoresearcher/internal/v6/tracks"
 )
 
 const (
-	policyFile   = "clearance-policy.json"
-	runnerFile   = "ar-redteam-runner.py"
-	pcRunnerFile = "ar-pc-runner.py"
+	policyFile      = "clearance-policy.json"
+	runnerFile      = "ar-redteam-runner.py"
+	pcRunnerFile    = "ar-pc-runner.py"
+	proofRunnerFile = "ar-proof-runner.py"
+	lspRunnerFile   = "ar-lean-lsp-bwrap.py"
 )
 
 const neonReadOnly = `---
@@ -42,11 +45,12 @@ var reviewRoutes = [...]struct{ family, template, model string }{
 
 type trustConfig struct {
 	dir, templates, space, hc, bwrap string
-	script, pcScript                 []byte
+	leanRoot                         string
+	scripts                          map[string][]byte
 	force                            bool
 }
 
-func cmdTrustInit(_ context.Context, args []string, cfg runConfig) (int, error) {
+func cmdTrustInit(ctx context.Context, args []string, cfg runConfig) (int, error) {
 	var c trustConfig
 	fs := flag.NewFlagSet("trust-init", flag.ContinueOnError)
 	fs.SetOutput(cfg.stderr)
@@ -55,6 +59,7 @@ func cmdTrustInit(_ context.Context, args []string, cfg runConfig) (int, error) 
 	fs.StringVar(&c.space, "hc-space-bin", "", "absolute hc-space path")
 	fs.StringVar(&c.hc, "hc-bin", "", "absolute hc path")
 	fs.StringVar(&c.bwrap, "bwrap-bin", "", "absolute bwrap path")
+	fs.StringVar(&c.leanRoot, "lean-root", "", "pinned Lean project for offline indexing (default: verification/lean when provisioned)")
 	fs.BoolVar(&c.force, "force", false, "rotate all five signing keys and replace the policy")
 	if err := validateFlagArgs(fs, args); err != nil {
 		return 2, err
@@ -68,10 +73,13 @@ func cmdTrustInit(_ context.Context, args []string, cfg runConfig) (int, error) 
 	if err := c.resolve(); err != nil {
 		return 2, err
 	}
-	if err := c.install(); err != nil {
+	if err := c.install(ctx); err != nil {
 		return 2, err
 	}
-	fmt.Fprintln(cfg.stdout, "Initialized external trust policy and review runners")
+	fmt.Fprintln(cfg.stdout, "Initialized external trust policy, review and proof runners")
+	if c.leanRoot == "" {
+		fmt.Fprintln(cfg.stdout, "Mathlib not provisioned; offline indexing deferred")
+	}
 	return 0, nil
 }
 
@@ -84,10 +92,18 @@ func (c *trustConfig) resolve() error {
 	if err != nil {
 		return err
 	}
-	if c.script, err = readRunner(repo, runnerFile); err != nil {
-		return err
+	c.scripts = make(map[string][]byte)
+	for _, name := range []string{runnerFile, pcRunnerFile, proofRunnerFile, lspRunnerFile} {
+		if c.scripts[name], err = readRunner(repo, name); err != nil {
+			return err
+		}
 	}
-	if c.pcScript, err = readRunner(repo, pcRunnerFile); err != nil {
+	if c.leanRoot == "" {
+		lean := filepath.Join(repo, "verification", "lean")
+		if _, err := os.Lstat(filepath.Join(lean, ".lake/packages/mathlib")); !errors.Is(err, os.ErrNotExist) {
+			c.leanRoot = lean // Present but invalid pins must fail installation.
+		}
+	} else if c.leanRoot, err = filepath.Abs(c.leanRoot); err != nil {
 		return err
 	}
 	home, err := os.UserHomeDir()
@@ -210,7 +226,7 @@ func trustChild(d *os.Root, name string) (*os.Root, error) {
 	return child, nil
 }
 
-func (c trustConfig) install() error {
+func (c trustConfig) install(ctx context.Context) error {
 	d, err := trustDirectory(c.dir, true)
 	if err != nil {
 		return err
@@ -239,6 +255,11 @@ func (c trustConfig) install() error {
 		return err
 	}
 	defer templates.Close()
+	if c.leanRoot != "" {
+		if _, err := proof.BuildLocalLoogle(ctx, c.dir, c.leanRoot); err != nil {
+			return fmt.Errorf("index pinned Mathlib: %w", err)
+		}
+	}
 	if err := installPolicy(d, keys, c.force); err != nil {
 		return err
 	}
@@ -250,11 +271,10 @@ func (c trustConfig) install() error {
 
 func (c trustConfig) installRunners(runners *os.Root) error {
 	// The checkout is an installation input, never a runtime import path.
-	if err := installFile(runners, runnerFile, c.script, 0600); err != nil {
-		return err
-	}
-	if err := installFile(runners, pcRunnerFile, c.pcScript, 0600); err != nil {
-		return err
+	for _, name := range []string{runnerFile, pcRunnerFile, proofRunnerFile, lspRunnerFile} {
+		if err := installFile(runners, name, c.scripts[name], 0600); err != nil {
+			return err
+		}
 	}
 	for _, route := range reviewRoutes {
 		shim := func(name, script string, extra ...string) error {
@@ -269,6 +289,13 @@ func (c trustConfig) installRunners(runners *os.Root) error {
 		}
 		if err := shim("redteam-"+route.family, runnerFile, "--templates-dir", c.templates, "--template", route.template); err != nil {
 			return err
+		}
+		if route.family == "openai" || route.family == "google" {
+			for _, role := range []string{"strategist", "formalizer", "simplify-finder", "simplify-editor"} {
+				if err := shim("proof-"+role+"-"+route.family, proofRunnerFile, "--role", role); err != nil {
+					return err
+				}
+			}
 		}
 		for _, role := range []string{"router", "formalist", "a_star", "editor", "drafter"} {
 			if err := shim("pc-"+role+"-"+route.family, pcRunnerFile, "--role", role); err != nil {

@@ -68,6 +68,9 @@ func (r *run) paper() error {
 		if !r.archival {
 			return errors.New("live paper requires ar.paper_build.v2; v1 is archival only")
 		}
+		if r.bindingsV2.CitationsTraceSHA256 != "" {
+			return errors.New("legacy paper cannot authenticate a winning citation trace")
+		}
 		return r.archivedPaper(legacy)
 	}
 	if err := r.inventoryProof(); err != nil {
@@ -304,6 +307,7 @@ type sealedPaper struct {
 	lint          paper.PDFVisualLint
 	bib           paper.BibVerification
 	tex, extracts []byte
+	refs, trace   []byte
 	files         map[string]string // snapshot-relative paths, exact content digests
 	claimDecls    map[string]string // TeX label -> resolved declaration
 }
@@ -344,6 +348,13 @@ func (r *run) loadSealed(prefix string, meta []byte) (*sealedPaper, error) {
 	}
 	s.receipt = c
 	s.bindings = s.reviewBindings(r.bindings.AuditReceiptSHA256, r.problem.ChallengeSHA256, hash)
+	s.bindings.CitationsTraceSHA256 = r.bindingsV2.CitationsTraceSHA256
+	if pin := s.bindings.CitationsTraceSHA256; pin != "" {
+		s.trace, err = document(r.root, tracePath, maxDocument)
+		if err != nil || digest(s.trace) != pin {
+			return nil, errors.New("stale citations_trace_sha256 binding")
+		}
+	}
 	s.files["build_meta.json"], s.files["contour0_receipt.json"] = c.BuildMetaSHA256, hash
 	if err := r.checkBuildFiles(s, prefix); err != nil {
 		return nil, err
@@ -499,7 +510,7 @@ func (r *run) checkRouting(s *sealedPaper, prefix string) error {
 	if err := paper.ValidateModeDecision(d); err != nil {
 		return err
 	}
-	if d.Family == r.problem.ProverFamily || r.policy.ModelToFamily(d.Model) != d.Family {
+	if slices.Contains(r.contributingFamilies(), d.Family) || r.policy.ModelToFamily(d.Model) != d.Family {
 		return errors.New("router family independence violation")
 	}
 	if d.VenueProfile != s.meta.VenueProfile || d.ProofProfileSHA256 != s.meta.ProofProfileSHA256 || d.DowngradeCount >= s.receipt.Round {
@@ -637,7 +648,9 @@ func (s *sealedPaper) checkBibliography(root *os.Root, prefix string) error {
 	if len(seen) != len(b.Entries) || len(seen) == 0 {
 		return errors.New("C0_BIB_INVALID: incomplete bibliography inventory")
 	}
-	return nil
+	s.refs = refs
+	_, err = paper.CheckWinningCitations(s.trace, refs, s.tex, *b)
+	return err
 }
 
 var (

@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"autoresearcher/internal/admission/testdata/runfixture"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/novelty/testdata/testkeys"
+	"autoresearcher/internal/proof"
 	"autoresearcher/internal/tablecheck"
 	"autoresearcher/internal/v6/verifier"
 )
@@ -96,9 +98,71 @@ func verified(r *runfixture.Run) verifier.Receipt {
 	}
 }
 
+func fixtureAuthority(t testing.TB, r *runfixture.Run) proof.Authority {
+	t.Helper()
+	trust := filepath.Dir(r.K.Config.PolicyPath)
+	must(t, os.Chmod(trust, 0700))
+	must(t, os.MkdirAll(filepath.Join(trust, "keys"), 0700))
+	for role, k := range r.K.Priv {
+		if role != "sweep" && role != "owner" {
+			role = "redteam-" + role
+		}
+		must(t, os.WriteFile(filepath.Join(trust, "keys", role+".ed25519"), []byte(base64.StdEncoding.EncodeToString(k)+"\n"), 0600))
+	}
+	return proof.Authority{TrustDir: trust, Policy: r.K.P}
+}
+
+func sealFixture(t testing.TB, r *runfixture.Run, rec verifier.Receipt, files map[string][]byte, strategist string, authoritative bool) {
+	t.Helper()
+	auth := fixtureAuthority(t, r)
+	must(t, proof.InitProofLogs(r.Dir))
+	must(t, proof.InitVault(r.Dir))
+	families, err := proofFamilies(r.P, strategist)
+	must(t, err)
+	for _, family := range families {
+		_, err := proof.AppendRunLedger(r.Dir, auth, proof.RunLedgerEntry{RunID: r.P.RunID, Event: "contributor_enrolled", Family: family})
+		must(t, err)
+	}
+	_, err = proof.AppendRunLedger(r.Dir, auth, proof.RunLedgerEntry{RunID: r.P.RunID, Event: "epoch_reserved", Epoch: 1})
+	must(t, err)
+	graph, err := importGraph(files, rec.ResolvedProofDecl)
+	must(t, err)
+	graph.CheckpointEvent = "proof_verified"
+	meta := RunMeta{ProverFamily: r.P.ProverFamily, ContributingFamilies: families, StrategistFamily: strategist,
+		Stage4Mode: "blueprint_portfolio", SimplifyOutcome: "pending", Status: proved, WallMinutes: min(2, r.P.BudgetCap.MaxWallMinutes), WavesUsed: 1}
+	// Exercise the verifier's indented wire including the final newline.
+	raw, err := json.MarshalIndent(rec, "", "  ")
+	must(t, err)
+	gen, err := generationFor(meta, GuardState{WavesCompleted: 1, Status: proved}, graph, files, append(raw, '\n'), r.P.RunID, r.P.ChallengeSHA256)
+	must(t, err)
+	gen.Provenance.Authoritative = authoritative
+	must(t, proof.CommitGeneration(r.Dir, auth, gen))
+}
+
 func proofFixture(t testing.TB) *runfixture.Run {
 	t.Helper()
 	r := sample(t)
+	sealFixture(t, r, verified(r), map[string][]byte{"Solution/Main.lean": []byte(solution)}, "", true)
+	return r
+}
+
+func attestFixture(t testing.TB, r *runfixture.Run) {
+	t.Helper()
+	hash := func(path string) string { return digest(load(t, r.Path(path))) }
+	sol, err := solutionDigest(map[string][]byte{"Solution/Main.lean": load(t, r.Path(mainPath))})
+	must(t, err)
+	a := proof.LegacyRunAttestation{SchemaVersion: proof.LegacyRunAttestationSchema, RunID: r.P.RunID, ChallengeSHA256: r.P.ChallengeSHA256,
+		AuditReceiptSHA256: hash(auditPath), RunMetaSHA256: hash(metaPath), GuardStateSHA256: hash(guardPath), SourceSolutionSHA256: sol,
+		SourceProverFamily: r.P.ProverFamily, SourceContributingFamilies: []string{r.P.ProverFamily}, SourceAuthoritative: true, LegacyEngineVersion: "0.3.0"}
+	sig, err := novelty.SignV3(filepath.Dir(r.K.Config.PolicyPath), r.K.P, novelty.V4LegacyRunAttestation, a)
+	must(t, err)
+	testkeys.Write(t, r.Path(legacyPath), proof.LegacyEnvelope{Attestation: a, Signature: sig})
+}
+
+func historicalProof(t testing.TB) *runfixture.Run {
+	t.Helper()
+	r := sample(t)
+	fixtureAuthority(t, r)
 	must(t, os.MkdirAll(r.Path(solutionDir), 0700))
 	must(t, os.Mkdir(r.Path(verifyDir), 0700))
 	r.Put(t, mainPath, []byte(solution))
@@ -108,6 +172,7 @@ func proofFixture(t testing.TB) *runfixture.Run {
 	data, err := json.MarshalIndent(verified(r), "", "  ")
 	must(t, err)
 	r.Put(t, auditPath, append(data, '\n'))
+	attestFixture(t, r)
 	return r
 }
 
@@ -122,7 +187,7 @@ func checkedArchiveProof(t testing.TB, f *runfixture.Run) *run {
 
 func legacyComplete(t testing.TB) *runfixture.Run {
 	t.Helper()
-	r := proofFixture(t)
+	r := historicalProof(t)
 	admit(t, r)
 	must(t, os.MkdirAll(r.Path("06_paper/explorer"), 0700))
 	must(t, os.Mkdir(r.Path("07_referee"), 0700))

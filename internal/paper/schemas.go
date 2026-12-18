@@ -295,6 +295,7 @@ type ReviewBindingsV2 struct {
 	TableMetricsSHA256       string `json:"table_metrics_sha256"`
 	DefenseRUSHA256          string `json:"defense_ru_sha256"`
 	SourceExtractsSHA256     string `json:"source_extracts_sha256"`
+	CitationsTraceSHA256     string `json:"citations_trace_sha256,omitzero"`
 	ProofProfileSHA256       string `json:"proof_profile_sha256"`
 	ModeDecisionSHA256       string `json:"mode_decision_sha256"`
 	BibVerificationSHA256    string `json:"bib_verification_sha256"`

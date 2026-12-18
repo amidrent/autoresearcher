@@ -126,20 +126,28 @@ func installedPaperActor(trust string) paperActor {
 }
 
 func (p *paperFactory) actor(c int) (string, string) {
+	excluded := p.contributingFamilies()
+	family := p.problem.ReviewerFamily
+	if slices.Contains(excluded, family) || p.policy.RedTeamPubs[family] == nil {
+		family = ""
+	}
 	switch c {
 	case routerRole:
-		return "router", p.problem.ReviewerFamily
+		return "router", family
 	case drafterRole:
-		return "drafter", p.problem.ProverFamily
+		return "drafter", family
 	case 2:
-		for _, family := range []string{p.problem.RefereeFamily, "google", "openai", "anthropic"} {
-			if family != p.problem.ProverFamily && family != p.q.reviews[1].env.Family && p.policy.RedTeamPubs[family] != nil {
-				return contours[c].role, family
+		if p.q == nil || p.q.reviews[1] == nil || p.q.reviews[1].env.Family == "" {
+			return contours[c].role, ""
+		}
+		for _, candidate := range []string{p.problem.RefereeFamily, "google", "openai", "anthropic"} {
+			if !slices.Contains(excluded, candidate) && candidate != p.q.reviews[1].env.Family && p.policy.RedTeamPubs[candidate] != nil {
+				return contours[c].role, candidate
 			}
 		}
 		return contours[c].role, ""
 	}
-	return contours[c].role, p.problem.ReviewerFamily
+	return contours[c].role, family
 }
 
 type priorAssessment struct{ path, hash string }
@@ -204,6 +212,9 @@ func (p *paperFactory) request(c int, repair *paper.Contour0AttemptReceipt) (pap
 	add(admission.ExtractsPath, p.sourcesHash)
 	add(auditPath, p.profile.AuditReceiptSHA256)
 	add(profilePath, p.profileHash)
+	if pin := p.bindingsV2.CitationsTraceSHA256; pin != "" && c != routerRole {
+		add(tracePath, pin)
+	}
 	for _, f := range p.receipt.SolutionFiles {
 		add(proofDir+"/"+f.Path, f.SHA256)
 	}
@@ -211,7 +222,11 @@ func (p *paperFactory) request(c int, repair *paper.Contour0AttemptReceipt) (pap
 	case routerRole:
 		req.Bindings = map[string]string{"venue_profile": p.opts.VenueProfile, "proof_profile_sha256": p.profileHash}
 	case drafterRole:
-		req.Bindings = map[string]any{"run_id": p.problem.RunID, "round": p.round, "attempt": p.attempt, "venue_profile": p.opts.VenueProfile}
+		bindings := map[string]any{"run_id": p.problem.RunID, "round": p.round, "attempt": p.attempt, "venue_profile": p.opts.VenueProfile}
+		if pin := p.bindingsV2.CitationsTraceSHA256; pin != "" {
+			bindings["citations_trace_sha256"] = pin
+		}
+		req.Bindings = bindings
 		add(modePath, p.modeHash)
 		p.draftInputs(paths, repair)
 	default:
@@ -278,7 +293,7 @@ func (p *paperFactory) routeInitial() error {
 	}
 	d := env.Decision
 	structured, err := novelty.Canonical(d)
-	if err != nil || response.Structured != string(structured) || response.Report != d.Rationale || d.Family != p.problem.ReviewerFamily ||
+	if err != nil || response.Structured != string(structured) || response.Report != d.Rationale || d.Family != p.problem.ReviewerFamily || slices.Contains(p.contributingFamilies(), d.Family) ||
 		d.DowngradeCount != 0 || d.ProofProfileSHA256 != p.profileHash || d.VenueProfile != p.opts.VenueProfile ||
 		p.policy.ModelToFamily(d.Model) != d.Family || !novelty.VerifyV3(p.policy, novelty.V3ModeDecision, d, env.Signature) {
 		return errors.New("unauthenticated or unbound initial router decision")
@@ -541,7 +556,7 @@ func (p *paperFactory) assess(c int, out paperResponse) (*pcReview, bool, error)
 	if novelty.Decode(out.Envelope, e) != nil || e.SchemaVersion != paper.PCReviewSchema || e.Role != spec.role || e.Round != p.round || e.StructuredOutputSchema != spec.schema {
 		return nil, false, errors.New("PC review schema, role or round mismatch")
 	}
-	exclude := []string{p.problem.ProverFamily}
+	exclude := p.contributingFamilies()
 	if c == 2 {
 		exclude = append(exclude, q.reviews[1].env.Family)
 	}

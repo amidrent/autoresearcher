@@ -33,6 +33,31 @@ func cmdPipelineCheck(ctx context.Context, args []string, cfg runConfig) (int, e
 	return code, err
 }
 
+func cmdProofImport(ctx context.Context, args []string, cfg runConfig) (int, error) {
+	var o pipeline.ImportOptions
+	fs := flag.NewFlagSet("proof-import", flag.ContinueOnError)
+	fs.SetOutput(cfg.stderr)
+	fs.StringVar(&o.RunDir, "run-dir", "", "fresh admitted destination run")
+	fs.StringVar(&o.SourceRunDir, "source-run-dir", "", "authenticated proof source")
+	fs.StringVar(&o.TrustDir, "trust-dir", "", "external trust root with clearance-policy.json")
+	fs.StringVar(&o.LegacyAttestation, "legacy-attestation", "", "owner-signed historical source attestation")
+	fs.StringVar(&o.LeanRoot, "lean-root", "", "verification/lean directory")
+	if err := validateFlagArgs(fs, args); err != nil {
+		return 2, err
+	}
+	if err := fs.Parse(args); err != nil {
+		return 2, err
+	}
+	if fs.NArg() != 0 || o.RunDir == "" || o.SourceRunDir == "" || o.TrustDir == "" {
+		return 2, errors.New("proof-import requires --run-dir, --source-run-dir and --trust-dir without positional arguments")
+	}
+	meta, err := pipeline.ProofImport(ctx, o)
+	if err != nil {
+		return 2, fmt.Errorf("proof-import: %w", err)
+	}
+	return proofToolJSON(cfg.stdout, meta)
+}
+
 func cmdProofRun(ctx context.Context, args []string, cfg runConfig) (int, error) {
 	var a admissionFlags
 	var opts pipeline.ProofOptions

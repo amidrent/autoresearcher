@@ -8,24 +8,29 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"autoresearcher/internal/admission"
 	"autoresearcher/internal/explorer"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
+	"autoresearcher/internal/proof"
 	"autoresearcher/internal/v6/verifier"
 )
 
 const (
-	proofDir    = "04_proof"
-	solutionDir = proofDir + "/Solution"
-	guardPath   = proofDir + "/guard_state.json"
-	wavePath    = proofDir + "/wave_state.json"
-	metaPath    = proofDir + "/run_meta.json"
-	barrierPath = proofDir + "/BARRIER_REPORT.md"
-	verifyDir   = "05_verify"
-	auditPath   = verifyDir + "/audit-receipt.json"
+	proofDir       = "04_proof"
+	solutionDir    = proofDir + "/Solution"
+	guardPath      = proofDir + "/guard_state.json"
+	wavePath       = proofDir + "/wave_state.json"
+	metaPath       = proofDir + "/run_meta.json"
+	provenancePath = proofDir + "/proof_provenance.json"
+	legacyPath     = proofDir + "/legacy_run_attestation.json"
+	tracePath      = proofDir + "/citations_trace.json"
+	barrierPath    = proofDir + "/BARRIER_REPORT.md"
+	verifyDir      = "05_verify"
+	auditPath      = verifyDir + "/audit-receipt.json"
 
 	proved    = "proved"
 	barrier   = "barrier_documented"
@@ -33,34 +38,129 @@ const (
 )
 
 type RunMeta struct {
-	ProverFamily string `json:"prover_family"`
-	WallMinutes  int    `json:"wall_minutes"`
-	WavesUsed    int    `json:"waves_used"`
-	Status       string `json:"status"`
+	ProverFamily         string   `json:"prover_family"`
+	ContributingFamilies []string `json:"contributing_families,omitzero"`
+	StrategistFamily     string   `json:"strategist_family,omitzero"`
+	Stage4Mode           string   `json:"stage_4_mode,omitzero"`
+	SimplifyOutcome      string   `json:"simplify_outcome,omitzero"`
+	WallMinutes          int      `json:"wall_minutes"`
+	WavesUsed            int      `json:"waves_used"`
+	Status               string   `json:"status"`
 }
 
 type GuardState struct {
-	WavesCompleted        int `json:"waves_completed"`
-	ConsecutiveStallWaves int `json:"consecutive_stall_waves"`
-	BestSorryCount        int `json:"best_sorry_count"`
+	WavesCompleted        int    `json:"waves_completed"`
+	ConsecutiveStallWaves int    `json:"consecutive_stall_waves"`
+	BestSorryCount        int    `json:"best_sorry_count"`
+	Status                string `json:"status,omitzero"`
 }
 
 func (g GuardState) valid(p admission.Problem, m RunMeta) bool {
 	cap := p.BudgetCap
-	return m.ProverFamily == p.ProverFamily && m.WallMinutes >= 0 && m.WallMinutes <= cap.MaxWallMinutes &&
+	return (g.Status == "" || g.Status == m.Status) && m.ProverFamily == p.ProverFamily && m.WallMinutes >= 0 && m.WallMinutes <= cap.MaxWallMinutes &&
 		m.WavesUsed == g.WavesCompleted && g.WavesCompleted >= 0 && g.WavesCompleted <= cap.MaxWaves &&
 		g.BestSorryCount >= 0 && g.ConsecutiveStallWaves >= 0 && g.ConsecutiveStallWaves <= min(g.WavesCompleted, cap.StallWaves)
 }
 
+// proofFamilies is the launch matrix. The sole cross-family route consumes
+// both available proving families; it is valid for Stage 5, not for the PC.
+func proofFamilies(p admission.Problem, strategist string) ([]string, error) {
+	if (p.Mode == admission.Standard || p.Mode == admission.Moonshot) && (p.ProverFamily == "google" || p.ProverFamily == "openai") {
+		if strategist == "" || strategist == p.ProverFamily {
+			return []string{p.ProverFamily}, nil
+		}
+		if p.Mode == admission.Moonshot && p.ProverFamily == "openai" && strategist == "google" {
+			return []string{"google", "openai"}, nil
+		}
+	}
+	return nil, errors.New("unauthorized proof mode, prover or strategist family")
+}
+
+func (m RunMeta) checkFamilies(p admission.Problem) error {
+	want, err := proofFamilies(p, m.StrategistFamily)
+	if err != nil || m.ProverFamily != p.ProverFamily {
+		return errors.New("invalid proof family route")
+	}
+	got := slices.Clone(m.ContributingFamilies)
+	slices.Sort(got)
+	switch m.Stage4Mode {
+	case "": // Original controller and historical runs have no v4 fields.
+		if got == nil && m.StrategistFamily == "" && m.SimplifyOutcome == "" {
+			return nil
+		}
+	case "fast_pass":
+		if p.Mode == admission.Standard && slices.Equal(got, want) {
+			return nil
+		}
+	case "blueprint_portfolio":
+		if slices.Equal(got, want) {
+			return nil
+		}
+	case "imported_verified":
+		// No Strategist turn is launched on import. Even a STANDARD
+		// destination must retain both families of an inherited proof.
+		if m.StrategistFamily == "" && m.Status == proved && (slices.Equal(got, want) || slices.Equal(got, []string{"google", "openai"})) {
+			return nil
+		}
+	}
+	return errors.New("inconsistent proof contributors or stage 4 mode")
+}
+
+func (r *run) contributingFamilies() []string {
+	if len(r.meta.ContributingFamilies) == 0 {
+		return []string{r.problem.ProverFamily}
+	}
+	return slices.Clone(r.meta.ContributingFamilies)
+}
+
 func (r *run) proof() error {
-	var guard GuardState
-	if err := decode(r.root, metaPath, &r.meta); err != nil {
+	r.bindingsV2.CitationsTraceSHA256 = ""
+	meta, metaHash, err := readJSON[RunMeta](r.root, metaPath)
+	if err != nil {
 		return err
 	}
-	if err := decode(r.root, guardPath, &guard); err != nil || !guard.valid(r.problem, r.meta) {
+	r.meta = meta
+	guard, guardHash, err := readJSON[GuardState](r.root, guardPath)
+	if err != nil || !guard.valid(r.problem, r.meta) {
 		return errors.New("inconsistent proof budget or guard")
 	}
-	return r.proofArtifacts()
+	if err := r.meta.checkFamilies(r.problem); err != nil {
+		return err
+	}
+	if err := r.proofArtifacts(); err != nil {
+		return err
+	}
+	_, err = inspect(r.root, provenancePath)
+	if errors.Is(err, fs.ErrNotExist) {
+		// T06 retires the unsigned pre-v4 controller. Do not allow this
+		// compatibility path to discard an identifiable v4 generation.
+		if r.meta.Stage4Mode != "" || present(r.root, proofDir+"/run_ledger.jsonl") || present(r.root, tracePath) {
+			return errors.New("missing proof provenance")
+		}
+		if r.archival && present(r.root, legacyPath) {
+			source, err := authenticateSource(r.root, r.policy, r.problem.ChallengeSHA256, "")
+			if err != nil || source.runID != r.problem.RunID || source.prover != r.meta.ProverFamily {
+				return errors.New("invalid historical proof attestation")
+			}
+			r.meta.ContributingFamilies = source.families
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	p, err := proof.VerifyProvenance(r.root.Name(), r.policy)
+	if err != nil {
+		return fmt.Errorf("proof provenance: %w", err)
+	}
+	// VerifyProvenance validated the complete metadata projection. Pin
+	// these exact reads too, including mode-dependent budget checks above.
+	if !p.Authoritative || p.RunID != r.problem.RunID || p.ChallengeSHA256 != r.problem.ChallengeSHA256 ||
+		p.RunMetaSHA256 != metaHash || p.GuardStateSHA256 != guardHash {
+		return errors.New("unauthorized or mismatched proof provenance")
+	}
+	r.bindingsV2.CitationsTraceSHA256 = p.CitationsTraceSHA256
+	return nil
 }
 
 func (r *run) proofArtifacts() error {

@@ -63,7 +63,8 @@ BINDINGS = {
     **{f"06_paper/{key}.json": key for key in ("proof_profile", "mode_decision", "claim_map", "table_metrics",
                                              "bib_verification", "pdf_visual_lint", "build_meta", "contour0_receipt")},
 }
-EXTRA = {"01_intake/problem.json", "02_novelty/novelty-clearance.json", "03_falsify/falsify.py",
+TRACE = "04_proof/citations_trace.json"
+EXTRA = {TRACE, "01_intake/problem.json", "02_novelty/novelty-clearance.json", "03_falsify/falsify.py",
          "03_falsify/falsification_receipt.json", "03_falsify/admission_scorecard.json", "04_proof/run_meta.json",
          "04_proof/guard_state.json", "prior/round_receipt.json", "prior/rebuttal_delta.json", "prior/rebuttal_delta.md"}
 FIGURE = re.compile(r"figure_inputs/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:pdf|eps|svg)", re.ASCII)
@@ -277,6 +278,9 @@ def check_evidence(role, bindings, files):
         delta = decode(files.get("prior/rebuttal_delta.json", b"{}"))
         if not isinstance(delta, dict) or delta.get("report_sha256") != digest(files["prior/rebuttal_delta.md"]):
             raise ValueError
+    if TRACE in files or "citations_trace_sha256" in bindings:
+        if role == "router" or TRACE not in files or digest(files[TRACE]) != bindings.get("citations_trace_sha256"):
+            raise ValueError
     if role == "drafter":
         return
     if bindings["venue_profile"] not in ("math-optimization", "ml-theory", "formal-math"):
@@ -287,6 +291,8 @@ def check_evidence(role, bindings, files):
         return
     fields = {"run_id", "round", "venue_profile", "prior_round_receipt_sha256", "prior_rebuttal_delta_sha256"}
     run_id = bindings.get("run_id")
+    if TRACE in files:
+        fields.add("citations_trace_sha256")
     if (set(bindings) != fields | {v + "_sha256" for v in BINDINGS.values()} or
             not isinstance(run_id, str) or not run_id or run_id != run_id.strip() or
             not run_id.isascii() or not run_id.isprintable() or

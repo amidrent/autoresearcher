@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 )
 
 const (
+	citationTraceFile  = "04_proof/citations_trace.json"
 	texFile            = "06_paper/paper.tex"
 	bibFile            = "06_paper/references.bib"
 	pdfFile            = "06_paper/paper.pdf"
@@ -90,14 +92,15 @@ func publishPaper(root *os.Root, name string, data []byte) error {
 // A Stage 3 oracle requires the externally trusted sweep public key. No signing
 // key ever crosses this API. Stage 5 must already have passed independently.
 type MechanicalOptions struct {
-	RunID          string
-	Round, Attempt int
-	VenueProfile   string
-	FigureInputs   []FigureInput
-	TableChecks    []TableCheckV2
-	SweepPub       ed25519.PublicKey
-	Bib            BibOptions
-	Tools          ToolOptions
+	RunID                string
+	Round, Attempt       int
+	VenueProfile         string
+	FigureInputs         []FigureInput
+	TableChecks          []TableCheckV2
+	SweepPub             ed25519.PublicKey
+	CitationsTraceSHA256 string
+	Bib                  BibOptions
+	Tools                ToolOptions
 }
 
 // MechanicalResult is the handoff between checking and sealing. The caller
@@ -106,9 +109,192 @@ type MechanicalOptions struct {
 type MechanicalResult struct {
 	Attempt       Contour0AttemptReceipt
 	attemptDigest string
+	traceHash     string
 	build         BuildMetaV2
 	pages         []PageRender
 	replays       []TableReplayRecord
+}
+
+// Mid-proof identifiers are data, never request targets. Preserve case in a
+// URL's path, query and fragment (in particular for repository file names).
+func externalCitationID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(raw), "url:") {
+		raw = strings.TrimSpace(raw[4:])
+	}
+	id := canonicalID(raw, "")
+	if strings.HasPrefix(id, "doi:") || strings.HasPrefix(id, "arxiv:") {
+		return id
+	}
+	u, err := url.Parse(strings.ReplaceAll(raw, `\_`, "_"))
+	if err != nil || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		return ""
+	}
+	u.Host = strings.ToLower(u.Host)
+	return u.String()
+}
+
+// recordIDs deliberately drops non-registry URLs. For those, read the actual
+// url field with the same bounded BibTeX grammar, not a substring search over
+// titles, comments, unused macros or an unrelated entry. parseBib ran first.
+func bibURLs(raw []byte) (map[string]string, error) {
+	p := bibParser{s: string(raw), macros: map[string]string{}}
+	for _, m := range strings.Fields("jan feb mar apr may jun jul aug sep oct nov dec") {
+		p.macros[m] = m
+	}
+	urls := map[string]string{}
+	for p.take('@') {
+		kind := strings.ToLower(p.name())
+		p.skip()
+		if p.pos >= len(p.s) {
+			return nil, errBibSyntax
+		}
+		if kind == "comment" {
+			_, next, ok := balanced(p.s, p.pos)
+			if !ok {
+				return nil, errBibSyntax
+			}
+			p.pos = next
+			continue
+		}
+		end := map[byte]byte{'{': '}', '(': ')'}[p.s[p.pos]]
+		p.pos++
+		var key string
+		if kind != "string" {
+			key = p.name()
+			if !p.take(',') {
+				return nil, errBibSyntax
+			}
+		}
+		fields, err := p.fields(end)
+		if err != nil {
+			return nil, err
+		}
+		if kind == "string" {
+			for k, v := range fields {
+				p.macros[k] = v
+			}
+		} else if id := externalCitationID(fields["url"]); id != "" {
+			urls[key] = id
+		}
+	}
+	return urls, nil
+}
+
+// The controller verifies the closed proof DTO and its signature. Paper
+// (below proof in the dependency graph) reads only this projection.
+func winningIDs(trace []byte) (map[string]bool, error) {
+	if trace == nil {
+		return nil, nil
+	}
+	var projection struct {
+		Schema  string `json:"schema_version"`
+		Entries []struct {
+			CanonicalID string `json:"canonical_id"`
+			Used        bool   `json:"used_in_winning_proof"`
+			Disposition string `json:"disposition"`
+		} `json:"entries"`
+	}
+	if json.Unmarshal(trace, &projection) != nil || projection.Schema != "ar.citations_trace.v1" || projection.Entries == nil || len(projection.Entries) > 12 {
+		return nil, errors.New("invalid citation trace")
+	}
+	ids := map[string]bool{}
+	for _, item := range projection.Entries {
+		if item.Used != (item.Disposition == "used_in_winning_proof") {
+			return nil, errors.New("invalid winning disposition")
+		}
+		if !item.Used {
+			continue
+		}
+		if id := externalCitationID(item.CanonicalID); id != "" {
+			ids[id] = false
+		} else {
+			scheme, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(item.CanonicalID)), ":")
+			switch scheme {
+			case "doi", "arxiv", "url", "http", "https":
+				return nil, errors.New("malformed external winning identifier")
+			}
+		}
+	}
+	return ids, nil
+}
+
+// CheckWinningCitations checks manuscript completeness and returns the keys
+// restricted to bibliographic mentions. An unrelated frozen DOI in the same
+// BibTeX record cannot lend its extract to an unfrozen URL or arXiv version.
+func CheckWinningCitations(trace, refs, tex []byte, bib BibVerification) (map[string]bool, error) {
+	ids, err := winningIDs(trace)
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	records, err := parseBib(refs)
+	if err != nil {
+		return nil, err
+	}
+	urls, err := bibURLs(refs)
+	if err != nil {
+		return nil, err
+	}
+	occurrences, code := ExtractCitations(string(tex))
+	if code != "" || len(occurrences) != len(bib.Occurrences) {
+		return nil, errors.New("invalid manuscript citations")
+	}
+	cited := map[string]bool{}
+	for i, occ := range occurrences {
+		bound := bib.Occurrences[i]
+		if bound.BibKey != occ.BibKey || bound.OccurrenceID != occ.OccurrenceID || bound.TeXLine != occ.TeXLine {
+			return nil, errors.New("unbound manuscript citation")
+		}
+		cited[occ.BibKey] = true
+	}
+	mentionOnly := map[string]bool{}
+	for _, record := range records {
+		entry := bib.Entries[record.key]
+		if !cited[record.key] || !entry.Verified || entry.BibKey != record.key {
+			continue
+		}
+		if len(record.ids) != 0 && entry.CanonicalID != record.ids[0] {
+			return nil, errors.New("unbound bibliography identifier")
+		}
+		for _, id := range append(record.ids, urls[record.key]) {
+			if _, required := ids[id]; !required {
+				continue
+			}
+			ids[id] = true
+			if id != entry.CanonicalID || id != entry.ExtractSourceBinding.CanonicalID {
+				mentionOnly[record.key] = true
+			}
+		}
+	}
+	for _, found := range ids {
+		if !found {
+			return nil, errors.New("winning source missing from bibliography or uncited in manuscript")
+		}
+	}
+	return mentionOnly, nil
+}
+
+func (r *MechanicalResult) checkTrace(root *os.Root, pin string, bib BibVerification) error {
+	if _, err := root.Lstat(citationTraceFile); errors.Is(err, fs.ErrNotExist) && pin == "" {
+		return nil
+	}
+	trace, err := readProofFile(root, citationTraceFile, maxPaperSource)
+	if err != nil || pin != "" && sumBytes(trace) != pin {
+		return errors.New("missing or stale proof citation trace")
+	}
+	r.traceHash = sumBytes(trace)
+	refs, err := readProofFile(root, bibFile, maxPaperSource)
+	if err != nil || sumBytes(refs) != bib.ReferencesBibSHA256 {
+		return errors.New("changed bibliography")
+	}
+	tex, err := readProofFile(root, texFile, maxPaperSource)
+	if err != nil || sumBytes(tex) != bib.PaperTeXSHA256 {
+		return errors.New("changed manuscript")
+	}
+	if _, err := CheckWinningCitations(trace, refs, tex, bib); err != nil {
+		addFinding(&r.Attempt.Findings, C0BibInvalid, citationTraceFile, err.Error(), 0)
+	}
+	return nil
 }
 
 func (r MechanicalResult) CanSeal() bool {
@@ -426,6 +612,12 @@ func RunMechanicalChecks(ctx context.Context, root *os.Root, o MechanicalOptions
 	if bib.PaperTeXSHA256 != r.build.PaperTeXSHA256 || bib.ReferencesBibSHA256 != r.build.ReferencesBibSHA256 || bib.SourceExtractsSHA256 != r.build.SourceExtractsSHA256 {
 		return r, errors.New("bibliographic inputs changed")
 	}
+	if err := r.checkTrace(root, o.CitationsTraceSHA256, bib); err != nil {
+		return r, err
+	}
+	if len(r.Attempt.Findings) != 0 {
+		return r.finish()
+	}
 	bibRaw, err := novelty.Canonical(bib)
 	if err != nil {
 		return r, err
@@ -491,6 +683,11 @@ func SealBuildMeta(root *os.Root, r MechanicalResult, explorerDraftSHA256 string
 	for _, attempt := range []Contour0AttemptReceipt{a, r.Attempt} {
 		if digest, err := attemptDigest(attempt); err != nil || digest != r.attemptDigest {
 			return zero, receipt, errors.New("attempt changed before sealing")
+		}
+	}
+	if r.traceHash != "" {
+		if err := verifyArtifact(root, citationTraceFile, r.traceHash); err != nil {
+			return zero, receipt, err
 		}
 	}
 	for name, digest := range a.InputSHA256 {

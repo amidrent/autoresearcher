@@ -108,23 +108,13 @@ func v3Fixture(t testing.TB, cases ...roundCase) *runfixture.Run {
 
 func newPaperFixture(t testing.TB, extracts string) *paperFixture {
 	t.Helper()
-	f := &paperFixture{Run: proofFixture(t), t: t}
-	trust := filepath.Dir(f.K.Config.PolicyPath)
-	must(t, os.Chmod(trust, 0700))
-	must(t, os.Mkdir(filepath.Join(trust, "keys"), 0700))
-	for role, k := range f.K.Priv {
-		if role != "sweep" && role != "owner" {
-			role = "redteam-" + role
-		}
-		must(t, os.WriteFile(filepath.Join(trust, "keys", role+".ed25519"), []byte(base64.StdEncoding.EncodeToString(k)+"\n"), 0600))
-	}
+	f := &paperFixture{Run: sample(t), t: t}
 	// A second verified module contains a private helper. Only the *target*
 	// may also appear by its unqualified alias in the claim map.
 	helper := []byte("namespace Solution.Helper\nprivate lemma aux : True := by trivial\nend Solution.Helper\n")
-	f.put(v3Helper, helper)
-	rec := artifact[verifier.Receipt](t, f.Run, auditPath)
+	rec := verified(f.Run)
 	rec.SolutionFiles = append(rec.SolutionFiles, verifier.FileDigest{Path: "Solution/Helper.lean", SHA256: digest(helper), LOC: 3})
-	f.json(auditPath, rec)
+	sealFixture(t, f.Run, rec, map[string][]byte{"Solution/Main.lean": []byte(solution), "Solution/Helper.lean": helper}, "", true)
 	root, err := openDir(f.Dir)
 	must(t, err)
 	f.profile, err = paper.AnalyzeProof(root, rec)
@@ -1222,8 +1212,7 @@ func TestV3AW01(t *testing.T) {
 				t.Fatal("round sealed while paused")
 			}
 		}
-		f.Put(t, mainPath, []byte(solution+"-- changed after approval"))
-		expectV3(t, f, 5, "solution hash mismatch")
+		expectChangedSolution(t, f, mainPath, []byte(solution+"-- changed after approval"))
 	})
 	for _, code := range []paper.Contour0Code{paper.C0LaTeXOverfullMajor, paper.C0LaTeXUndefRef, paper.C0LaTeXUndefCite, paper.C0ChkTeXError, paper.C0LaTeXUnsupportedEnv, paper.C0SecretLeak, paper.C0TableCheckFail} {
 		t.Run("N4c-"+string(code), func(t *testing.T) {
@@ -1426,6 +1415,7 @@ func TestV3History(t *testing.T) {
 }
 
 func TestV3ExactFileIdentities(t *testing.T) {
+	t.Parallel() // One private signed run; mutations within it must stay serial.
 	f := v3Fixture(t, roundCase{revise: 2}, roundCase{})
 	expectV3(t, f, 0, "")
 	for _, tc := range []struct {
@@ -1483,6 +1473,7 @@ func TestV3ExactFileIdentities(t *testing.T) {
 }
 
 func TestV3SignatureRequiredAtEachLink(t *testing.T) {
+	t.Parallel()
 	f := v3Fixture(t, roundCase{})
 	expectV3(t, f, 0, "")
 	for _, tc := range []struct {
@@ -1515,6 +1506,7 @@ func TestV3SignatureRequiredAtEachLink(t *testing.T) {
 }
 
 func TestV3ProofInventory(t *testing.T) {
+	t.Parallel()
 	tc := roundCase{extra: `\begin{lemma}\label{aux}True.\end{lemma}`}
 	f := v3Fixture(t, tc)
 	expectV3(t, f, 0, "")
@@ -1534,8 +1526,19 @@ func TestV3ProofInventory(t *testing.T) {
 	expectV3(t, v3Fixture(t, alias), 7, "proof_profile span")
 	tc.defect = "unqualified-helper"
 	expectV3(t, v3Fixture(t, tc), 6, "unbound or duplicate paper claim")
-	f.Put(t, v3Helper, []byte("-- removed"))
-	expectV3(t, f, 5, "solution hash mismatch")
+	expectChangedSolution(t, f, v3Helper, []byte("-- removed"))
+}
+
+func expectChangedSolution(t *testing.T, f *runfixture.Run, name string, body []byte) {
+	t.Helper()
+	r := checkedProof(t, f)
+	f.Put(t, name, body)
+	// Signed v4 inventories reject the mutation one handoff earlier. Keep
+	// the independent Stage 5 negative control as well.
+	expectV3(t, f, 4, "proof provenance")
+	if err := r.audit(); err == nil || !strings.Contains(err.Error(), "solution hash mismatch") {
+		t.Fatal("Stage 5 accepted a modified solution", err)
+	}
 }
 
 func TestV3PositiveHistories(t *testing.T) {
@@ -1548,6 +1551,9 @@ func TestV3PositiveHistories(t *testing.T) {
 		"C3 terminal": {{revise: 3, terminal: paper.ReadyForArXiv}}, "downgrade exhaustion": {{veto: true, terminal: paper.ArchiveOnly}},
 		"RC-04": {{extra: `\begin{lemma}\label{aux}True.\end{lemma}`}},
 	} {
-		t.Run(name, func(t *testing.T) { expectV3(t, v3Fixture(t, cases...), 0, "") })
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			expectV3(t, v3Fixture(t, cases...), 0, "")
+		})
 	}
 }

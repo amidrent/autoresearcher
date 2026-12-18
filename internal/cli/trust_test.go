@@ -14,6 +14,7 @@ import (
 
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
+	"autoresearcher/internal/proof"
 	"autoresearcher/internal/v6/tracks"
 )
 
@@ -290,7 +291,11 @@ func fixtureRunner(t *testing.T, home string) string {
 	data := fmt.Sprintf("import pwd, types\npwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=%q)\n", home)
 	data += trustRead(t, filepath.Join(repo, "scripts", runnerFile))
 	fixture := t.TempDir()
-	for rel, content := range map[string]string{"scripts/" + runnerFile: data, "scripts/" + pcRunnerFile: trustRead(t, filepath.Join(repo, "scripts", pcRunnerFile)), "research/v6/do_not_duplicate_2026_12.json": "{}"} {
+	inputs := map[string]string{"scripts/" + runnerFile: data, "research/v6/do_not_duplicate_2026_12.json": "{}"}
+	for _, name := range []string{pcRunnerFile, proofRunnerFile, lspRunnerFile} {
+		inputs["scripts/"+name] = trustRead(t, filepath.Join(repo, "scripts", name))
+	}
+	for rel, content := range inputs {
 		path := filepath.Join(fixture, rel)
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
@@ -490,13 +495,158 @@ func verifyInstalledPC(t *testing.T, runners string, p novelty.Policy) {
 	if review.Bindings != bindings || review.ReportSHA256 != hash(report) || review.StructuredOutputSHA256 != hash(structured) || !novelty.VerifyV3(p, novelty.V3PCReview, review, review.Signature) {
 		t.Fatal("policy did not authenticate installed PC shim")
 	}
-	for _, field := range []*string{&review.ReportSHA256, &review.StructuredOutputSHA256} {
+	files["04_proof/citations_trace.json"] = []byte(`{"entries":[]}`)
+	bindings.CitationsTraceSHA256 = hash(string(files["04_proof/citations_trace.json"]))
+	review = paper.PCReviewEnvelope{}
+	run("editor", bindings, files, &review)
+	if review.Bindings != bindings || !novelty.VerifyV3(p, novelty.V3PCReview, review, review.Signature) {
+		t.Fatal("PC runner did not sign the proof citation binding")
+	}
+	for _, field := range []*string{&review.ReportSHA256, &review.StructuredOutputSHA256, &review.Bindings.CitationsTraceSHA256} {
 		saved := *field
 		*field = hash("changed")
 		if novelty.VerifyV3(p, novelty.V3PCReview, review, review.Signature) {
 			t.Fatal("unsigned digest")
 		}
 		*field = saved
+	}
+}
+
+func TestTrustProofInstallAndOfflineIndex(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	fixtureRunner(t, home)
+	trust := filepath.Join(home, "trust")
+	args := trustArgs(trust, filepath.Join(home, "templates"))
+	keys := checkTrust(t, trust, runTrust(t, 0, args...))
+	if _, err := os.Stat(filepath.Join(trust, "mathlib-index")); !os.IsNotExist(err) {
+		t.Fatal("index created without pinned Mathlib")
+	}
+	lean := filepath.Join(home, "verification/lean")
+	elan := filepath.Join(home, ".elan")
+	t.Setenv("ELAN_HOME", elan)
+	rev := strings.Repeat("a", 40)
+	for path, body := range map[string]string{
+		filepath.Join(lean, "lake-manifest.json"):                                    `{"packages":[{"name":"mathlib","rev":"` + rev + `"}]}`,
+		filepath.Join(lean, "lean-toolchain"):                                        "test/lean:v1\n",
+		filepath.Join(elan, "toolchains/test--lean---v1/src/lean/Init/Prelude.lean"): "def identity (n : Nat) : Nat := n\n",
+		filepath.Join(lean, ".lake/packages/mathlib/.git/HEAD"):                      rev + "\n",
+		filepath.Join(lean, ".lake/packages/mathlib/Mathlib/Example.lean"):           "def sample (xs : List Nat) : Nat := 0\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args = append(args, "--lean-root", lean)
+	preserved := checkTrust(t, trust, runTrust(t, 0, args...))
+	for name, key := range keys {
+		if preserved[name] != key {
+			t.Fatal("rotated", name)
+		}
+	}
+	hits, err := proof.LoogleLocal(t.Context(), trust, lean, "List Nat → Nat", 10)
+	if err != nil || len(hits) == 0 {
+		t.Fatal("offline index unusable", err)
+	}
+	for _, name := range []string{proofRunnerFile, lspRunnerFile} {
+		path := filepath.Join(trust, "runners", name)
+		trustMode(t, path, 0600)
+		if trustRead(t, path) != trustRead(t, filepath.Join("scripts", name)) {
+			t.Fatal("wrong runner snapshot", name)
+		}
+	}
+	shims, err := filepath.Glob(filepath.Join(trust, "runners", "proof-*"))
+	if err != nil || len(shims) != 8 {
+		t.Fatal("wrong proof runner inventory", err)
+	}
+	for _, family := range []string{"google", "openai"} {
+		for _, role := range []string{"strategist", "formalizer", "simplify-finder", "simplify-editor"} {
+			name := filepath.Join(trust, "runners", "proof-"+role+"-"+family)
+			trustMode(t, name, 0700)
+			body := trustRead(t, name)
+			if !strings.Contains(body, proofRunnerFile) || !strings.Contains(body, "'--role' '"+role+"'") || !strings.Contains(body, "'--family' '"+family+"'") {
+				t.Fatal("wrong proof route", name)
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(lean, ".lake/packages/mathlib/.git/HEAD"), []byte(strings.Repeat("e", 40)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runTrust(t, 2, args...)
+}
+
+func TestInstalledSimplifyRunner(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	fixtureRunner(t, home)
+	dir, bin := filepath.Join(home, "trust"), filepath.Join(home, "core")
+	const core = `#!/usr/bin/python3 -B
+import json,os,pathlib,re,socket,sys
+home=pathlib.Path(os.environ['HOME'])
+cmd=sys.argv[1]
+if cmd=='Autoresearcher':
+    evidence=pathlib.Path(sys.argv[sys.argv.index('--cwd')+1])
+    role=json.loads((evidence/'input.json').read_bytes())['role']
+    (home/'role').write_text(role)
+    sock=next(a for a in sys.argv if a.endswith('/ar-tools.sock') and a!='/run/ar-tools.sock')
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(sock)
+        client.sendall(b'{"tool":"not_allowed","arguments":{}}\n')
+        if json.loads(client.recv(4096))['error']!='tool_not_allowed': sys.exit(1)
+    if role=='simplify-finder':
+        if '--bind-fd' in sys.argv or not (evidence/'Solution/Main.lean').exists(): sys.exit(1)
+    else:
+        rw=pathlib.Path(next(a for a in sys.argv if a.endswith('/.simplify_work/Solution')))
+        if not (evidence/'findings.json').exists(): sys.exit(1)
+        (rw/'Main.lean').write_text('theorem x : True := trivial\n')
+elif cmd=='keep': print('{"keep":false}')
+elif cmd=='wait': print('{"ended":true,"status":"idle","reason":"status"}')
+elif cmd=='send':
+    (home/'nonce').write_text(re.search(r'nonce=([a-f0-9]{32})',sys.argv[-1]).group(1))
+    print('{"started":true,"wait":{"ended":true,"status":"done","reason":"status"}}')
+elif cmd=='read':
+    nonce=(home/'nonce').read_text()
+    data={'findings_applied':['p1']} if (home/'role').read_text()=='simplify-editor' else {'schema_version':'ar.simplify_findings.v1','findings':[]}
+    payload=json.dumps(dict(structured_json=data,summary_md='Checked.'))
+    print(json.dumps(dict(complete=True,text=f'BEGIN-{nonce}\n{payload}\nEND-{nonce}')))
+elif cmd not in ('kill','rm'): sys.exit(1)
+`
+	mustOK := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustOK(os.WriteFile(bin, []byte(core), 0700))
+	runTrust(t, 0, "trust-init", "--dir", dir, "--hc-space-bin", bin, "--hc-bin", bin, "--bwrap-bin", "/bin/false")
+	budget, err := proof.NewBudgetAtDir(t.TempDir())
+	mustOK(err)
+	defer budget.Close()
+	opts := proof.SimplifyOptions{RunDir: t.TempDir(), TrustDir: dir}
+	work := filepath.Join(opts.RunDir, "04_proof/.simplify_work")
+	mustOK(os.MkdirAll(work, 0700))
+	run := installedSimplifyRunner(opts, budget)
+	turn := proof.SimplifyTurn{ControllerTabID: "simplify-finder-fixture", RunID: "proof-test", Role: "simplify-finder", Family: "google", Pass: 1, TargetDecl: "x", EvidenceFiles: map[string][]byte{"Challenge.lean": []byte("def x : Prop := True\n"), "Solution/Main.lean": []byte("theorem x : True := by trivial\n")}}
+	data, err := run(t.Context(), turn)
+	mustOK(err)
+	mustOK(proof.Decode(data, &proof.SimplifyFindings{}))
+	turn.Role, turn.Family, turn.ControllerTabID = "simplify-editor", "openai", "simplify-editor-fixture"
+	turn.RWDir = filepath.Join(work, "pass1/Solution")
+	mustOK(os.MkdirAll(turn.RWDir, 0700))
+	file := filepath.Join(turn.RWDir, "Main.lean")
+	mustOK(os.WriteFile(file, turn.EvidenceFiles["Solution/Main.lean"], 0600))
+	delete(turn.EvidenceFiles, "Solution/Main.lean")
+	turn.Solution, err = proof.PinDir(turn.RWDir)
+	mustOK(err)
+	defer turn.Solution.Close()
+	data, err = run(t.Context(), turn)
+	mustOK(err)
+	mustOK(turn.Solution.Verify())
+	if string(data) != `{"findings_applied":["p1"]}` || trustRead(t, file) != "theorem x : True := trivial\n" {
+		t.Fatal("editor response or pinned tree not harvested")
 	}
 }
 

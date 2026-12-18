@@ -82,8 +82,11 @@ func TestArchiveIsNotAdmission(t *testing.T) {
 	original := load(t, r.Path(auditPath))
 	testkeys.Write(t, r.Path(auditPath), forged)
 	runCheck(t, r, 7, 2, "")
+	runCheck(t, r, 5, 4, valid) // stale historical receipt commitment
+	attestFixture(t, r)
 	runCheck(t, r, 5, 0, valid)
 	r.Put(t, auditPath, original)
+	attestFixture(t, r)
 	runCheck(t, r, 7, 0, valid)
 	runCheck(t, r, 3, 2, archive(t, r, "other"))
 	env.Signature[0] ^= 1
@@ -192,6 +195,17 @@ func TestGuardEvidence(t *testing.T) {
 	}
 	m.Status = exhausted
 	testkeys.Write(t, r.Path(metaPath), m)
+	if stage.proof() == nil {
+		t.Fatal("changed a signed proved run to exhausted")
+	}
+	// Exercise the existing controller's stopped-run contract on a fresh,
+	// independent run, not by overwriting a signed verified generation.
+	r = sample(t)
+	must(t, os.Mkdir(r.Path(proofDir), 0700))
+	m = RunMeta{Status: exhausted, ProverFamily: r.P.ProverFamily, WavesUsed: 1}
+	testkeys.Write(t, r.Path(guardPath), GuardState{WavesCompleted: 1})
+	testkeys.Write(t, r.Path(metaPath), m)
+	stage = checkedProof(t, r)
 	must(t, stage.proof())
 	if stage.audit() == nil {
 		t.Fatal("exhausted proof passed stage 5")

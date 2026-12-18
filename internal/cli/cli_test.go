@@ -48,6 +48,28 @@ func TestVersionAndHelp(t *testing.T) {
 	}
 }
 
+func TestProofCommandDispatch(t *testing.T) {
+	for command, flag := range map[string]string{
+		"sublemma-falsify": "-input", "loogle-local": "-query", "midproof-lookup": "-strategist-token-file",
+		"proof-simplify": "-verify-timeout", "proof-import": "-source-run-dir",
+	} {
+		var text bytes.Buffer
+		Run(t.Context(), []string{command, "--help"}, &text, &text)
+		if !strings.Contains(UsageText(), "  "+command+" ") || !strings.Contains(text.String(), "Usage of "+command+":") || !strings.Contains(text.String(), flag) {
+			t.Fatalf("missing dispatch or help for %s: %s", command, text.String())
+		}
+		if code := Run(t.Context(), []string{command, "--unknown-option"}, io.Discard, io.Discard); code != 2 {
+			t.Fatalf("%s accepted unknown flags", command)
+		}
+	}
+	for _, override := range []string{"--prover-family", "--contributing-families", "--archive-manifest", "--worker-cmd"} {
+		var text bytes.Buffer
+		if code := Run(t.Context(), []string{"proof-import", override, "google"}, &text, &text); code != 2 || !strings.Contains(text.String(), "flag provided but not defined") {
+			t.Fatalf("proof-import exposes %s: %s", override, text.String())
+		}
+	}
+}
+
 func TestScrubEnvAllowlistRemovesARV6Python(t *testing.T) {
 	origEnv := os.Environ()
 	t.Cleanup(func() {

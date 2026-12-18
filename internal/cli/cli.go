@@ -59,6 +59,11 @@ Subcommands:
   admit          Evaluate intake, novelty and signed falsification for proof admission
   trust-init     Provision external signing keys, policy and Herdr review runners
   proof-run      Launch a live admitted proof with active wall, wave and stall limits
+  proof-import   Authenticate and reverify a proof for a fresh admitted run
+  proof-simplify Polish an authoritative verified proof once before drafting
+  sublemma-falsify Screen a Lean sublemma in the offline solver sandbox
+  loogle-local   Build or query the pinned offline Mathlib type index
+  midproof-lookup Retrieve bounded references during an active Strategist turn
   paper-run      Draft, check and sequentially referee a verified proof (internal only)
   paper-override-sign Sign one eligible owner exception for a pending paper decision
   proof-profile  Inspect the verified Lean declaration and tactic inventory
@@ -116,6 +121,11 @@ var subcommands = map[string]commandHandler{
 	"admit":               cmdAdmit,
 	"trust-init":          cmdTrustInit,
 	"proof-run":           cmdProofRun,
+	"proof-import":        cmdProofImport,
+	"proof-simplify":      cmdProofSimplify,
+	"sublemma-falsify":    cmdSublemmaFalsify,
+	"loogle-local":        cmdLoogleLocal,
+	"midproof-lookup":     cmdMidproofLookup,
 	"paper-run":           cmdPaperRun,
 	"paper-override-sign": cmdPaperOverrideSign,
 	"proof-profile":       paperDiagnostic("proof-profile"),

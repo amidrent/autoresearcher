@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -60,7 +61,7 @@ func expectStop(t *testing.T, r *runfixture.Run, meta RunMeta, err error) GuardS
 	if r.P.Mode == admission.Moonshot {
 		want = barrier
 	}
-	if !errors.Is(err, ErrGuardStop) || meta.Status != want || meta != artifact[RunMeta](t, r, metaPath) {
+	if !errors.Is(err, ErrGuardStop) || meta.Status != want || !reflect.DeepEqual(meta, artifact[RunMeta](t, r, metaPath)) {
 		t.Fatalf("incorrect guard result: %+v, %v", meta, err)
 	}
 	dead(t, r)

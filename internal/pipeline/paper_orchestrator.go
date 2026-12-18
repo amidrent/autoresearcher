@@ -18,6 +18,7 @@ import (
 	"autoresearcher/internal/explorer"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
+	"autoresearcher/internal/proof"
 	"autoresearcher/internal/tablecheck"
 )
 
@@ -111,33 +112,49 @@ func openPaper(ctx context.Context, opts PaperOptions, create bool) (*paperFacto
 		}
 	}
 	p := &paperFactory{ctx: ctx, opts: opts}
-	if err := p.check(5); err != nil {
-		return nil, nil, err
-	}
 	root, err := openDir(opts.RunDir)
 	if err != nil {
 		return nil, nil, err
+	}
+	// Don't create even a lock file in an inadmissible pre-v4 run.
+	// A live v4 generation already owns the permanent lock.
+	if !present(root, proofDir+"/.run_mutation.lock") {
+		if err := p.check(5); err != nil {
+			root.Close()
+			return nil, nil, fmt.Errorf("stage 5 preflight: %w", err)
+		}
+	}
+	lease, err := proof.AcquireRunMutationShared(root.Name())
+	if err != nil {
+		root.Close()
+		return nil, nil, fmt.Errorf("stage 5 proof lease: %w", err)
+	}
+	// Hold through Stage 6 creation and all retries, including owner signing.
+	release := func() { lease.Close(); root.Close() }
+	if err := p.check(5); err != nil {
+		release()
+		return nil, nil, fmt.Errorf("stage 5 preflight: %w", err)
 	}
 	r := &run{root: root, policyPath: opts.PolicyPath}
 	p.pcHistory = &pcHistory{run: r, sessions: map[string]bool{}}
 	p.opts.RunDir = root.Name()
 	if err := p.initialize(); err != nil {
-		root.Close()
+		release()
 		return nil, nil, err
 	}
 	// Only paper-run may create Stage 6. Signing locks an existing directory.
 	if create {
 		if err := paperMkdir(root, "06_paper"); err != nil {
-			root.Close()
+			release()
 			return nil, nil, err
 		}
 	}
 	unlock, err := lockPaper(root)
 	if err != nil {
-		root.Close()
+		release()
 		return nil, nil, err
 	}
-	close := func() { unlock(); root.Close() }
+	close := func() { unlock(); release() }
 	if p.opts.VenueProfile == "" {
 		p.opts.VenueProfile = "math-optimization"
 		if present(root, modePath) {
@@ -172,6 +189,16 @@ func (p *paperFactory) initialize() error {
 		if err := check(); err != nil {
 			return err
 		}
+	}
+	available := 0
+	contributors := p.contributingFamilies()
+	for family := range p.policy.RedTeamPubs {
+		if !slices.Contains(contributors, family) {
+			available++
+		}
+	}
+	if available < 2 {
+		return errors.New("PC family independence requires two trusted non-contributing families")
 	}
 	sources, err := document(p.root, admission.ExtractsPath, maxSource)
 	if err != nil {
@@ -392,7 +419,8 @@ func (p *paperFactory) runMechanics(figures []paper.FigureInput) (paper.Mechanic
 		return paper.MechanicalResult{}, err
 	}
 	return paper.RunMechanicalChecks(p.ctx, p.root, paper.MechanicalOptions{RunID: p.problem.RunID, Round: p.round, Attempt: p.attempt,
-		VenueProfile: p.opts.VenueProfile, FigureInputs: figures, TableChecks: paperTables(tex), SweepPub: p.policy.SweepPub, Bib: p.bib, Tools: p.tools})
+		VenueProfile: p.opts.VenueProfile, FigureInputs: figures, TableChecks: paperTables(tex), SweepPub: p.policy.SweepPub, Bib: p.bib, Tools: p.tools,
+		CitationsTraceSHA256: p.bindingsV2.CitationsTraceSHA256})
 }
 
 func (p *paperFactory) mechanical(count, steps int) (*sealedPaper, error) {

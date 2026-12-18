@@ -1,0 +1,297 @@
+"""Offline transport contract: no real credentials, Pi processes or Herdr tabs."""
+
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import socket
+import stat
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+
+RUN = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/ar-proof-runner.py"))
+GLOBALS = RUN["main"].__globals__
+
+
+def config(root, role="formalizer", family="openai"):
+    return SimpleNamespace(role=role, family=family, model=RUN["MODELS"][family], trust_dir=str(root / "trust"),
+                           hc_bin="/bin/hc", hc_space_bin="/bin/hc-space", bwrap_bin="/bin/bwrap")
+
+
+def wire(root, args):
+    rw = {"formalizer": "04_proof/.branches/b01/Solution", "simplify-editor": "04_proof/.simplify_work/Solution"}
+    return dict(schema_version="ar.proof_runner_req.v1", controller_tab_id="proof-turn-1", run_id="demo",
+                role=args.role, family=args.family, model=args.model, task="Inspect the goal.",
+                evidence_files={"Challenge.lean": base64.b64encode(b"def goal : Prop := True").decode()},
+                rw_dir=str(root / rw[args.role]) if args.role in rw else "",
+                tool_socket=str(root / "tools/ar-tools.sock") if args.role != "strategist" else "", timeout_sec=60)
+
+
+def stage(root, args):
+    return RUN["request"](json.dumps(wire(root, args)).encode(), args)
+
+
+@pytest.fixture
+def turn(tmp_path):
+    args = config(tmp_path)
+    req = stage(tmp_path, args)
+    rw = Path(req["rw_dir"])
+    rw.mkdir(parents=True, mode=0o700)
+    (rw / "Main.lean").write_text("theorem goal : True := by trivial\n")
+    sock = Path(req["tool_socket"])
+    sock.parent.mkdir(mode=0o700)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(sock))
+        os.chmod(sock, 0o600)
+        yield args, req, rw, sock
+
+
+@pytest.mark.parametrize("role", sorted(RUN["RO"] | RUN["RW"]))
+@pytest.mark.parametrize("family", ["google", "openai"])
+def test_namespace_and_role_tools(tmp_path, role, family):
+    args = config(tmp_path, role, family)
+    req = stage(tmp_path, args)
+    home, evidence, out = (tmp_path / name for name in ("owner", "evidence", "out"))
+    mounts = {"solution": None} if req["rw_dir"] else {}
+    if req["tool_socket"]:
+        mounts["socket"] = None
+    cmd = RUN["sandbox"](args, home, evidence, out, [], mounts)
+    assert cmd[0] == args.bwrap_bin and "--unshare-net" not in cmd and "--unshare-all" not in cmd
+    for flag in ("--unshare-pid", "--die-with-parent", "--clearenv", "--disable-userns", "--no-mcp", "--no-extensions", "--no-context-files"):
+        assert flag in cmd
+    assert cmd[cmd.index("--model") + 1] == args.model
+    assert cmd[cmd.index("--provider") + 1] == ("openai" if family == "openai" else "google-ai-ultra")
+    mounts = [cmd[i:i+3] for i, name in enumerate(cmd) if name.startswith(("--bind", "--ro-bind"))]
+    assert ["--ro-bind", str(evidence), str(evidence)] in mounts
+    assert [m for m in mounts if m[0] == "--bind"] == [["--bind", str(out), "/out"]]
+    assert not any(m[1] in (str(home), str(tmp_path), args.trust_dir, req["rw_dir"]) for m in mounts)
+    for private in (str(home), str(Path(args.trust_dir) / "keys")):
+        assert any(cmd[i:i+2] == ["--tmpfs", private] for i in range(len(cmd)))
+    for secret in ("credentials.env", "observer.token", "04_proof/.strategist_token"):
+        assert any(m[:2] == ["--ro-bind", "/dev/null"] and m[2].endswith(secret) for m in mounts)
+    tools = cmd[cmd.index("--tools") + 1].split(",")
+    assert "bash" not in tools
+    if role in RUN["RO"]:
+        assert "--bind-fd" not in cmd and not set(tools) & {"write", "edit"}
+    else:
+        assert ["--bind-fd", "@solution", str(evidence / "Solution")] in mounts
+        assert set(tools) >= {"read", "write", "edit"}
+    assert (["--ro-bind-fd", "@socket", "/run/ar-tools.sock"] in mounts) == (role != "strategist")
+    assert ("--extension" in cmd) == (role != "strategist")
+
+
+@pytest.mark.parametrize("key,value", [
+    ("extra", 1), ("schema_version", "ar.proof_runner_req.v2"), ("controller_tab_id", "--help"),
+    ("controller_tab_id", "x/y"), ("controller_tab_id", ""), ("run_id", "x\n"), ("family", "google"),
+    ("role", "strategist"), ("model", "unknown"), ("timeout_sec", 0), ("timeout_sec", True),
+    ("rw_dir", ""), ("rw_dir", "/tmp/04_proof/Solution"), ("rw_dir", "/tmp/04_proof/.branches/b00/Solution"),
+    ("rw_dir", "/tmp/../04_proof/.branches/b01/Solution"), ("tool_socket", ""), ("tool_socket", "/tmp/other.sock"),
+    ("evidence_files", {"Challenge.lean": "bad"}), ("evidence_files", {"04_proof/.strategist_token": "eA=="}),
+    ("evidence_files", {"Solution/Main.lean": "eA=="}), ("evidence_files", {"../Challenge.lean": "eA=="}),
+    ("evidence_files", {"credentials.env": "eA=="}), ("evidence_files", {"keys/owner.ed25519": "eA=="}),
+])
+def test_closed_request(tmp_path, key, value):
+    args = config(tmp_path)
+    raw = wire(tmp_path, args)
+    raw[key] = value
+    with pytest.raises(ValueError):
+        RUN["request"](json.dumps(raw).encode(), args)
+
+
+@pytest.mark.parametrize("role", ["strategist", "simplify-finder"])
+def test_no_readonly_write_request(tmp_path, role):
+    args = config(tmp_path, role)
+    req = wire(tmp_path, args)
+    req["rw_dir"] = str(tmp_path / "04_proof/.simplify_work/Solution")
+    with pytest.raises(ValueError):
+        RUN["request"](json.dumps(req).encode(), args)
+
+
+def test_pc_citation_trace_requires_exact_binding():
+    pc = RUN["PC"]
+    files = {pc["TRACE"]: b"trace"}
+    bindings = {"citations_trace_sha256": pc["digest"](b"trace")}
+    pc["check_evidence"]("drafter", bindings, files)
+    for role in ("formalist", "editor", "a_star", "drafter"):
+        for pin, evidence in (({}, files), (bindings, {}), (bindings, {pc["TRACE"]: b"different"})):
+            with pytest.raises(ValueError):
+                pc["check_evidence"](role, pin, evidence)
+
+
+def test_duplicate_and_limits(tmp_path, monkeypatch):
+    args = config(tmp_path)
+    req = wire(tmp_path, args)
+    raw = json.dumps(req).encode()
+    with pytest.raises(ValueError):
+        RUN["request"](b'{"role":"formalizer",' + raw[1:], args)
+    assert RUN["INPUT_LIMIT"] == 64 << 20 and RUN["OUTPUT_LIMIT"] == 16 << 20
+    monkeypatch.setitem(GLOBALS, "INPUT_LIMIT", len(raw))
+    RUN["request"](raw, args)
+    with pytest.raises(ValueError):
+        RUN["request"](raw+b" ", args)
+    monkeypatch.setitem(GLOBALS, "OUTPUT_LIMIT", 1024)
+    with pytest.raises(ValueError):
+        RUN["response"](args, req, 0, "ok", ({}, "x"*1024, []))
+
+
+@pytest.mark.parametrize("damage", ["ancestor", "solution", "file", "hardlink", "socket", "socket-parent", "socket-link", "fifo", "extra"])
+def test_aliases_denied_at_bind_and_harvest(turn, tmp_path, damage):
+    _, req, rw, sock = turn
+    with RUN["pins"](str(rw), str(sock)) as pins:
+        RUN["verify_pins"](req, pins)
+        before = RUN["snapshot"](pins)
+        assert set(before) == {"Solution/Main.lean"}
+        if damage == "ancestor":
+            rw.parent.rename(tmp_path / "old")
+            rw.parent.symlink_to(tmp_path / "old")
+        elif damage == "solution":
+            rw.rename(tmp_path / "old")
+            rw.mkdir(mode=0o700)
+        elif damage == "file":
+            (rw / "Alias.lean").symlink_to("Main.lean")
+        elif damage == "hardlink":
+            os.link(rw / "Main.lean", tmp_path / "outside")
+        elif damage == "socket":
+            sock.unlink()
+            sock.write_bytes(b"not a socket")
+        elif damage == "socket-parent":
+            sock.parent.rename(tmp_path / "old")
+            sock.parent.mkdir(mode=0o700)
+            (tmp_path / "old" / sock.name).rename(sock)
+        elif damage == "socket-link":
+            os.link(sock, tmp_path / "outside")
+        elif damage == "fifo":
+            os.mkfifo(rw / "Bad.lean")
+        else:
+            (rw / "file.txt").write_text("not Lean")
+        with pytest.raises((ValueError, OSError)):
+            RUN["verify_pins"](req, pins)
+            RUN["snapshot"](pins)
+        with pytest.raises((ValueError, OSError)):
+            # The tab-side re-open must reject even an otherwise identical
+            # replacement, independently of the parent-side identity check.
+            with RUN["pins"](str(rw), str(sock)) as current:
+                RUN["verify_pins"](req, pins)
+                RUN["snapshot"](current)
+
+
+def test_tab_reopens_pinned_fds_and_rejects_swap(turn, tmp_path, monkeypatch):
+    _, _, rw, sock = turn
+    seen = []
+    def execv(program, argv):
+        seen.append(program)
+        for flag, path in (("--bind-fd", rw), ("--ro-bind-fd", sock)):
+            fd = int(argv[argv.index(flag)+1])
+            assert os.get_inheritable(fd) and os.path.samestat(os.fstat(fd), path.stat())
+    monkeypatch.setattr(os, "execv", execv)
+    with RUN["pins"](str(rw), str(sock)) as mounts:
+        ids = RUN["canonical"](RUN["identities"](mounts)).decode()
+        inventory = RUN["PC"]["digest"](RUN["canonical"](RUN["snapshot"](mounts)))
+        monkeypatch.setattr(sys, "argv", ["-c", "script", str(rw), str(sock), ids, inventory, "/bin/bwrap",
+                                          "--bind-fd", "@solution", "Solution", "--ro-bind-fd", "@socket", "/run/ar-tools.sock"])
+        RUN["exec_pinned"]()
+        rw.rename(tmp_path / "old")
+        rw.mkdir(mode=0o700)
+        (rw / "Main.lean").write_bytes((tmp_path / "old/Main.lean").read_bytes())
+        with pytest.raises(ValueError):
+            RUN["exec_pinned"]()
+    assert seen == ["/bin/bwrap"]
+
+
+def test_harvest_rejects_owner_change(turn, monkeypatch):
+    _, req, rw, sock = turn
+    with RUN["pins"](str(rw), str(sock)) as mounts:
+        uid = os.geteuid()
+        monkeypatch.setattr(os, "geteuid", lambda: uid+1)
+        with pytest.raises(ValueError):
+            RUN["verify_pins"](req, mounts)
+        with pytest.raises(ValueError):
+            RUN["snapshot"](mounts)
+
+
+@pytest.mark.parametrize("failure,code", [("", 0), ("launch", 2), ("timeout", 3), ("incomplete", 2),
+                                           ("bad-json", 2), ("swap", 2), ("alias", 2), ("echo", 2)])
+def test_closed_response_cleanup_and_no_echo(turn, tmp_path, monkeypatch, failure, code):
+    args, req, rw, sock = turn
+    home = tmp_path / "owner"
+    home.mkdir(mode=0o700)
+    auth = home / ".pi/agent/auth.json"
+    auth.parent.mkdir(parents=True)
+    auth.write_text(json.dumps({"openai":{"access":"fixture-access-value"}, "other":{"access":"excluded"}}))
+    auth.chmod(0o600)
+    trace = []
+    nonce = ""
+    def fake_call(argv):
+        nonlocal nonce
+        if argv[0] == args.hc_space_bin:
+            trace.append("launch")
+            assert argv[1] == "Autoresearcher" and argv[argv.index("--name")+1] == req["controller_tab_id"]
+            assert "--raw" in argv and "--bind-fd" in argv and "--ro-bind-fd" in argv
+            assert str(auth) not in [argv[i+1] for i, v in enumerate(argv) if v in ("--bind", "--ro-bind")]
+            out = Path(argv[argv.index("--bind")+1])
+            assert stat.S_IMODE((out / "auth.json").stat().st_mode) == 0o600
+            assert set(json.loads((out / "auth.json").read_text())) == {"openai"}
+            if failure == "launch":
+                raise ValueError
+            return b""
+        action = argv[1]
+        trace.append(action)
+        assert req["controller_tab_id"] in argv
+        if action == "keep":
+            return b'{"keep":false}'
+        if action == "wait":
+            if failure == "timeout":
+                return b'{"reason":"timeout"}'
+            return b'{"ended":true,"status":"idle","reason":"status"}'
+        if action == "send":
+            nonce = re.search(r"nonce=([a-f0-9]{32})", argv[-1]).group(1)
+            return b'{"started":true,"wait":{"status":"done","ended":true,"reason":"status"}}'
+        assert action == "read"
+        obj = {"structured_json":{"done":True},"summary_md":"checked"}
+        if failure == "bad-json":
+            obj["controller_tab_id"] = "forged"
+        return json.dumps({"complete": failure != "incomplete", "text":f"BEGIN-{nonce}\n{json.dumps(obj)}\nEND-{nonce}"}).encode()
+    def cleanup(hc, tab):
+        assert hc == args.hc_bin and tab == req["controller_tab_id"]
+        trace.append("cleanup")
+        # Writer settlement may still change a file. Only the retired
+        # generation may be inspected or reported to the controller.
+        if failure == "swap":
+            rw.rename(tmp_path / "old")
+            rw.mkdir(mode=0o700)
+        elif failure == "alias":
+            os.link(rw / "Main.lean", tmp_path / "outside")
+        else:
+            (rw / "Main.lean").write_text("fixture-access-value" if failure == "echo" else "theorem x : True := trivial\n")
+    monkeypatch.setitem(GLOBALS, "call", fake_call)
+    monkeypatch.setitem(GLOBALS, "configuration", lambda: args)
+    monkeypatch.setitem(RUN["TRANSPORT"], "cleanup", cleanup)
+    monkeypatch.setattr(RUN["pwd"], "getpwuid", lambda _: SimpleNamespace(pw_dir=str(home)))
+    monkeypatch.setattr(RUN["signal"], "signal", lambda *_: None)
+    monkeypatch.setattr(RUN["signal"], "setitimer", lambda *_: None)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(wire(tmp_path,args)).encode())))
+    stdout = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=stdout))
+    old = os.umask(0o077)
+    try:
+        result = RUN["main"]()
+    finally:
+        os.umask(old)
+    assert result == code and trace[-1] == "cleanup" and trace.count("cleanup") == 1
+    data = stdout.getvalue()
+    assert b"fixture-access-value" not in data and b"excluded" not in data
+    reply = json.loads(data)
+    assert set(reply) == {"schema_version", "controller_tab_id", "role", "family", "model", "session_id", "status",
+                          "structured_json", "summary_md", "changed_files", "elapsed_ms"}
+    assert reply["schema_version"] == "ar.proof_runner_resp.v1"
+    assert reply["session_id"] == reply["controller_tab_id"] == req["controller_tab_id"]
+    assert reply["status"] == {0:"ok", 2:"error", 3:"timeout"}[code]
+    assert reply["changed_files"] == ([] if code else ["Solution/Main.lean"])
+    assert reply["structured_json"] == ({} if code else {"done":True})

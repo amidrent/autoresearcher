@@ -50,7 +50,7 @@ type RefereeAudit struct {
 }
 
 func (r *run) independentV1(v Review, family string, report []byte) bool {
-	return family != "" && family != r.problem.ProverFamily && r.policy.ModelToFamily(v.Model) == family &&
+	return family != "" && !slices.Contains(r.contributingFamilies(), family) && r.policy.ModelToFamily(v.Model) == family &&
 		strings.TrimSpace(v.SessionID) != "" && v.SessionID == strings.TrimSpace(v.SessionID) &&
 		v.Bindings == r.bindings && v.ReportSHA256 == digest(report)
 }
@@ -70,7 +70,7 @@ func (r *run) referee() error {
 	if err != nil || formal.Verdict != "APPROVE" || !singleVerdict(text, formal.Verdict) || !r.independentV1(formal.Review, formal.FormalistFamily, text) {
 		return errors.New("invalid formalist approval")
 	}
-	if err := r.siam(formal.SessionID); err != nil {
+	if err := r.siam(formal.SessionID, formal.FormalistFamily); err != nil {
 		return err
 	}
 	defense, err := document(r.root, defensePath, maxDocument)
@@ -80,13 +80,13 @@ func (r *run) referee() error {
 	return nil
 }
 
-func (r *run) siam(formalSession string) error {
+func (r *run) siam(formalSession, formalFamily string) error {
 	var siam RefereeAudit
 	if err := decode(r.root, refereePath, &siam); err != nil {
 		return err
 	}
 	text, err := document(r.root, refereeReport, maxDocument)
-	if err != nil || siam.SessionID == formalSession || !r.independentV1(siam.Review, siam.RefereeFamily, text) {
+	if err != nil || siam.SessionID == formalSession || siam.RefereeFamily == formalFamily || !r.independentV1(siam.Review, siam.RefereeFamily, text) {
 		return errors.New("invalid independent SIAM review")
 	}
 	if !siam.approves(text) {
@@ -180,7 +180,7 @@ func (r *run) readReview(s *sealedPaper, c int, formalist string, sessions map[s
 	if err != nil {
 		return nil, err
 	}
-	excluded := []string{r.problem.ProverFamily}
+	excluded := r.contributingFamilies()
 	if c == 2 {
 		excluded = append(excluded, formalist)
 	}
@@ -737,6 +737,13 @@ func (v *pcReview) checkCitations(s *sealedPaper, a paper.StatementAudit) error 
 	if err != nil {
 		return err
 	}
+	if pin := s.bindings.CitationsTraceSHA256; pin != "" && digest(s.trace) != pin {
+		return errors.New("missing or changed winning citation trace")
+	}
+	mentionOnly, err := paper.CheckWinningCitations(s.trace, s.refs, s.tex, s.bib)
+	if err != nil {
+		return err
+	}
 	sources := frozenSources(s.extracts)
 	for _, c := range a.CitationSemantics {
 		o, ok := pending[c.OccurrenceID]
@@ -751,7 +758,7 @@ func (v *pcReview) checkCitations(s *sealedPaper, a paper.StatementAudit) error 
 		switch c.CitationRole {
 		case "mathematical_claim":
 			b := entry.ExtractSourceBinding
-			if b.CanonicalID != entry.CanonicalID || !sources[b.CanonicalID].supports(b, c) {
+			if mentionOnly[c.BibKey] || b.CanonicalID != entry.CanonicalID || !sources[b.CanonicalID].supports(b, c) {
 				return errors.New("RC-01: bib_key-bound source, physical page or quote mismatch")
 			}
 		case "bibliographic_mention":

@@ -76,6 +76,91 @@ func setBuiltin(t *testing.T, root *os.Root, o *MechanicalOptions, producer stri
 	putTest(t, root, texFile, append([]byte("\\cite{one}\n"), tex...))
 }
 
+func c0Trace(t *testing.T, id string) []byte {
+	t.Helper()
+	return testWire(t, map[string]any{"schema_version": "ar.citations_trace.v1", "max_queries": 3, "entries": []any{
+		map[string]any{"used_in_winning_proof": true, "canonical_id": id, "disposition": "used_in_winning_proof"},
+		map[string]any{"used_in_winning_proof": false, "canonical_id": "doi:10.1234/unused", "disposition": "abandoned"},
+	}})
+}
+
+func TestWinningCitationsNonwaivable(t *testing.T) {
+	for _, tc := range []struct {
+		name, tex, id string
+		pass          bool
+	}{
+		{"literal", `\cite{one}`, "https://doi.org/10.1234/ONE", true},
+		{"uncited", "Not referenced.", "doi:10.1234/one", false},
+		{"comment", `% \cite{one}`, "10.1234/one", false},
+		{"nocite", `\nocite{one}`, "doi:10.1234/one", false},
+		{"escaped", `\\cite{one}`, "doi:10.1234/one", false},
+		{"other-work", `\cite{one}`, "doi:10.1234/missing", false},
+		{"broken-identifier", `\cite{one}`, "doi:invalid", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, o, _ := mechanicalFixture(t)
+			putTest(t, root, texFile, []byte(tc.tex))
+			trace := c0Trace(t, tc.id)
+			putTest(t, root, citationTraceFile, trace)
+			o.CitationsTraceSHA256 = sumBytes(trace)
+			result, err := RunMechanicalChecks(t.Context(), root, o)
+			if err != nil || result.CanSeal() != tc.pass {
+				t.Fatal(result.Attempt, err)
+			}
+			if !tc.pass && (result.Attempt.Status != C0NonwaivableFatal || len(result.Attempt.Findings) != 1 || result.Attempt.Findings[0].Code != C0BibInvalid || result.Attempt.Findings[0].Location != citationTraceFile) {
+				t.Fatal(result.Attempt)
+			}
+			if tc.pass {
+				putAttempt(t, root, result.Attempt)
+				putTest(t, root, citationTraceFile, append(trace, '\n'))
+				if _, _, err := SealBuildMeta(root, result, sumBytes(nil)); err == nil || !strings.Contains(err.Error(), citationTraceFile) {
+					t.Fatal("stale proof trace at seal", err)
+				}
+			}
+		})
+	}
+}
+
+func TestWinningCitationsCanonicalIdentifiers(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, identifier, fields string
+		pass                         bool
+	}{
+		{"arxiv", "arxiv:2501.12345v2", "arxiv:2501.12345v2", `url={https://arxiv.org/pdf/2501.12345v2.pdf}`, true},
+		{"different-version", "arxiv:2501.12345v1", "arxiv:2501.12345v2", `eprint={2501.12345v2}`, false},
+		{"url", "https://example.org/files/Alpha", "doi:10.1234/one", `url={https://example.org/files/Alpha}`, true},
+		{"case-sensitive-path", "https://example.org/files/Alpha", "doi:10.1234/one", `url={https://example.org/files/alpha}`, false},
+		{"hidden-in-note", "https://example.org/files/Alpha", "doi:10.1234/one", `note={https://example.org/files/Alpha}`, false},
+		{"lookup-not-in-bib", "doi:10.1234/one", "doi:10.1234/one", `note={A work}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs := []byte(`@comment{url={https://example.org/files/Alpha}} @article{A,title={Book},author={Doe},year=2025,` + tc.fields + `}`)
+			tex := []byte(`\cite{A}`)
+			occ, _ := ExtractCitations(string(tex))
+			bib := BibVerification{Entries: map[string]BibEntryResult{"A": {BibKey: "A", Verified: true, CanonicalID: tc.identifier}}, Occurrences: occ}
+			mentionOnly, err := CheckWinningCitations(c0Trace(t, tc.id), refs, tex, bib)
+			if (err == nil) != tc.pass || tc.pass && !mentionOnly["A"] {
+				t.Fatal("unfrozen source must be mention-only", err)
+			}
+		})
+	}
+}
+
+func TestWinningURLCannotBorrowFrozenDOI(t *testing.T) {
+	const id = "doi:10.1234/one"
+	const link = "https://example.org/other"
+	refs := []byte(`@article{A,title={Book},author={Doe},year=2025,doi={10.1234/one},url={` + link + `}}`)
+	tex := []byte(`\cite{A}`)
+	occ, _ := ExtractCitations(string(tex))
+	bib := BibVerification{Entries: map[string]BibEntryResult{"A": {BibKey: "A", Verified: true, CanonicalID: id, ExtractSourceBinding: ExtractSourceBinding{CanonicalID: id}}}, Occurrences: occ}
+	for traceID, restricted := range map[string]bool{id: false, link: true} {
+		got, err := CheckWinningCitations(c0Trace(t, traceID), refs, tex, bib)
+		if err != nil || got["A"] != restricted {
+			t.Fatal("wrong mention restriction", traceID, got, err)
+		}
+	}
+}
+
 func TestRC12PassBindsExactArtifacts(t *testing.T) {
 	root, o, f := mechanicalFixture(t)
 	setBuiltin(t, root, &o, "bsu-t1-noisy-adr")

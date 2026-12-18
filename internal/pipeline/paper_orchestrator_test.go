@@ -354,6 +354,7 @@ with tempfile.TemporaryDirectory() as d:
 }
 
 func TestPaperDualContinuation(t *testing.T) {
+	t.Parallel() // Each history owns an independent trust tree, run and tool transport.
 	h := newOfflinePaper(t, roundCase{mechanical: paper.C0ChkTeXWarn, fatal: "significance"})
 	requireMissing(t, h, "06_paper", "07_referee")
 	before := map[string]os.FileInfo{}
@@ -758,6 +759,7 @@ func TestPaperLockAndScope(t *testing.T) {
 }
 
 func TestPaperCrashRecovery(t *testing.T) {
+	t.Parallel()
 	// Stop once on either side of each append/commit. Each new controller
 	// starts without in-memory state and must not repurchase a signed review.
 	h := newOfflinePaper(t)
@@ -873,6 +875,7 @@ func TestPaperReconciliationAcrossSkippedContours(t *testing.T) {
 }
 
 func TestPaperTamperedDurableHistory(t *testing.T) {
+	t.Parallel()
 	h := newOfflinePaper(t, roundCase{revise: 1})
 	h.run(t, paper.ReadyForArXiv, 0)
 	trace := strings.Join(h.trace, " ")
@@ -891,6 +894,7 @@ func TestPaperTamperedDurableHistory(t *testing.T) {
 }
 
 func TestPaperOwnerSigningChecksEntirePrefix(t *testing.T) {
+	t.Parallel()
 	h := newOfflinePaper(t, roundCase{mechanical: paper.C0LaTeXOverfullMicro, fatal: "novelty"})
 	h.run(t, paperRejected, 3)
 	for _, name := range []string{auditPath, v3Prefix + "snapshot/claim_map.json", v3Prefix + "c0_attempt_3.json", v3Prefix + "checkpoint_01.json", decisionFile(1), decisionPath, v3Draft} {

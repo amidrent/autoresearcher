@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -157,7 +158,7 @@ func TestUncappedExitRejectedStub(t *testing.T) {
 		return verifier.Receipt{Status: "rejected", FailureCode: "STATEMENT_DRIFT"}, errors.New("missing target")
 	}
 	meta, err := c.execute(t.Context(), ProofOptions{PollInterval: time.Hour})
-	if err == nil || errors.Is(err, ErrGuardStop) || c.last.FailureCode != "STATEMENT_DRIFT" || meta != (RunMeta{}) {
+	if err == nil || errors.Is(err, ErrGuardStop) || c.last.FailureCode != "STATEMENT_DRIFT" || !reflect.DeepEqual(meta, RunMeta{}) {
 		t.Fatal("uncapped rejection misclassified", meta, err)
 	}
 	assertAbsent(t, f.Path(metaPath), f.Path(auditPath), f.Path(barrierPath))
@@ -173,7 +174,7 @@ func TestUncappedExitParentCanceledDuringVerification(t *testing.T) {
 		return verifier.Receipt{}, ctx.Err()
 	}
 	meta, err := c.execute(parent, ProofOptions{PollInterval: time.Hour})
-	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrGuardStop) || meta != (RunMeta{}) {
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrGuardStop) || !reflect.DeepEqual(meta, RunMeta{}) {
 		t.Fatal("uncapped cancellation misclassified", meta, err)
 	}
 	assertAbsent(t, f.Path(metaPath), f.Path(auditPath), f.Path(barrierPath))

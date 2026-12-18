@@ -41,11 +41,29 @@ func TestCanonicalDTOs(t *testing.T) {
 			}
 			for i := range typ.NumField() {
 				key := typ.Field(i).Tag.Get("json")
+				if typ == reflect.TypeOf(ReviewBindingsV2{}) && key == "citations_trace_sha256,omitzero" {
+					if _, ok := fields["citations_trace_sha256"]; ok {
+						t.Fatal("empty citation pin changed historical v2 signatures")
+					}
+					continue
+				}
 				if _, ok := fields[key]; !ok {
 					t.Errorf("absent or optional field %q", key)
 				}
 			}
 		})
+	}
+}
+
+func TestReviewCitationPin(t *testing.T) {
+	want := ReviewBindingsV2{CitationsTraceSHA256: sumBytes([]byte("trace"))}
+	raw, err := novelty.Canonical(want)
+	var got ReviewBindingsV2
+	if err != nil || !bytes.Contains(raw, []byte(`"citations_trace_sha256":"`+want.CitationsTraceSHA256+`"`)) || novelty.Decode(raw, &got) != nil || got != want {
+		t.Fatal("review did not bind the exact trace", err)
+	}
+	if novelty.Decode(bytes.Replace(raw, []byte(want.CitationsTraceSHA256), nil, 1), &ReviewBindingsV2{}) == nil {
+		t.Fatal("explicit empty trace pin accepted")
 	}
 }
 

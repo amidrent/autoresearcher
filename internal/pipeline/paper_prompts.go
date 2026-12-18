@@ -53,6 +53,9 @@ func (p *paperFactory) paperTask(c int, repair *paper.Contour0AttemptReceipt) (s
 	}
 	var task strings.Builder
 	fmt.Fprintln(&task, paperBrief, "\n"+venue)
+	if p.bindingsV2.CitationsTraceSHA256 != "" && c != routerRole {
+		fmt.Fprintln(&task, `Check 04_proof/citations_trace.json. Every used_in_winning_proof external DOI, arXiv ID or URL must appear in references.bib and have a literal \cite{key} in paper.tex. A bibliography entry alone is insufficient. Audit each as bibliographic_mention only unless that source and claim are frozen in 01_intake/source_extracts.md with the exact physical page and PDF SHA-256.`)
+	}
 	var data any
 	switch c {
 	case routerRole:
