@@ -1,21 +1,16 @@
-"""grh-lean-style 3-Stage Proof Compression with mandatory Zero-Drift re-verification.
+"""Bounded Lean exploration followed by one combined Zero-Drift verification.
 
-Stages:
-  1. Prune unused `have` / `let` local bindings and dead blank-line bloat.
-  2. Simplify redundant tactic blocks (`simp; simp`, `simp only []`, single-line `by` collapses).
-  3. Coalesce adjacent single-step `rw [...]` lines into compact tactic lists.
-
-Fail-closed guarantees:
-  - Rejects symlinks in Challenge or Solution trees and refuses overlapping or populated `--out`.
-  - Requires `--verifier-bin` to exist, run, exit 0, and emit a verified zero-drift receipt
-    (`status == "verified"`, `comparator_pass == True`, `leanchecker_pass == True`, `sorry_count == 0`).
-  - Records loc_before, loc_after, and compression_ratio into SQLite + JSONL telemetry.
+Single-file trials are hints only. Standalone compression publishes only the
+verified prefix. Stage 4.5 instead hands private snapshots to the Go controller,
+which owns the batch lease, verifier.Verify, anti-golf gate and publication.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -28,7 +23,15 @@ from collections.abc import Callable
 from typing import Any
 
 from engine.v6.path_guard import reject_symlink_chain
-from engine.v6.telemetry_db import log_event
+from engine.v6.sandbox import (
+    SandboxError,
+    SandboxSpec,
+    StaticForbiddenError,
+    assert_static_safe,
+    resolve_sandboxed_lean_context,
+    run_sandboxed_tool,
+    strip_lean_comments_and_strings,
+)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -79,12 +82,20 @@ def _stage2_simplify_tactics(src: str) -> str:
     """Collapse redundant simp steps and trivial two-line `:= by\\n  <single>` proofs."""
     out = re.sub(r"\bsimp\s*;\s*simp\b", "simp", src)
     out = re.sub(r"(?m)^\s*simp only \[\]\s*\n", "", out)
-    out = re.sub(
-        r":=\s*by\n([ \t]+)(exact [^\n]+|ring|omega|linarith|nlinarith|rfl|simp|norm_num)\n(?=\s*\n|\s*end\b|\s*/--|\s*(?:theorem|lemma|def)\b|\Z)",
-        r":= by \2\n",
+    def shorten(match: re.Match[str]) -> str:
+        prefix, tactic = match.groups()
+        if ";" in tactic or "--" in tactic:
+            return match[0]
+        proof = tactic[6:] if tactic.startswith("exact ") else "by " + tactic
+        line = prefix + ":= " + proof
+        return line + "\n" if len(line) <= 120 else match[0]
+
+    return re.sub(
+        r"(?m)^([^\n]*):=[ \t]*by\n[ \t]+(exact [^\n]+|ring|omega|linarith|nlinarith|rfl|simp|norm_num)\n"
+        r"(?=\s*\n|\s*end\b|\s*/--|\s*(?:theorem|lemma|def)\b|\Z)",
+        shorten,
         out,
     )
-    return out
 
 
 def _stage3_coalesce_rewrites(src: str) -> str:
@@ -98,18 +109,189 @@ def _stage3_coalesce_rewrites(src: str) -> str:
             indent = m1.group(1)
             m2 = re.match(rf"^{re.escape(indent)}rw \[([^\[\]\n]+)\]\s*$", lines[i + 1])
             if m2:
-                out.append(f"{indent}rw [{m1.group(2).strip()}, {m2.group(1).strip()}]")
-                i += 2
-                continue
+                combined = f"{indent}rw [{m1.group(2).strip()}, {m2.group(1).strip()}]"
+                if len(combined) <= 120:
+                    out.append(combined)
+                    i += 2
+                    continue
         out.append(lines[i])
         i += 1
     return "\n".join(out).rstrip() + "\n"
 
 
-STAGES: tuple[tuple[str, Callable[[str], str]], ...] = (
+Trial = Callable[[str], bool]
+
+
+def stage2b_tactic_chain_simplify(src: str, trial: Trial) -> str:
+    """Remove intermediate tactic steps, never join tactics with semicolons."""
+    lines = src.splitlines(keepends=True)
+    code = strip_lean_comments_and_strings(src, preserve_offsets=True).splitlines()
+    for i in reversed(range(len(lines) - 1)):
+        line, following = lines[i].rstrip(), lines[i + 1].rstrip()
+        if not line.strip() or code[i].rstrip() != line or code[i + 1].rstrip() != following:
+            continue
+        indent = line[:len(line) - len(line.lstrip())]
+        alias = re.fullmatch(r"have\s+([\w']+)\s*(?::[^=]*)?:=\s*(.+)", line.strip())
+        if alias and following == indent + "exact " + alias[1]:
+            step = "exact " + alias[2]
+        elif line.strip() in {"simp", "simp_all", "ring_nf", "norm_num", "dsimp"} and (
+            following == line or following == indent + "rfl"
+        ):
+            step = line.strip()
+        elif re.fullmatch(r"apply [\w'.]+", line.strip()) and re.fullmatch(
+            re.escape(indent) + r"exact [\w'.]+", following
+        ):
+            step = "exact " + line.strip()[6:] + " " + following.split()[-1]
+        else:
+            continue
+        if len(indent + step) > 120 or ";" in step:
+            continue
+        replacement = [indent + step + "\n"]
+        if trial("".join(lines[:i] + replacement + lines[i + 2:])):
+            lines[i:i + 2] = replacement
+    return "".join(lines)
+
+
+_PRIVATE = re.compile(r"^(\s*)private\s+(?:noncomputable\s+)?(?:theorem|lemma|def|abbrev)\s+([\w']+)(?![\w'.])")
+
+
+def stage4_prune_dead_private_decls(src: str, trial: Trial) -> str:
+    """Consider whole private commands only; implicit uses must survive a trial."""
+    lines = src.splitlines(keepends=True)
+    code = strip_lean_comments_and_strings(src, preserve_offsets=True).splitlines()
+    for i in reversed(range(len(code))):
+        match = _PRIVATE.match(code[i])
+        if not match or (i and lines[i - 1].lstrip().startswith(("@[", "/--"))):
+            continue
+        end = i + 1
+        while end < len(code) and (not code[end].strip() or len(code[end]) - len(code[end].lstrip()) > len(match[1])):
+            end += 1
+        while end > i + 1 and not code[end - 1].strip():
+            end -= 1
+        rest = "\n".join(code[:i] + code[end:])
+        if re.search(rf"(?<![\w']){re.escape(match[2])}(?![\w'])", rest):
+            continue
+        candidate = "".join(lines[:i] + lines[end:])
+        if candidate.strip() and trial(candidate):
+            del lines[i:end]
+            del code[i:end]
+    return "".join(lines)
+
+
+def stage5_prune_unused_imports(src: str, trial: Trial) -> str:
+    """Try removing one import or repeated open at a time on the last success."""
+    lines = src.splitlines(keepends=True)
+    code = strip_lean_comments_and_strings(src, preserve_offsets=True).splitlines()
+    seen: set[str] = set()
+    remove = []
+    for i, line in enumerate(code):
+        word = line.strip()
+        if re.fullmatch(r"import\s+[\w.']+", word) and word.split()[1] != "Challenge":
+            remove.append(i)
+        if word.startswith("open ") and not word.endswith(" in"):
+            if word in seen:
+                remove.append(i)
+            seen.add(word)
+    for i in reversed(remove):
+        if trial("".join(lines[:i] + lines[i + 1:])):
+            del lines[i]
+    return "".join(lines)
+
+
+class _LeanTrials:
+    """Lazy dependency compilation. Each trial sees read-only source and oleans."""
+
+    def __init__(self, root: pathlib.Path, challenge: pathlib.Path, scratch: pathlib.Path, deadline: float):
+        self.root = root
+        self.challenge = challenge
+        self.scratch = scratch
+        self.deadline = deadline
+        self.context = None
+        self.cache: dict[tuple[str, bytes, tuple[pathlib.Path, ...]], pathlib.Path] = {}
+        self.libs: dict[str, pathlib.Path] = {}
+        self.disabled = False
+
+    def check(self, solution: pathlib.Path, file: pathlib.Path, src: str) -> bool:
+        if self.disabled or time.monotonic() >= self.deadline:
+            return False
+        try:
+            self.libs.clear()
+            files = {"Challenge": self.challenge}
+            if solution.is_dir():
+                files.update({"Solution." + ".".join(p.relative_to(solution).with_suffix("").parts): p
+                              for p in solution.rglob("*.lean")})
+                name = "Solution." + ".".join(file.relative_to(solution).with_suffix("").parts)
+            else:
+                name = "Solution"
+            return self._compile(name, src, files, (), False) is not None
+        except (OSError, SandboxError):
+            self.disabled = True
+        except StaticForbiddenError:
+            pass
+        return False
+
+    def _compile(self, name: str, src: str, files: dict[str, pathlib.Path],
+                 stack: tuple[str, ...], dependency: bool) -> pathlib.Path | None:
+        if name in stack or len(stack) >= 256 or not re.fullmatch(r"[\w']+(?:\.[\w']+)*", name):
+            return None
+        if name in self.libs:
+            return self.libs[name]
+        assert_static_safe(src, label=name, allow_sorry=False)
+        imports = re.findall(r"(?m)^\s*(?:public\s+)?import\s+([^\n]+)", strip_lean_comments_and_strings(src))
+        dependencies = []
+        for mod in (m for line in imports for m in line.split() if m in files):
+            lib = self._compile(mod, files[mod].read_text(encoding="utf-8"), files, (*stack, name), True)
+            if lib is None:
+                return None
+            dependencies.append(lib)
+        # A source-identical sibling must be recompiled when an import changes.
+        key = (name, hashlib.sha256(src.encode()).digest(), tuple(dependencies))
+        if dependency and key in self.cache:
+            self.libs[name] = self.cache[key]
+            return self.cache[key]
+        out = self._run(name, src, dependency)
+        if dependency and out is not None:
+            self.cache[key] = self.libs[name] = out
+        return out
+
+    def _run(self, name: str, src: str, dependency: bool) -> pathlib.Path | None:
+        if self.context is None:
+            self.context = resolve_sandboxed_lean_context(self.root)
+        ctx = self.context
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        tmp = pathlib.Path(tempfile.mkdtemp(dir=self.scratch))
+        source, out = tmp / "src", tmp / "out"
+        out.mkdir()
+        rel = pathlib.Path(*name.split("."))
+        path = source / rel.with_suffix(".lean")
+        path.parent.mkdir(parents=True)
+        path.write_text(src, encoding="utf-8")
+        libs = tuple(str(p) for p in self.libs.values())
+        spec = SandboxSpec(work_dir=str(source), tmp_dir=str(out), sysroot=ctx.sysroot,
+                           lean_path=os.pathsep.join((*libs, ctx.lean_path)), lean_root=str(self.root),
+                           ro_binds=(*ctx.ro_binds, str(source), *libs), rw_binds=(str(out),), lean_num_threads="2")
+        args = ["--root=" + str(source)]
+        olean = out / rel.with_suffix(".olean")
+        if dependency:
+            olean.parent.mkdir(parents=True, exist_ok=True)
+            args.extend(["-o", str(olean)])
+        res = run_sandboxed_tool(spec, ctx.lean_bin, [*args, str(path)], timeout=min(remaining, 45.0))
+        if not res.sandbox_enforced or res.returncode or res.timed_out or res.output_truncated:
+            return None
+        if dependency and (not olean.is_file() or olean.is_symlink()):
+            return None
+        return out
+
+
+STAGES = (
     ("stage1_prune_unused_bindings", _stage1_prune_unused_bindings),
     ("stage2_simplify_tactics", _stage2_simplify_tactics),
+    ("stage2b_tactic_chain_simplify", stage2b_tactic_chain_simplify),
     ("stage3_coalesce_rewrites", _stage3_coalesce_rewrites),
+    ("stage4_prune_dead_private_decls", stage4_prune_dead_private_decls),
+    ("stage5_prune_unused_imports", stage5_prune_unused_imports),
 )
 
 
@@ -129,10 +311,12 @@ def _validate_no_symlinks(path: pathlib.Path, label: str) -> None:
                 child = dp / name
                 if child.is_symlink():
                     raise ValueError(f"symlink forbidden inside {label}: {child}")
+                if not child.is_dir() and (not child.is_file() or child.stat().st_nlink != 1):
+                    raise ValueError(f"unsafe source in {label}: {child}")
                 if not child.resolve().is_relative_to(root_res):
                     raise ValueError(f"path escape outside {label}: {child}")
-    elif not path.is_file():
-        raise ValueError(f"{label} must be a regular file or directory: {path}")
+    elif not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError(f"{label} must be a single-link regular file or directory: {path}")
 
 
 def _validate_out_path(challenge_path: pathlib.Path, solution_path: pathlib.Path, out_path: pathlib.Path) -> None:
@@ -199,16 +383,50 @@ def _write_clean_output(src: pathlib.Path, dst: pathlib.Path) -> None:
         shutil.copy2(src, dst)
 
 
-def _apply_stage_to_path(sol_path: pathlib.Path, fn: Callable[[str], str]) -> bool:
-    changed = False
-    files = [sol_path] if sol_path.is_file() else sorted(sol_path.rglob("*.lean"))
-    for p in files:
-        before = p.read_text(encoding="utf-8")
-        after = fn(before)
-        if after != before:
-            p.write_text(after, encoding="utf-8")
-            changed = True
-    return changed
+def _explore(challenge: pathlib.Path, solution: pathlib.Path, root: pathlib.Path,
+             scratch: pathlib.Path, snapshots: pathlib.Path) -> list[tuple[str, pathlib.Path]]:
+    """Retain cumulative stage boundaries for bisect, not per-edit verifier calls."""
+    trials = _LeanTrials(root, challenge, scratch, time.monotonic() + 115)
+    work = scratch / "working"
+    _copy_to_scratch(solution, work)
+    stages = []
+    files = [work] if work.is_file() else sorted(work.rglob("*.lean"))
+    for name, transform in STAGES:
+        changed = False
+        for file in files:
+            before = file.read_text(encoding="utf-8")
+            if transform in (stage2b_tactic_chain_simplify, stage4_prune_dead_private_decls, stage5_prune_unused_imports):
+                after = transform(before, lambda text, f=file: trials.check(work, f, text))
+            else:
+                after = transform(before)
+            if after != before:
+                file.write_text(after, encoding="utf-8")
+                changed = True
+        if changed:
+            path = snapshots / str(len(stages)) / ("Solution" if work.is_dir() else solution.name)
+            _copy_to_scratch(work, path)
+            stages.append((name, path))
+    return stages
+
+
+def _timeout_seconds(value: str | float) -> float:
+    seconds = float(str(value).removesuffix("s"))
+    if not math.isfinite(seconds) or not 0 < seconds <= 480:
+        raise ValueError("verify timeout must be in (0, 480] seconds")
+    return seconds
+
+
+def controller_main() -> None:
+    """Private Domain B entry point. No publication, trust directory, key or verifier access."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lean-root", type=pathlib.Path, required=True)
+    parser.add_argument("--challenge-decl", required=True)
+    parser.add_argument("--verify-timeout", type=_timeout_seconds, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="explore-") as tmp:
+        stages = _explore(pathlib.Path("/input/Challenge.lean"), pathlib.Path("/input/Solution"),
+                          args.lean_root, pathlib.Path(tmp), pathlib.Path("/snapshots"))
+    print(json.dumps([name for name, _ in stages]))
 
 
 def _receipt_is_strictly_verified(receipt: dict[str, Any], target: str) -> bool:
@@ -216,11 +434,12 @@ def _receipt_is_strictly_verified(receipt: dict[str, Any], target: str) -> bool:
         return False
     return (
         receipt.get("status") == "verified"
-        and receipt.get("outcome") != "archive_replay"
+        and receipt.get("outcome", "") == ""
+        and receipt.get("failure_code", "") == ""
         and receipt.get("comparator_pass") is True
         and receipt.get("leanchecker_pass") is True
         and receipt.get("sandbox_enforced") is True
-        and receipt.get("sorry_count") == 0
+        and type(receipt.get("sorry_count")) is int and receipt["sorry_count"] == 0
         and receipt.get("target_decl") == target
     )
 
@@ -254,6 +473,10 @@ def _verify_zero_drift(
     challenge: pathlib.Path,
     solution: pathlib.Path,
     target: str,
+    *,
+    lean_root: pathlib.Path | None = None,
+    challenge_decl: str = "",
+    verify_timeout: float = 480,
 ) -> tuple[bool, dict[str, Any]]:
     reject_symlink_chain(verifier_bin, "verifier_bin")
     if not verifier_bin.is_file() or not os.access(verifier_bin, os.X_OK):
@@ -272,12 +495,14 @@ def _verify_zero_drift(
                 target,
                 "--receipt",
                 str(receipt_path),
+                *(["--lean-root", str(lean_root)] if lean_root is not None else []),
+                *(["--challenge-decl", challenge_decl] if challenge_decl else []),
                 *replay_args(),
             ],
             env=replay_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=240,
+            timeout=_timeout_seconds(verify_timeout),
         )
         receipt: dict[str, Any] = {}
         if receipt_path.is_file():
@@ -287,8 +512,34 @@ def _verify_zero_drift(
                     receipt = parsed
             except json.JSONDecodeError:
                 receipt = {}
-        ok = proc.returncode == 0 and _receipt_is_strictly_verified(receipt, target)
+        ok = (
+            proc.returncode == 0
+            and _receipt_is_strictly_verified(receipt, target)
+            and (not challenge_decl or receipt.get("challenge_decl") == challenge_decl)
+        )
         return ok, receipt
+
+
+def _verified_prefix(stages: list[tuple[str, pathlib.Path]], original: pathlib.Path,
+                     verify: Callable[[pathlib.Path], tuple[bool, dict[str, Any]]]
+                     ) -> tuple[int, dict[str, Any]]:
+    """The happy path has one call. Bisect only after combined verification failed."""
+    ok, receipt = verify(stages[-1][1] if stages else original)
+    if ok or not stages:
+        return (len(stages) if ok else -1), receipt
+    low, high = 0, len(stages)
+    while low + 1 < high:
+        mid = (low + high) // 2
+        ok, attempt = verify(stages[mid - 1][1])
+        if ok:
+            low, receipt = mid, attempt
+        else:
+            high = mid
+    if low == 0:
+        ok, receipt = verify(original)
+        if not ok:
+            return -1, receipt
+    return low, receipt
 
 
 def compress_solution(
@@ -302,8 +553,14 @@ def compress_solution(
     run_id: str = "compress-run",
     track: str = "track0",
     problem_id: str = "",
+    lean_root: pathlib.Path | None = None,
+    challenge_decl: str = "",
+    verify_timeout: float = 480,
 ) -> dict[str, Any]:
-    """Compress a Lean solution in 3 stages, fail-closed requiring zero-drift verification."""
+    """Compress a Lean solution, fail-closed requiring zero-drift verification."""
+    verify_timeout = _timeout_seconds(verify_timeout)
+    if telemetry_db is not None:
+        from engine.v6.telemetry_db import log_event
     if verifier_bin is None:
         preferred = REPO_ROOT / "bin/autoresearcher"
         verifier_bin = preferred if preferred.is_file() else (REPO_ROOT / "bin/ar-v6")
@@ -363,54 +620,25 @@ def compress_solution(
             )
         return result
 
-    applied_stages: list[str] = []
-    reverted_stages: list[str] = []
-    verified = False
-    receipt: dict[str, Any] = {}
-    loc_after = loc_before
+    def verify(path: pathlib.Path) -> tuple[bool, dict[str, Any]]:
+        return _verify_zero_drift(verifier_bin, challenge_path, path, target_decl, lean_root=lean_root,
+                                  challenge_decl=challenge_decl, verify_timeout=verify_timeout)
 
     with tempfile.TemporaryDirectory(prefix="ar-v6-compress-work-") as tmp:
-        tmp_dir = pathlib.Path(tmp)
-        work_out = tmp_dir / "working"
-        _copy_to_scratch(solution_path, work_out)
-
-        for stage_name, fn in STAGES:
-            cand = tmp_dir / stage_name
-            _copy_to_scratch(work_out, cand)
-            changed = _apply_stage_to_path(cand, fn)
-            if not changed:
-                continue
-            _copy_to_scratch(cand, work_out)
-            applied_stages.append(stage_name)
-
-        verified, receipt = _verify_zero_drift(verifier_bin, challenge_path, work_out, target_decl)
-        if not verified and applied_stages:
-            # Fail-closed: try stage-by-stage rollback; if still failing, test unmodified input.
-            _copy_to_scratch(solution_path, work_out)
-            applied_stages = []
-            for stage_name, fn in STAGES:
-                cand = tmp_dir / (stage_name + "_retry")
-                _copy_to_scratch(work_out, cand)
-                if not _apply_stage_to_path(cand, fn):
-                    continue
-                ok_s, rec_s = _verify_zero_drift(verifier_bin, challenge_path, cand, target_decl)
-                if ok_s:
-                    _copy_to_scratch(cand, work_out)
-                    applied_stages.append(stage_name)
-                    receipt = rec_s
-                    verified = True
-                else:
-                    reverted_stages.append(stage_name)
-            if not verified:
-                verified, receipt = _verify_zero_drift(
-                    verifier_bin, challenge_path, work_out, target_decl
-                )
-
+        scratch = pathlib.Path(tmp)
+        stages = _explore(challenge_path, solution_path, lean_root or REPO_ROOT / "verification/lean",
+                          scratch, scratch / "stages")
+        try:
+            count, receipt = _verified_prefix(stages, solution_path, verify)
+        except subprocess.TimeoutExpired:
+            count, receipt = -1, {"error": "verification timed out"}
+        verified = count >= 0
+        applied_stages = [name for name, _ in stages[:max(count, 0)]]
+        reverted_stages = [name for name, _ in stages[max(count, 0):]]
+        loc_after = loc_before
         if verified:
-            _write_clean_output(work_out, out_path)
+            _write_clean_output(stages[count - 1][1] if count else solution_path, out_path)
             loc_after = _count_dir_loc(out_path)
-        else:
-            loc_after = loc_before
 
     ratio = round(loc_after / loc_before, 6) if loc_before > 0 else 1.0
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -457,7 +685,10 @@ def compress_solution(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="grh-lean 3-stage Lean proof compressor.")
+    parser = argparse.ArgumentParser(description="Zero-Drift Lean proof compressor.")
+    parser.add_argument("--lean-root", type=pathlib.Path)
+    parser.add_argument("--challenge-decl", default="")
+    parser.add_argument("--verify-timeout", type=_timeout_seconds, default=480)
     parser.add_argument("--challenge", required=True, type=pathlib.Path)
     parser.add_argument("--solution", required=True, type=pathlib.Path)
     parser.add_argument("--target", required=True)
@@ -480,6 +711,9 @@ def main() -> int:
             run_id=args.run_id,
             track=args.track,
             problem_id=args.problem_id,
+            lean_root=args.lean_root,
+            challenge_decl=args.challenge_decl,
+            verify_timeout=args.verify_timeout,
         )
     except (ValueError, FileNotFoundError) as exc:
         print(json.dumps({"verified": False, "error": str(exc)}, indent=2))

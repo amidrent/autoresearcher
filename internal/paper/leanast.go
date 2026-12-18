@@ -10,9 +10,11 @@ import (
 	"maps"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/v6/verifier"
@@ -26,6 +28,137 @@ const (
 	maxProofBytes  = 64 << 20
 	maxModuleBytes = 32 << 20
 )
+
+// SolutionMetrics is a source measurement, never evidence of elaboration.
+// LOC uses the same physical-line convention as the v6 verifier inventory.
+type SolutionMetrics struct {
+	SolutionLOC          int `json:"solution_loc"`
+	SolutionDeclCount    int `json:"solution_decl_count"`
+	CaseSplitCount       int `json:"case_split_count"`
+	RepetitionGroupCount int `json:"repetition_group_count"`
+}
+
+var (
+	fallbackDecl  = regexp.MustCompile(`^(?:@\[.*?\]\s*)?(?:(?:public|private|protected|noncomputable|local|scoped)\s+)*(theorem|lemma|def|abbrev|opaque|instance|structure|class|inductive)\b`)
+	fallbackSplit = regexp.MustCompile(`\b(?:cases|rcases|by_cases|induction|split|split_ifs|casesm)\b`)
+	shapeToken    = regexp.MustCompile(`[\pL\pM\pN_'!?′.]+|:=|=>|<;>|[^\s]`)
+)
+
+// AnalyzeSolutionBytes deliberately does not parse or count the challenge.
+// An unsupported command in one module must not erase metrics for its siblings.
+func AnalyzeSolutionBytes(challengeBytes []byte, solutionFiles map[string][]byte) SolutionMetrics {
+	var result SolutionMetrics
+	groups := map[string]int{}
+	for file, raw := range solutionFiles {
+		if !fs.ValidPath(file) || !strings.HasSuffix(file, ".lean") || path.Base(file) == "Challenge.lean" || len(raw) == 0 {
+			continue
+		}
+		src := string(raw)
+		result.SolutionLOC += 1 + strings.Count(strings.TrimRight(src, "\n"), "\n")
+		lines := strings.Split(verifier.StripLeanCommentsAndStrings(src), "\n")
+		mod, err := parseLean(file, src)
+		if err != nil || len(lines) != strings.Count(src, "\n")+1 {
+			result.fallback(lines, groups)
+			continue
+		}
+		var tactics TacticMetrics
+		result.SolutionDeclCount += len(mod.decls)
+		for _, d := range mod.decls {
+			d.tactics(&tactics)
+			addShape(groups, d.Kind, lines[d.LineStart-1:d.LineEnd])
+		}
+		result.CaseSplitCount += tactics.CaseSplitCount
+	}
+	for _, n := range groups {
+		if n >= 3 {
+			result.RepetitionGroupCount++
+		}
+	}
+	return result
+}
+
+func (m *SolutionMetrics) fallback(lines []string, groups map[string]int) {
+	start, kind := 0, ""
+	for i, line := range lines {
+		text := strings.TrimSpace(line)
+		if decl := fallbackDecl.FindStringSubmatch(text); decl != nil {
+			addShape(groups, kind, lines[start:i])
+			start, kind = i, decl[1]
+			m.SolutionDeclCount++
+		} else if text == "end" || strings.HasPrefix(text, "end ") {
+			addShape(groups, kind, lines[start:i])
+			kind = ""
+		}
+		m.CaseSplitCount += len(fallbackSplit.FindAllStringIndex(text, -1))
+	}
+	addShape(groups, kind, lines[start:])
+}
+
+// Keep tactic heads, proof structure and operators; abstract identifiers and
+// numerals so renaming binders or changing constants does not split a group.
+// Comments and blank lines cannot pad a small lemma to the eight-line floor.
+func addShape(groups map[string]int, kind string, lines []string) {
+	if len(lines) < 8 || kind != "theorem" && kind != "lemma" {
+		return
+	}
+	var shape strings.Builder
+	loc := 0
+	for _, line := range lines {
+		tokens := shapeToken.FindAllString(line, -1)
+		if len(tokens) == 0 {
+			continue
+		}
+		loc++
+		for _, token := range tokens {
+			switch token {
+			case "by", "have", "let", "calc", "fun", "match", "with", "if", "then", "else", "show", "rw", "simp", "simpa", "exact", "apply", "refine", "intro", "constructor", "rfl", "cases", "rcases", "by_cases", "induction", "ring", "linarith", "omega":
+				shape.WriteString(token)
+			default:
+				first, _ := utf8.DecodeRuneInString(token)
+				if identStart(first) || first >= '0' && first <= '9' {
+					token = "_"
+				}
+				shape.WriteString(token)
+			}
+		}
+	}
+	if loc >= 8 {
+		groups[shape.String()]++
+	}
+}
+
+// SolutionDeclarations links only Solution modules. Unlike the routing
+// metrics, public-name protection and graph publication must fail closed if
+// a source span or a reference cannot be established by the parser.
+func SolutionDeclarations(files map[string][]byte) ([]LeanDecl, error) {
+	modules := make(map[string]*leanModule, len(files))
+	for file, src := range files {
+		name := strings.ReplaceAll(strings.TrimSuffix(file, ".lean"), "/", ".")
+		if !strings.HasPrefix(file, "Solution/") || modules[name] != nil {
+			return nil, errors.New("invalid or duplicate solution module")
+		}
+		m, err := parseLean(file, string(src))
+		if err != nil {
+			return nil, err
+		}
+		modules[name] = m
+	}
+	idx, err := indexModules(modules)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range idx.decls {
+		if err := idx.link(d, &TacticMetrics{}); err != nil {
+			return nil, err
+		}
+	}
+	idx.separateRecursion()
+	decls := make([]LeanDecl, 0, len(idx.decls))
+	for _, name := range slices.Sorted(maps.Keys(idx.decls)) {
+		decls = append(decls, idx.decls[name].LeanDecl)
+	}
+	return decls, nil
+}
 
 func verifiedInventory(r verifier.Receipt) bool {
 	return r.SchemaVersion == "ar-v6.audit.v1" && r.Status == "verified" && r.ComparatorPass && r.LeancheckerPass && r.SorryCount == 0 &&

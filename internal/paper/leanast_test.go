@@ -157,6 +157,63 @@ end Solution
 	}
 }
 
+func TestSolutionOnlyMetrics(t *testing.T) {
+	lemma := func(i int) []byte {
+		return []byte(fmt.Sprintf(`lemma step%d (x%d : Nat) : True := by
+  have h : True := by
+    trivial
+  have h' := h
+  by_cases p : x%d = 0
+  · exact h
+  · have q := h'
+    exact q
+`, i, i, i))
+	}
+	files := map[string][]byte{"Challenge.lean": lemma(8), challengeFile: lemma(9), "README.md": lemma(10)}
+	for i := range 4 {
+		files[fmt.Sprintf("Solution/S%d.lean", i)] = lemma(i)
+		want := SolutionMetrics{SolutionLOC: 8 * (i + 1), SolutionDeclCount: i + 1, CaseSplitCount: i + 1}
+		if i >= 2 {
+			want.RepetitionGroupCount = 1
+		}
+		if got := AnalyzeSolutionBytes(lemma(7), files); got != want {
+			t.Errorf("count %d: %+v, want %+v", i+1, got, want)
+		}
+	}
+	for _, name := range []string{"A", "B", "C"} {
+		files["Solution/"+name+".lean"] = []byte("lemma " + name + " : True := by\n" + strings.Repeat("  -- have fake := by cases x\n", 7) + "  trivial")
+	}
+	if got := AnalyzeSolutionBytes(nil, files); got.RepetitionGroupCount != 1 || got.CaseSplitCount != 4 || got.SolutionDeclCount != 7 {
+		t.Fatal(got)
+	}
+}
+
+func TestSolutionFallbackAndIndex(t *testing.T) {
+	files := map[string][]byte{
+		"Solution/Main.lean":  []byte("import Solution.Facts\ntheorem goal : True := by\n  exact Facts.real\n"),
+		"Solution/Facts.lean": []byte("namespace Facts\nlemma real : True := by trivial\nend Facts"),
+	}
+	decls, err := SolutionDeclarations(files)
+	if err != nil || len(decls) != 2 || !slices.Equal(decls[1].Dependencies, []string{"Facts.real"}) {
+		t.Fatal(decls, err)
+	}
+	files["Solution/Mixed.lean"] = []byte(`example : True := trivial
+/- lemma fake : True := by cases h -/
+private theorem aux : True := by
+  by_cases h : True
+  · trivial
+  · contradiction
+-- induction h
+def name := "rcases h"
+`)
+	if got := AnalyzeSolutionBytes([]byte("invalid"), files); got != (SolutionMetrics{SolutionLOC: 14, SolutionDeclCount: 4, CaseSplitCount: 1}) {
+		t.Fatal(got)
+	}
+	if _, err := SolutionDeclarations(files); err == nil {
+		t.Fatal("routing fallback used for an authoritative dependency check")
+	}
+}
+
 func TestBSUT1PrivateHelpers(t *testing.T) {
 	// noiseFloor and transitionRatio are verbatim BSU T-1 proofs. Only the
 	// challenge and final wrapper are narrowed to the transition-ratio claim.

@@ -1,0 +1,574 @@
+package proof
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"autoresearcher/internal/admission"
+	"autoresearcher/internal/admission/testdata/runfixture"
+	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/paper"
+	"autoresearcher/internal/v6/verifier"
+)
+
+const simplifyFile = "Solution/Main.lean"
+const simplifyTarget = "Solution.square"
+const simplifyChallenge = "namespace Example\ndef square : Prop := ∀ x : Nat, x = x\nend Example\n"
+
+func polishSource(steps int) []byte {
+	var b strings.Builder
+	b.WriteString("import Challenge\nnamespace Solution\ntheorem support : Example.square := fun _ => rfl\ntheorem square : Example.square := by\n")
+	for i := range steps {
+		fmt.Fprintf(&b, "  have _h%d : True := True.intro\n", i)
+	}
+	b.WriteString("  exact support\nend Solution\n")
+	return []byte(b.String())
+}
+
+func polishAudit(body []byte) verifier.Receipt {
+	return verifier.Receipt{SchemaVersion: "ar-v6.audit.v1", Status: "verified", ComparatorPass: true, LeancheckerPass: true,
+		SandboxEnforced: true, SandboxBackend: "bwrap-unshare-net", ChallengePath: "Challenge.lean", ChallengeSHA256: digest([]byte(simplifyChallenge)),
+		TargetDecl: simplifyTarget, ResolvedProofDecl: simplifyTarget, ChallengeDecl: "Example.square", ResolvedGoalDecl: "Example.square",
+		SolutionFiles: []verifier.FileDigest{{Path: simplifyFile, SHA256: digest(body), LOC: len(sourceLines(body))}}}
+}
+
+type polishFixture struct {
+	*runfixture.Run
+	auth     Authority
+	opts     SimplifyOptions
+	tools    simplifyTools
+	baseline Generation
+	verifies int
+	turns    []string
+}
+
+func newPolish(t *testing.T, steps int, authoritative bool) *polishFixture {
+	t.Helper()
+	return polishFixtureWithSource(t, polishSource(steps), authoritative)
+}
+
+func polishFixtureWithSource(t *testing.T, body []byte, authoritative bool) *polishFixture {
+	t.Helper()
+	r := runfixture.New(t)
+	r.P.TargetDecl = simplifyTarget
+	r.P.ChallengeSHA256 = digest([]byte(simplifyChallenge))
+	r.Put(t, admission.ChallengePath, []byte(simplifyChallenge))
+	r.Rebind(t)
+	card, err := admission.Admit(r.Dir, r.K.Config.PolicyPath)
+	must(t, err)
+	if !card.Admitted() {
+		t.Fatal(card.Verdict)
+	}
+	auth := Authority{TrustDir: t.TempDir(), Policy: r.K.P}
+	must(t, os.Chmod(auth.TrustDir, 0700))
+	writeTest(t, filepath.Join(auth.TrustDir, "keys/sweep.ed25519"), []byte(base64.StdEncoding.EncodeToString(r.K.Priv["sweep"])+"\n"))
+	must(t, InitProofLogs(r.Dir))
+	must(t, InitVault(r.Dir))
+	_, err = AppendRunLedger(r.Dir, auth, RunLedgerEntry{RunID: r.P.RunID, Event: "import_event", Family: r.P.ProverFamily})
+	must(t, err)
+	g := testGeneration(t, 1)
+	g.Provenance.RunID, g.Provenance.ProverFamily, g.Provenance.Authoritative = r.P.RunID, r.P.ProverFamily, authoritative
+	g.Provenance.ChallengeSHA256 = r.P.ChallengeSHA256
+	g.RunMeta = canonical(t, generationMeta{ProverFamily: r.P.ProverFamily, ContributingFamilies: g.Provenance.ContributingFamilies, Stage4Mode: "imported_verified", SimplifyOutcome: "pending", Status: "proved", WavesUsed: 1, WallMinutes: 4})
+	g.Solution = map[string][]byte{simplifyFile: body}
+	g.AuditReceipt = canonical(t, polishAudit(body))
+	g.SimplifyReceipt = canonical(t, SimplifyReceipt{SchemaVersion: SimplifyReceiptSchema, Outcome: "pending"})
+	graph := sampleGraph()
+	graph.Phase = "verified"
+	for i, name := range []string{simplifyTarget, "Solution.support"} {
+		n := &graph.Nodes[i]
+		n.Name, n.LeanDeclID, n.Kind, n.Status = name, name, "theorem", "verified"
+		n.File, n.LiveSourcePath, n.SourceSHA256 = simplifyFile, proofDir+"/"+simplifyFile, digest(body)
+		decls, err := paper.SolutionDeclarations(g.Solution)
+		must(t, err)
+		for _, d := range decls {
+			if d.Name == name {
+				n.Start, n.End = d.LineStart, d.LineEnd
+				n.LeanStatementSHA256 = digest([]byte(d.Signature))
+			}
+		}
+	}
+	g.ProofGraph = canonical(t, graph)
+	must(t, CommitGeneration(r.Dir, auth, g))
+	budget, err := NewBudgetAtDir(t.TempDir())
+	must(t, err)
+	t.Cleanup(func() { budget.Close() })
+	f := &polishFixture{Run: r, auth: auth, baseline: g, opts: SimplifyOptions{RunDir: r.Dir, TrustDir: auth.TrustDir, PolicyPath: r.K.Config.PolicyPath}, tools: simplifyTools{budget: budget}}
+	f.tools.verify = func(ctx context.Context, o verifier.Options) (verifier.Receipt, error) {
+		f.verifies++
+		if o.ChallengeDecl != r.P.ChallengeDecl || o.TargetDecl != r.P.TargetDecl || o.Timeout != Tier1Reserve || o.Clearance.ReplayArchive || o.Clearance.ClearancePath != r.Path(admission.ClearancePath) {
+			t.Fatal("unbound verification", o)
+		}
+		assertBatchLease(t, budget)
+		return polishAudit(readTest(t, filepath.Join(o.SolutionPath, "Main.lean"))), ctx.Err()
+	}
+	f.tools.explore = func(context.Context, *simplifier) ([]string, error) { return nil, nil }
+	f.opts.Runner = func(context.Context, SimplifyTurn) ([]byte, error) {
+		t.Fatal("unexpected model compute")
+		return nil, nil
+	}
+	return f
+}
+
+func assertBatchLease(t *testing.T, b *Budget) {
+	t.Helper()
+	p, err := b.try([]int{2})
+	if p != nil {
+		p.Close()
+	}
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("missing batch lease: %v", err)
+	}
+}
+
+func (f *polishFixture) run(t *testing.T) (SimplifyReceipt, error) {
+	t.Helper()
+	m, err := AcquireRunMutationExclusive(f.Dir)
+	must(t, err)
+	defer m.Close()
+	return m.simplify(t.Context(), f.opts, f.tools)
+}
+
+func (f *polishFixture) stages(t *testing.T, candidates ...[]byte) {
+	f.tools.explore = func(ctx context.Context, s *simplifier) ([]string, error) {
+		d, ok := ctx.Deadline()
+		if !ok || time.Until(d) > 2*time.Minute {
+			t.Fatal("unbounded transform")
+		}
+		assertBatchLease(t, f.tools.budget)
+		var state SimplifyState
+		must(t, Decode(readTest(t, f.Path(proofDir+"/"+stateName)), &state))
+		if !state.Attempted || state.Status != "pending" {
+			t.Fatal("reservation not durable before transform")
+		}
+		var names []string
+		for i, body := range candidates {
+			must(t, s.work.WriteAtomic(fmt.Sprintf("snapshots/%d/%s", i, simplifyFile), body))
+			names = append(names, fmt.Sprintf("stage%d", i+1))
+		}
+		return names, nil
+	}
+}
+
+func (f *polishFixture) editor(t *testing.T, candidates ...[]byte) {
+	f.opts.Runner = func(ctx context.Context, turn SimplifyTurn) ([]byte, error) {
+		d, ok := ctx.Deadline()
+		if !ok || time.Until(d) > Tier2Reserve || turn.Pass < 1 || turn.Pass > len(candidates) {
+			t.Fatal("out of reserve", turn.Pass)
+		}
+		entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
+		must(t, err)
+		last := entries[len(entries)-1]
+		if turn.ControllerTabID == "" || last.Event != "simplify_launch" || last.ControllerTabID != turn.ControllerTabID || last.Role != turn.Role || last.Family != turn.Family {
+			t.Fatal("unsigned launch")
+		}
+		if !bytes.Equal(turn.EvidenceFiles["Challenge.lean"], []byte(simplifyChallenge)) || !bytes.Contains(turn.EvidenceFiles["skills/proof-simplify/SKILL.md"], []byte(SimplifyFindingsSchema)) {
+			t.Fatal("wrong challenge or missing skill")
+		}
+		f.turns = append(f.turns, turn.Role+":"+turn.Family)
+		id := fmt.Sprintf("p%d-f1", turn.Pass)
+		if turn.Role == "simplify-finder" {
+			if turn.Solution != nil || turn.RWDir != "" {
+				t.Fatal("writable finder")
+			}
+			raw := turn.EvidenceFiles[simplifyFile]
+			if turn.Pass == 2 && !bytes.Equal(raw, candidates[0]) {
+				t.Fatal("pass 2 did not receive pass 1")
+			}
+			raw[0] = 'x' // copies, not controller-owned evidence
+			return canonical(t, SimplifyFindings{SchemaVersion: SimplifyFindingsSchema, Findings: []SimplifyFinding{{FindingID: id, Axis: "tactics", File: simplifyFile, Start: 4, End: len(sourceLines(raw)) - 1, Recommendation: "Remove unused local proofs"}}}), nil
+		}
+		if turn.Role != "simplify-editor" || turn.Solution == nil || turn.RWDir == "" || len(turn.Findings.Findings) != 1 || turn.Findings.Findings[0].FindingID != id {
+			t.Fatal("wrong editor input")
+		}
+		if readTest(t, filepath.Join(turn.RWDir, "Main.lean"))[0] == 'x' {
+			t.Fatal("finder mutated solution")
+		}
+		must(t, turn.Solution.WriteAtomic("Main.lean", candidates[turn.Pass-1]))
+		return canonical(t, map[string][]string{"findings_applied": {id}}), nil
+	}
+}
+
+func (f *polishFixture) assertGeneration(t *testing.T, body []byte, receipt SimplifyReceipt) {
+	t.Helper()
+	p, err := VerifyProvenance(f.Dir, f.auth.Policy)
+	must(t, err)
+	entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
+	must(t, err)
+	if !p.Authoritative || p.Status != "proved" || p.LedgerHeadSeq != uint64(len(entries)) || p.LedgerHeadSHA256 != entries[len(entries)-1].Digest() || !slices.Equal(p.ContributingFamilies, []string{"google", "openai"}) {
+		t.Fatal(p)
+	}
+	read := func(name string) []byte { return readTest(t, f.Path(proofDir+"/"+name)) }
+	var meta generationMeta
+	must(t, novelty.Decode(read(metaName), &meta))
+	if meta.SimplifyOutcome != receipt.Outcome || meta.WallMinutes != 4 || meta.WavesUsed != 1 || !bytes.Equal(read(guardName), f.baseline.GuardState) {
+		t.Fatal("proof budget drift", meta)
+	}
+	if !bytes.Equal(read(simplifyFile), body) || !bytes.Equal(read(simplifyName), canonical(t, receipt)) || receipt.FinalAuditSHA256 != p.AuditReceiptSHA256 || receipt.BaselineAuditSHA256 != digest(f.baseline.AuditReceipt) {
+		t.Fatal("wrong generation", receipt)
+	}
+	var g ProofGraph
+	must(t, Decode(read(graphName), &g))
+	index, err := g.ProjectLeanIndex(f.Dir)
+	must(t, err)
+	if g.GraphVersion != 2 || g.CheckpointEvent != "simplify_commit" || index.Sources[simplifyFile] != string(body) || index.Nodes[0].End != len(sourceLines(body))-1 || !slices.Equal(index.Nodes[0].Deps, []string{"fact"}) {
+		t.Fatal(g)
+	}
+	if _, err := os.Lstat(f.Path(proofDir + "/" + simplifyWork)); !os.IsNotExist(err) {
+		t.Fatal("workspace survived commit")
+	}
+}
+
+func TestSimplifyTimeoutContinuesTwoSemanticPasses(t *testing.T) {
+	f := newPolish(t, 450, true)
+	f.opts.EditorFamily = "openai"
+	f.tools.explore = func(context.Context, *simplifier) ([]string, error) { return nil, context.DeadlineExceeded }
+	f.editor(t, polishSource(390), polishSource(300))
+	r, err := f.run(t)
+	must(t, err)
+	if r.Outcome != "promoted" || r.Tier1LOCBefore != 456 || r.Tier1LOCAfter != 456 || r.Tier2LOCBefore != 456 || r.Tier2LOCAfter != 306 || !r.AntiGolfPass || !r.Tier2Triggered || r.Tier2Passes != 2 || f.verifies != 2 || !slices.Equal(r.FindingsApplied, []string{"p1-f1", "p2-f1"}) {
+		t.Fatal(r)
+	}
+	if !slices.Equal(f.turns, []string{"simplify-finder:google", "simplify-editor:openai", "simplify-finder:google", "simplify-editor:openai"}) {
+		t.Fatal(f.turns)
+	}
+	f.assertGeneration(t, polishSource(300), r)
+	before := snapshot(t, f.Dir)
+	if _, err = f.run(t); err == nil || !maps.Equal(before, snapshot(t, f.Dir)) || f.verifies != 2 {
+		t.Fatal("one-shot bypass")
+	}
+}
+
+func TestSimplifyTier2RegressionKeepsVerifiedTier1(t *testing.T) {
+	f := newPolish(t, 400, true)
+	f.stages(t, polishSource(390), polishSource(370))
+	f.editor(t, polishSource(375))
+	r, err := f.run(t)
+	must(t, err)
+	if r.Outcome != "tier1_only" || r.Tier1LOCAfter != 376 || r.Tier2LOCAfter != 376 || r.Tier2Passes != 1 || f.verifies != 2 {
+		t.Fatal(r)
+	}
+	f.assertGeneration(t, polishSource(370), r)
+	entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
+	must(t, err)
+	if entries[len(entries)-1].Event != "simplify_rollback" {
+		t.Fatal("missing signed rollback")
+	}
+}
+
+func TestSimplifyCombinedFailureOnlyThenBisect(t *testing.T) {
+	f := newPolish(t, 6, true)
+	f.stages(t, polishSource(4), polishSource(2), polishSource(0))
+	verify := f.tools.verify
+	var attempts []int
+	f.tools.verify = func(ctx context.Context, o verifier.Options) (verifier.Receipt, error) {
+		d, ok := ctx.Deadline()
+		if !ok || time.Until(d) > 6*time.Minute {
+			t.Fatal("unbounded combined verify")
+		}
+		a, err := verify(ctx, o)
+		attempts = append(attempts, a.SolutionFiles[0].LOC)
+		if len(attempts) == 1 {
+			return a, errors.New("combined check failed")
+		}
+		return a, err
+	}
+	r, err := f.run(t)
+	must(t, err)
+	if !slices.Equal(attempts, []int{6, 10, 8}) || r.Outcome != "tier1_only" || r.Tier2Triggered {
+		t.Fatal(attempts, r)
+	}
+	f.assertGeneration(t, polishSource(2), r)
+}
+
+// Exercise the production adapter with a missing runtime in offline L1.
+// A host checkout with a populated pinned Lake tree can additionally run
+// the exact bwrap -> Python -> bwrap Lean -> Go Verify path on this fixture.
+func TestSimplifyCompressorRuntime(t *testing.T) {
+	f := newPolish(t, 3, true)
+	f.tools.explore = runCompressor
+	f.opts.LeanRoot = t.TempDir()
+	writeTest(t, filepath.Join(f.opts.LeanRoot, "lakefile.toml"), []byte("name = \"empty\""))
+	r, err := f.run(t)
+	must(t, err)
+	if r.Outcome != "rolled_back" || f.verifies != 0 {
+		t.Fatal("unsafe runtime accepted", r)
+	}
+	f.assertGeneration(t, polishSource(3), r)
+	if root := os.Getenv("AR_TEST_LEAN_ROOT"); root != "" {
+		t.Run("pinned host", func(t *testing.T) {
+			body := bytes.Replace(polishSource(1), []byte("namespace Solution"), []byte("open Nat\nopen Nat\nnamespace Solution\nprivate theorem unused : True := by trivial"), 1)
+			body = bytes.Replace(body, []byte("  exact support"), []byte("  have h := support\n  exact h"), 1)
+			f := polishFixtureWithSource(t, body, true)
+			f.opts.LeanRoot = root
+			f.tools.budget = nil
+			f.tools.explore = func(ctx context.Context, s *simplifier) ([]string, error) {
+				stages, err := runCompressor(ctx, s)
+				if err != nil {
+					t.Fatalf("compressor: %+v", err)
+				}
+				t.Log("accepted transform stages", stages)
+				for _, stage := range []string{"stage2b_tactic_chain_simplify", "stage4_prune_dead_private_decls", "stage5_prune_unused_imports"} {
+					if !slices.Contains(stages, stage) {
+						t.Errorf("missing real single-file trial %s", stage)
+					}
+				}
+				return stages, err
+			}
+			f.tools.verify = func(ctx context.Context, o verifier.Options) (verifier.Receipt, error) {
+				f.verifies++
+				audit, err := verifier.Verify(ctx, o)
+				if err != nil {
+					t.Fatalf("kernel: %v", err)
+				}
+				return audit, err
+			}
+			r, err := f.run(t)
+			must(t, err)
+			if r.Outcome != "tier1_only" || f.verifies != 1 || r.Tier1LOCAfter >= r.Tier1LOCBefore {
+				t.Fatal(r)
+			}
+			f.assertGeneration(t, readTest(t, f.Path(proofDir+"/"+simplifyFile)), r)
+		})
+	}
+}
+
+func TestSimplifyVerificationTimeoutDoesNotBisect(t *testing.T) {
+	f := newPolish(t, 310, true)
+	f.stages(t, polishSource(40), polishSource(10))
+	f.editor(t, polishSource(300))
+	verify := f.tools.verify
+	f.tools.verify = func(ctx context.Context, o verifier.Options) (verifier.Receipt, error) {
+		audit, err := verify(ctx, o)
+		if f.verifies == 1 {
+			return verifier.Receipt{}, context.DeadlineExceeded
+		}
+		return audit, err
+	}
+	r, err := f.run(t)
+	must(t, err)
+	if r.Outcome != "promoted" || r.Tier1LOCAfter != 316 || r.Tier2LOCAfter != 306 || r.Tier2Passes != 1 || f.verifies != 2 {
+		t.Fatal(r, f.verifies)
+	}
+	f.assertGeneration(t, polishSource(300), r)
+}
+
+func TestSimplifyNoGainAndDeclarationOnlyGain(t *testing.T) {
+	f := newPolish(t, 0, true)
+	r, err := f.run(t)
+	must(t, err)
+	if r.Outcome != "no_gain" || len(r.FindingsApplied) != 0 || f.verifies != 1 || r.AntiGolfPass {
+		t.Fatal(r)
+	}
+	f.assertGeneration(t, polishSource(0), r)
+	body := bytes.Replace(polishSource(0), []byte("namespace Solution"), []byte("namespace Solution\nprivate theorem unused : True := trivial"), 1)
+	f = polishFixtureWithSource(t, body, true)
+	candidate := bytes.Replace(body, []byte("private theorem unused : True := trivial"), []byte(""), 1)
+	f.stages(t, candidate)
+	r, err = f.run(t)
+	must(t, err)
+	if r.Outcome != "tier1_only" || r.Tier1LOCBefore != r.Tier1LOCAfter || r.DeclsAfter != r.DeclsBefore-1 {
+		t.Fatal(r)
+	}
+	f.assertGeneration(t, candidate, r)
+}
+
+func TestSimplifyRejectsUnboundEditorAndKernel(t *testing.T) {
+	for _, mode := range []string{"unknown finder field", "missing ID", "invented ID", "unrelated range", "replaced directory", "wrong inventory", "wrong goal", "unchecked", "archive"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPolish(t, 300, true)
+			f.stages(t, polishSource(296))
+			f.editor(t, polishSource(1))
+			runner := f.opts.Runner
+			f.opts.Runner = func(ctx context.Context, turn SimplifyTurn) ([]byte, error) {
+				data, err := runner(ctx, turn)
+				if turn.Role == "simplify-finder" {
+					switch mode {
+					case "unknown finder field":
+						return bytes.Replace(data, []byte("{"), []byte(`{"extra":0,`), 1), nil
+					case "unrelated range":
+						return canonical(t, SimplifyFindings{SchemaVersion: SimplifyFindingsSchema, Findings: []SimplifyFinding{{FindingID: "p1-f1", Axis: "tactics", File: simplifyFile, Start: 1, End: 2, Recommendation: "unrelated"}}}), nil
+					}
+				} else {
+					switch mode {
+					case "missing ID":
+						return []byte(`{"findings_applied":[]}`), nil
+					case "invented ID":
+						return []byte(`{"findings_applied":["other"]}`), nil
+					case "replaced directory":
+						must(t, os.Rename(turn.RWDir, turn.RWDir+".old"))
+						writeTest(t, filepath.Join(turn.RWDir, "Main.lean"), polishSource(1))
+					}
+				}
+				return data, err
+			}
+			verify := f.tools.verify
+			f.tools.verify = func(ctx context.Context, o verifier.Options) (verifier.Receipt, error) {
+				a, err := verify(ctx, o)
+				if f.verifies == 2 {
+					switch mode {
+					case "wrong inventory":
+						a.SolutionFiles[0].SHA256 = digest(nil)
+					case "wrong goal":
+						a.ResolvedGoalDecl = "different"
+					case "unchecked":
+						a.LeancheckerPass = false
+					case "archive":
+						a.Outcome = "archive_replay"
+					}
+				}
+				return a, err
+			}
+			r, err := f.run(t)
+			must(t, err)
+			if r.Outcome != "tier1_only" || r.Tier2Passes != 1 {
+				t.Fatal(r)
+			}
+			f.assertGeneration(t, polishSource(296), r)
+		})
+	}
+}
+
+func TestSimplifyGates(t *testing.T) {
+	if Tier1Reserve != 480*time.Second || Tier2Reserve != 25*time.Minute || transformLimit+verifyReserve != Tier1Reserve {
+		t.Fatal("changed reserve")
+	}
+	for _, m := range []paper.SolutionMetrics{{SolutionLOC: 301}, {CaseSplitCount: 12}, {RepetitionGroupCount: 1}} {
+		if !triggerTier2(m) {
+			t.Fatal(m)
+		}
+	}
+	if triggerTier2(paper.SolutionMetrics{SolutionLOC: 300, CaseSplitCount: 11}) {
+		t.Fatal("spurious Tier 2")
+	}
+	if !secondPass(true, 400, 360, 6*time.Minute) || secondPass(false, 400, 360, 7*time.Minute) || secondPass(true, 400, 361, 7*time.Minute) || secondPass(true, 400, 300, 7*time.Minute) || secondPass(true, 400, 360, 6*time.Minute-time.Nanosecond) {
+		t.Fatal("pass 2 boundary")
+	}
+}
+
+func TestSimplifyAntiGolf(t *testing.T) {
+	line := "-- " + strings.Repeat("λ", 118) + "\n"
+	base := string(polishSource(2))
+	good := string(polishSource(0))
+	module := func(body string) map[string][]byte { return map[string][]byte{simplifyFile: []byte(body)} }
+	for _, tc := range []struct {
+		name, from, to string
+		valid          bool
+	}{
+		{"real gain", base, good, true},
+		{"120 characters", base, "--" + strings.Repeat("λ", 118) + "\n" + good, true},
+		{"old long shifted", base + line, good + line, true},
+		{"added long", base, line + good, false},
+		{"modified shorter still long", line[:len(line)-1] + "x\n" + base, line + good, false},
+		{"duplicated long", line + base, line + line + good, false},
+		{"old longer elsewhere", line + base, line + good + strings.Repeat(" ", 121), false},
+		{"comment", base + "/- remove /- foo -/ me -/\n", base, false},
+		{"trivia", base + "\n", strings.Replace(base, "  exact", "  /- x -/ exact", 1), false},
+		{"chained", base, strings.Replace(good, "exact support", "skip; exact support", 1), false},
+		{"combinator", base, strings.Replace(good, "exact support", "skip <;> exact support", 1), false},
+		{"only commented chains", base, good + "-- skip; rfl <;> trivial", true},
+		{"rename public", base, strings.ReplaceAll(good, "support", "newName"), false},
+		{"privatize public", base, strings.Replace(good, "theorem support", "private theorem support", 1), false},
+		{"inline public", base, strings.Replace(good, "exact support", "exact fun _ => rfl", 1), false},
+		{"rename target", base, strings.Replace(good, "theorem square", "theorem square2", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := antiGolf(module(tc.from), module(tc.to), simplifyTarget, []string{"f"}, nil)
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%v, err=%v", tc.valid, err)
+			}
+		})
+	}
+	f := map[string]SimplifyFinding{"known": {File: simplifyFile, Start: 1, End: 2}}
+	for _, ids := range [][]string{nil, {"unknown"}, {"known"}, {"known", "known"}} {
+		if antiGolf(module(base), module(good), simplifyTarget, ids, f) == nil {
+			t.Fatal("untraced finding", ids)
+		}
+	}
+}
+
+func TestSimplifyFailClosedInputs(t *testing.T) {
+	for _, name := range []string{"06_paper", "07_referee", "dangling", "non-authoritative", "wrong finder", "wrong editor", "forged", "stale scorecard", "wrong trust root"} {
+		t.Run(name, func(t *testing.T) {
+			f := newPolish(t, 2, name != "non-authoritative")
+			switch name {
+			case "06_paper", "07_referee":
+				must(t, os.Mkdir(f.Path(name), 0700))
+			case "dangling":
+				must(t, os.Symlink("missing", f.Path("07_referee")))
+			case "wrong finder":
+				f.opts.FinderFamily = "anthropic"
+			case "wrong editor":
+				f.opts.EditorFamily = "other"
+			case "forged":
+				f.Put(t, proofDir+"/"+provenanceName, []byte("{}"))
+			case "stale scorecard":
+				f.Put(t, admission.ScorecardPath, []byte("{}"))
+			case "wrong trust root":
+				f.opts.TrustDir = t.TempDir()
+			}
+			before := snapshot(t, f.Dir)
+			if _, err := Simplify(t.Context(), f.opts); err == nil || !maps.Equal(before, snapshot(t, f.Dir)) {
+				t.Fatal("unauthorized mutation", err)
+			}
+			entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
+			must(t, err)
+			if len(entries) != 1 {
+				t.Fatal("unauthorized launch")
+			}
+		})
+	}
+}
+
+func TestSimplifyCrashRecoveryNeverRepeats(t *testing.T) {
+	points := append([]string{"snapshot", "staged", "prepared", "old_solution", "new_solution"}, generationNames...)
+	for _, point := range append(points, "committed") {
+		t.Run(point, func(t *testing.T) {
+			f := newPolish(t, 3, true)
+			f.stages(t, polishSource(1))
+			f.tools.stop = func(step string) error {
+				if step == point {
+					return simulatedCrash
+				}
+				return nil
+			}
+			if _, err := f.run(t); !errors.Is(err, simulatedCrash) {
+				t.Fatal("missed crash boundary", err)
+			}
+			f.tools.explore = func(context.Context, *simplifier) ([]string, error) { t.Fatal("repeated compute"); return nil, nil }
+			f.tools.stop = nil
+			r, err := f.run(t)
+			must(t, err)
+			p, err := VerifyProvenance(f.Dir, f.auth.Policy)
+			must(t, err)
+			if p.Status != "proved" || f.verifies != 1 {
+				t.Fatal("lost proof or repeated computation")
+			}
+			if point == "committed" {
+				f.assertGeneration(t, polishSource(1), r)
+				return
+			}
+			if r.Outcome != "pending" || p.LedgerHeadSeq != 1 || p.AuditReceiptSHA256 != digest(f.baseline.AuditReceipt) || !bytes.Equal(readTest(t, f.Path(proofDir+"/"+simplifyFile)), polishSource(3)) {
+				t.Fatal("did not restore X", r)
+			}
+			_, err = f.run(t)
+			must(t, err)
+			entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
+			must(t, err)
+			if len(entries) != 3 || entries[1].Event != "simplify_launch" || entries[2].Event != "simplify_rollback" {
+				t.Fatal("ledger truncated or recovery repeated")
+			}
+		})
+	}
+}
