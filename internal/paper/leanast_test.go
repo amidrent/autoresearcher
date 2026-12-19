@@ -470,6 +470,52 @@ theorem goal (x : ℝ) (p : True ∨ True) : True := by
 	}
 }
 
+func TestEquationProofTactics(t *testing.T) {
+	for _, kind := range []string{"lemma", "theorem"} {
+		sig := kind + " goal (N : ℕ) :\n    ∀ k ≤ N, k ≤ N"
+		src := sig + `
+  | 0, _ => by simp
+  | k + 1, hk => by
+    have h := hk
+    exact h
+`
+		root, r, _ := proofFixture(t, simpleChallenge, "goal", map[string]string{"Solution/Main.lean": src})
+		p, err := AnalyzeProof(root, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := decl(t, p, "goal"); d.Signature != sig || d.LineEnd != 6 {
+			t.Errorf("%s: wrong equation boundary: %+v", kind, d)
+		}
+		if want := (TacticMetrics{TotalTacticSteps: 3, StructuredProofSteps: 2}); p.TacticMetrics != want {
+			t.Errorf("%s: tactics %+v, want %+v", kind, p.TacticMetrics, want)
+		}
+	}
+}
+
+func TestEquationAndAbsoluteValueBoundaries(t *testing.T) {
+	check := func(sig, body string) {
+		t.Helper()
+		decls, err := SolutionDeclarations(map[string][]byte{"Solution/Main.lean": []byte(sig + body)})
+		if err != nil || len(decls) != 1 || decls[0].Signature != sig {
+			t.Errorf("%q: got %+v, %v", sig+body, decls, err)
+		}
+	}
+	for _, kind := range []string{"theorem", "lemma", "def"} {
+		for _, wrap := range []string{" ", "\n    "} {
+			sig := kind + " bound (x : ℝ) (h : |x| ≤ 1) :" + wrap + "|x| ≤ 1"
+			check(sig, " := by exact h")
+			check(sig+" → ∀ n : ℕ, n = n", "\n  | _, 0 => rfl\n  | _, k + 1 => rfl")
+		}
+	}
+	check("lemma reflNat : ∀ n : ℕ, n = n", "\n  | 0 | 1 => rfl\n  | _ => rfl")
+	check("theorem absRefl (x : ℝ) : ∀ _ : ℕ, |x| = |x|", "\n  | 0 => rfl\n  | _ => rfl")
+	check("theorem absBound (x : ℝ) : ∀ _ : ℕ, |x| ≤ |x| + 1", "\n  | _ => by linarith")
+	check("def absFn (x : ℝ) : ℕ → ℝ", "\n  | 0 => |x| + 1\n  | _ => |x|")
+	check("instance inst : ∀ n : ℕ, Inhabited (Fin (n + 1))", "\n  | _ => ⟨0⟩")
+	check("inductive Choice", "\n  | left\n  | right")
+}
+
 func TestInvalidLeanFailsClosed(t *testing.T) {
 	for _, src := range []string{
 		"/- missing -/ /-", "def bad (x : Nat] := x", "theorem bad {x : True : True := x", "@[simp lemma broken : True := by trivial",
@@ -479,6 +525,9 @@ func TestInvalidLeanFailsClosed(t *testing.T) {
 		"@[simp]", "namespace", "end", "section S\nend T", "mutual\ndef a := 1", "open", "open Foo in", "bad_command whatever",
 		"def a := 1\nnot_a_declaration a", "def a := 1\n  axiom rogue : False", "syntax \"fake\" : command", "axiom rogue : False",
 		"example : True := by trivial", "\xff",
+		"theorem foo : ∀ n, P n | 0 =>", "lemma foo : ∀ n, P n | 0 => rfl | _ =>",
+		"lemma foo : ∀ n, P n | 0 =>\n  | _ => rfl", "theorem foo : by simp",
+		"theorem foo : True where trivial", "lemma foo : ∀ n, P n | => rfl",
 	} {
 		if _, err := parseLean(mainLean, src); err == nil {
 			t.Errorf("accepted %q", src)

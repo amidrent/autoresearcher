@@ -405,7 +405,7 @@ func (d *leanSyntax) header(stop int) error {
 	}
 	if i < stop && (ts[i].text == ":" || ts[i].text == "extends") {
 		i++
-		for i < stop && !valueStart(ts[i], d.Kind) {
+		for i < stop && !valueStartAt(ts, i, stop, d.Kind) {
 			if ts[i].depth == 0 && (declKind(ts[i].text) || ts[i].text == "by") {
 				return errors.New("malformed declaration type")
 			}
@@ -415,14 +415,22 @@ func (d *leanSyntax) header(stop int) error {
 			return errors.New("empty type")
 		}
 	}
-	if i >= stop || !valueStart(ts[i], d.Kind) || proof && ts[i].text != ":=" {
+	if i >= stop || !valueStartAt(ts, i, stop, d.Kind) || proof && ts[i].text == "where" {
 		return errors.New("missing or unsupported declaration body")
 	}
 	if i+1 == stop || ts[i+1].text == ":=" || ts[stop-1].text == "by" || ts[stop-1].text == ":=" {
 		return errors.New("empty declaration body")
 	}
-	for _, t := range ts[i+1 : stop] {
-		if t.depth == 0 && (declKind(t.text) || t.text == "namespace" || t.text == "end") {
+	equations := ts[i].text == "|" && d.Kind != "inductive"
+	for j := i + 1; j < stop; j++ {
+		t := ts[j]
+		if t.depth != 0 {
+			continue
+		}
+		if equations && t.text == "=>" && (j+1 == stop || valueStartAt(ts, j+1, stop, d.Kind)) {
+			return errors.New("empty equation body")
+		}
+		if declKind(t.text) || t.text == "namespace" || t.text == "end" {
 			return fmt.Errorf("unexpected %s in declaration", t.text)
 		}
 	}
@@ -430,6 +438,48 @@ func (d *leanSyntax) header(stop int) error {
 	return nil
 }
 
-func valueStart(t leanToken, kind string) bool {
-	return t.depth == 0 && (t.text == ":=" || t.text == "where" || t.text == "|" && (kind == "def" || kind == "inductive"))
+func valueStartAt(ts []leanToken, i, stop int, kind string) bool {
+	t := ts[i]
+	if t.depth != 0 {
+		return false
+	}
+	if t.text != "|" {
+		return t.text == ":=" || t.text == "where"
+	}
+	switch kind {
+	case "inductive":
+		return true
+	case "theorem", "lemma", "def", "instance":
+	default:
+		return false
+	}
+
+	// A line-leading bar may still be |x| in the result type. Require
+	// nonempty patterns up to a top-level =>, including | a | b =>.
+	pattern := false
+	for j := i + 1; j < stop; j++ {
+		u := ts[j]
+		if u.depth != 0 {
+			continue
+		}
+		switch u.text {
+		case "=>":
+			return pattern && j+1 < stop
+		case "|", ",":
+			if !pattern {
+				return false
+			}
+			pattern = false
+		case ":=", "by", "fun", "λ", "match", "∀", "forall", "∃", "exists", "→", "->", "↔",
+			"≤", "<", "≥", ">", "=", "≠", "∧", "∨", "∈", "∉", "*", "/", "^", "where", "namespace", "end":
+			return false
+		default:
+			// k + 1 is a pattern, but + 1 after the closing bar of |x| is not.
+			if declKind(u.text) || !pattern && u.text == "+" {
+				return false
+			}
+			pattern = true
+		}
+	}
+	return false
 }
