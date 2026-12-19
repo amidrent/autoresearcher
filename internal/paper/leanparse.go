@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 type leanModule struct {
@@ -427,7 +429,10 @@ func (d *leanSyntax) header(stop int) error {
 		if t.depth != 0 {
 			continue
 		}
-		if equations && t.text == "=>" && (j+1 == stop || valueStartAt(ts, j+1, stop, d.Kind)) {
+		if equations && (t.text == "=>" || t.text == "by") && (j+1 == stop || valueStartAt(ts, j+1, stop, d.Kind)) {
+			if t.text == "by" {
+				return errors.New("empty declaration body")
+			}
 			return errors.New("empty equation body")
 		}
 		if declKind(t.text) || t.text == "namespace" || t.text == "end" {
@@ -454,32 +459,60 @@ func valueStartAt(ts []leanToken, i, stop int, kind string) bool {
 		return false
 	}
 
-	// A line-leading bar may still be |x| in the result type. Require
-	// nonempty patterns up to a top-level =>, including | a | b =>.
+	// A bar can open an absolute value in either a type or an arm body.
+	// Only scan through pattern syntax; balanced groups count as one atom.
 	pattern := false
 	for j := i + 1; j < stop; j++ {
 		u := ts[j]
-		if u.depth != 0 {
+		if u.mate > j {
+			j = u.mate
+			pattern = true
 			continue
 		}
 		switch u.text {
 		case "=>":
 			return pattern && j+1 < stop
-		case "|", ",":
+		case "|":
+			// Do not cross the closing bar of |x| or pick up a later
+			// equation as an alternative of a differently laid out bar.
+			if !pattern || ts[j-1].end == u.start || u.first && (!t.first || u.column != t.column) {
+				return false
+			}
+			pattern = false
+		case ",", "::", "+":
 			if !pattern {
 				return false
 			}
 			pattern = false
-		case ":=", "by", "fun", "λ", "match", "∀", "forall", "∃", "exists", "→", "->", "↔",
-			"≤", "<", "≥", ">", "=", "≠", "∧", "∨", "∈", "∉", "*", "/", "^", "where", "namespace", "end":
-			return false
+		case ".", "@":
+			pattern = false
+		case "-":
+			if pattern || j+1 == stop || !patternNumeral(ts[j+1]) {
+				return false
+			}
 		default:
-			// k + 1 is a pattern, but + 1 after the closing bar of |x| is not.
-			if declKind(u.text) || !pattern && u.text == "+" {
+			if !patternAtom(u) {
 				return false
 			}
 			pattern = true
 		}
 	}
 	return false
+}
+
+func patternNumeral(t leanToken) bool {
+	r, _ := utf8.DecodeRuneInString(t.text)
+	return unicode.IsDigit(r)
+}
+
+func patternAtom(t leanToken) bool {
+	if !t.ident {
+		// The lexer keeps string, raw string and character literals intact.
+		return patternNumeral(t) || t.text[0] == '"' || t.text[0] == 'r' || t.text[0] == '\''
+	}
+	switch t.text {
+	case "λ", "show", "from", "calc", "for":
+		return false
+	}
+	return t.text == "_" || validName(t)
 }

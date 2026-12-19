@@ -511,7 +511,20 @@ func TestEquationAndAbsoluteValueBoundaries(t *testing.T) {
 	check("lemma reflNat : ∀ n : ℕ, n = n", "\n  | 0 | 1 => rfl\n  | _ => rfl")
 	check("theorem absRefl (x : ℝ) : ∀ _ : ℕ, |x| = |x|", "\n  | 0 => rfl\n  | _ => rfl")
 	check("theorem absBound (x : ℝ) : ∀ _ : ℕ, |x| ≤ |x| + 1", "\n  | _ => by linarith")
-	check("def absFn (x : ℝ) : ℕ → ℝ", "\n  | 0 => |x| + 1\n  | _ => |x|")
+	check("theorem absLower (x : ℝ) : ∀ _ : ℕ, 0 ≤ |x| - 1", "\n  | _ => by linarith")
+	check("theorem absInv (x : ℝ) : ∀ _ : ℕ, 0 ≤ |x|⁻¹", "\n  | _ => by positivity")
+	check("theorem absPred (x y : ℝ) : ∀ _ : ℕ, P |x| y", "\n  | _ => by trivial")
+	check("theorem absIf (x : ℝ) : ∀ _ : ℕ, if P |x| then True else True", "\n  | _ => by trivial")
+	for _, expr := range []string{" | x | y", "\n    | x | y", "\n  |x| y"} {
+		check("theorem spaced (x y : ℝ) : ∀ _ : ℕ, P"+expr, "\n  | _ => by trivial")
+	}
+	for _, expr := range []string{"|x| + 1", "|x| - 1", "|x|⁻¹", "|x| ⊔ x"} {
+		check("def absFn (x : ℝ) : ℕ → ℝ", "\n  | 0 => "+expr+"\n  | _ => |x|")
+	}
+	check("def alternatives : ℤ → ℕ", "\n  |0\n  | -1 => 1\n  | _ => 0")
+	check("def unpack : List (Option ℕ) → ℕ", "\n  | .some n :: _ => n\n  | _ => 0")
+	check("def pair : Char × String → Bool", "\n  | ('|', \"=>\") => true\n  | _ => false")
+	check("def literals : Char → String → Bool", "\n  | '|', \"=>\" => true\n  | _, _ => false")
 	check("instance inst : ∀ n : ℕ, Inhabited (Fin (n + 1))", "\n  | _ => ⟨0⟩")
 	check("inductive Choice", "\n  | left\n  | right")
 }
@@ -528,6 +541,8 @@ func TestInvalidLeanFailsClosed(t *testing.T) {
 		"theorem foo : ∀ n, P n | 0 =>", "lemma foo : ∀ n, P n | 0 => rfl | _ =>",
 		"lemma foo : ∀ n, P n | 0 =>\n  | _ => rfl", "theorem foo : by simp",
 		"theorem foo : True where trivial", "lemma foo : ∀ n, P n | => rfl",
+		"lemma foo : ∀ n : ℕ, n = n\n  | 0 => by\n  | _ => rfl",
+		"def f : ℕ → ℕ | n - 1 => n", "def f : ℕ → ℕ | n ⁻¹ => n", "def f : ℕ → ℕ | if p then x else y => x",
 	} {
 		if _, err := parseLean(mainLean, src); err == nil {
 			t.Errorf("accepted %q", src)
