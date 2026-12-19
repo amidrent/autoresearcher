@@ -74,13 +74,15 @@ In `verification/gates/verify_public_hygiene.py`:
 - **CLI:** `python3 -B verification/gates/verify_public_hygiene.py --check-range <base>..<head> [--legacy-header-until <cutoff>] [--private-denylist <path>]`.
 - **Validation:** Reject shallow repo, invalid `<base>..<head>` syntax, unknown refs, or non-ancestor `<base>` (when `<base> != <head>`). If `<base>` resolves to the same commit as `<head>`, audit 0 range commits AND STILL run the step-4 tip-tree scan on `<head>` (explicitly clarifying identical-endpoint semantics per DeepSeek R2 P2!). If `--legacy-header-until <cutoff>` is supplied, verify `<base>` is an ancestor of `<cutoff>` and `<cutoff>` is an ancestor of `<head>` (else exit `2`).
 - **Continuous Inheritance Algorithm (`R1-15`, `P2-6`, `R2-06`):**
-  1. Compute standard-rule (non-`private_denylist`) blob/path fingerprints `(rel, mode, blob_sha, rule_name)` at `<base>`.
-  2. Traverse commits in `git rev-list --topo-order --reverse <base>..<head>`.
+  1. Compute standard-rule fingerprints at `<base>` and in each audited tree. Never use the whole blob ID as the inheritance key.
+     - **Regular file content:** `(rel, mode, rule_name, sha256(exact_line_bytes), occurrence_idx)`. Hash the original bytes between aligned LF delimiters in the scanned encoding, without decoding and re-encoding, trimming or normalizing them. Count identical violating lines from 1 within each file and rule, once per line. Line numbers are diagnostic only.
+     - **Pathname, forbidden path or symlink:** `(rel, mode, rule_name, kind, sha256(target_or_path_bytes))`. Bind path rules to the exact Git pathname and symlink target rules to the entire target, not just one line of it.
+  2. Traverse **all** commits in `git rev-list --topo-order --reverse --parents <base>..<head>`, including branches that diverged before `<base>`.
   3. For each commit `c`:
-     - **Standard-rule blobs & pathnames:** A violation `(rel, mode, blob_sha, rule_name)` (where `rule_name != "private_denylist"`) is treated as inherited ONLY IF **every parent `p` of `c`** carried that exact `(rel, mode, blob_sha, rule_name)` (where any parent outside `<base>..<head>` uses `<base>`'s baseline set). Thus:
-       - An unchanged Studio v2 hit inherited continuously from `036e652` through `fe4f429` until fixed in `v0.4.1` is exempted until fixed.
-       - A violation removed in commit A and reintroduced byte-for-byte in commit B is **NOT** in parent A → **REJECTED at commit B**!
-       - Any newly introduced sensitive filename or new blob violation is **REJECTED**!
+     - **Continuous inheritance:** `desc_parents` contains only direct parents equal to `<base>` or descended from `<base>` by Git ancestry. A standard fingerprint is inherited iff `desc_parents` is nonempty and **every** such parent carries it continuously from the baseline. A branch outside that lineage receives no exemptions itself; its absence of a file does not count as a fix at a later merge.
+       - At `fe4f429`, only the second parent `036e652` belongs to the baseline lineage. Unrelated edits to `internal/studio/scanner_test.go` move the published violating lines without changing their bytes, so those lines remain inherited until fixed.
+       - A changed or additional violating line, even another copy of an identical line, fails immediately. Removing an occurrence and restoring it later fails, including a merge that restores an occurrence fixed by one post-base parent.
+       - A newly introduced sensitive filename, changed violating symlink target or mode change on a violating entry fails.
      - **`[private_denylist]` (`P2-6`):** NEVER inherited from `<base>`! Any `[private_denylist]` match in any blob, pathname, commit name, commit email header, or commit message of any commit `c` in `<base>..<head>` is ALWAYS REJECTED.
      - **Commit metadata (`%an`, `%ae`, `%cn`, `%ce`, `%s`, `%b`) (`R1-02`, `P0-2`, `R2-06`):**
        - Commit names (`%an`, `%cn`) and commit messages (`%s`, `%b`): NEVER exempt! Every `CONTENT_RULES` and `private_denylist` violation fails closed.
@@ -259,7 +261,7 @@ In `internal/novelty/auth.go`, `keycheck.go`, `v3_auth.go`:
 ## 6. Verification & Release Exit Gate (`D-118`, `V41-T05` — Closes `R1-13`, `R2-02`, `R2-08`, `R2-09`)
 
 ### 6.1 Offline Docker L1 Gate on Linked Worktrees (Empirically Verified — Closes `R2-02`)
-A linked `git worktree` stores a `.git` pointer file referencing `<main-repo>/.git/worktrees/<name>`. Mounting ONLY `<wt>:/work` breaks `git ls-files -s -z` and `git cat-file --batch`. Therefore every linked-worktree Docker L1 invocation mounts BOTH the worktree AND the main repository's `.git` directory read-only at their matching paths (verified live on `df3-l1-sandbox:local`!):
+A linked `git worktree` stores a `.git` pointer file referencing `<main-repo>/.git/worktrees/<name>`. Mount the worktree read-write and the main repository's `.git` directory read-only at their original absolute paths so Git can resolve this pointer. The `df3-l1-sandbox:local` image needs the host Go 1.27 toolchain and module cache mounted read-only, with the toolchain on `PATH`:
 ```bash
 WT="<abs-worktree-path>"
 REPO_GIT="<abs-main-repo>/.git"
@@ -268,7 +270,9 @@ docker run --rm --network=none --read-only \
   --tmpfs /tmp:rw,exec,nosuid,size=4g \
   -v "$WT:$WT:rw" \
   -v "$REPO_GIT:$REPO_GIT:ro" \
+  -v "$HOME/.local/go:/usr/local/go:ro" \
   -v "$GOMOD:/gomodcache:ro" \
+  -e PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   -e GOMODCACHE=/gomodcache \
   -e HOME=/tmp \
   -w "$WT" df3-l1-sandbox:local make verify-ci

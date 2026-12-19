@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from typing import Literal, NamedTuple
 
@@ -123,30 +124,50 @@ COMBINED_NO_EMAIL_RE = re.compile(
 )
 
 
-def _decode_candidate_texts(raw: bytes) -> list[str]:
-    """Return all text decodings (UTF-8 and UTF-16 variants) with no size or magic-header skip."""
+def _decode_candidate_texts(raw: bytes) -> Iterator[tuple[str, bytes]]:
+    """Pair each scan view with its LF code unit so fingerprints use original bytes."""
     if not raw:
-        return []
-    texts: list[str] = []
+        return
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        texts.append(raw.decode("utf-16", errors="replace"))
-    texts.append(raw.decode("utf-8", errors="replace"))
+        newline = b"\n\0" if raw.startswith(b"\xff\xfe") else b"\0\n"
+        yield raw.decode("utf-16", errors="replace"), newline
+    yield raw.decode("utf-8", errors="replace"), b"\n"
     if len(raw) >= 2:
-        even_len = len(raw) - (len(raw) % 2)
-        chunk = raw[:even_len]
-        texts.append(chunk.decode("utf-16-le", errors="ignore"))
-        texts.append(chunk.decode("utf-16-be", errors="ignore"))
-    return texts
+        chunk = raw[:len(raw) - len(raw) % 2]
+        yield chunk.decode("utf-16-le", errors="ignore"), b"\n\0"
+        yield chunk.decode("utf-16-be", errors="ignore"), b"\0\n"
+
+
+def _raw_lines(raw: bytes, newline: bytes) -> Iterator[bytes]:
+    """Split only at aligned LF delimiters; preserve CR, whitespace and undecodable bytes."""
+    start = 0
+    for match in re.finditer(newline, raw):
+        if match.start() % len(newline) == 0:
+            yield raw[start:match.start()]
+            start = match.end()
+    yield raw[start:]
 
 
 class HygieneError(Exception):
     """Configuration and input errors with a safe, value-free diagnostic."""
 
 
+# The blob OID keys the scan cache, never the inheritance decision.
+Fingerprint = tuple[str, str, str, bytes, int] | tuple[str, str, str, str, bytes]
+Fingerprints = set[Fingerprint]
+
+
 class Hit(NamedTuple):
     rule: str
     line: int
     detail: str = "hygiene rule violation"
+    fingerprint: Fingerprint | None = None
+
+    def for_object(self, entry: Entry, kind: str, data: bytes) -> Hit:
+        if self.rule == "private_denylist":
+            return self
+        key = (entry.rel, entry.mode, self.rule, kind, hashlib.sha256(data).digest())
+        return self._replace(fingerprint=key)
 
     def diagnostic(self, label: str) -> str:
         return f"{label}:{self.line}: [{self.rule}] {self.detail}"
@@ -299,7 +320,10 @@ def _scan_text(text: str, hashes: frozenset[str], email: EmailMode) -> Iterator[
     # No email exemption is allowed to swallow an overlapping secret or private token.
     for match in COMBINED_NO_EMAIL_RE.finditer(text):
         if match.lastgroup:
-            yield Hit(match.lastgroup, text.count("\n", 0, match.start()) + 1)
+            first = text.count("\n", 0, match.start()) + 1
+            # A whitespace-spanning rule also binds the continuation line(s).
+            for line in range(first, first + match.group().count("\n") + 1):
+                yield Hit(match.lastgroup, line)
     yield from _private_hits(text, hashes)
     if email != "skip" and "@" in text:
         yield from _email_hits(text, email)
@@ -326,8 +350,39 @@ class Entry(NamedTuple):
 
 
 Findings = dict[Entry, tuple[Hit, ...]]
-Fingerprints = set[tuple[Entry, str]]
 MANIFESTS = ("corpus/MANIFEST.md", "legacy/migration-manifest-r1b.json")
+
+
+def _path_hits(entry: Entry, hashes: frozenset[str]) -> Iterator[Hit]:
+    path = os.fsencode(entry.rel)
+    for name, pattern in FORBIDDEN_PATH_RES:
+        if pattern.search(entry.rel):
+            hit = Hit(name, 0, "forbidden tracked path")
+            yield hit.for_object(entry, "forbidden_path", path)
+    for hit in _scan_text(entry.rel, hashes, "path"):
+        yield hit._replace(line=0).for_object(entry, "path", path)
+
+
+def _line_hits(entry: Entry, raw: bytes, newline: bytes, hits: Iterable[Hit]) -> Iterator[Hit]:
+    # Count a rule once per actual line, not once per match or alternative decoding.
+    unique = dict.fromkeys(hits)
+    wanted = {hit.line for hit in unique if hit.rule != "private_denylist"}
+    if not wanted:
+        yield from unique
+        return
+    digests = {
+        number: hashlib.sha256(data).digest()
+        for number, data in enumerate(_raw_lines(raw, newline), 1) if number in wanted
+    }
+    occurrences: Counter[tuple[str, bytes]] = Counter()
+    for hit in unique:
+        if hit.rule == "private_denylist":
+            yield hit
+            continue
+        digest = digests[hit.line]
+        key = (hit.rule, digest)
+        occurrences[key] += 1
+        yield hit._replace(fingerprint=(entry.rel, entry.mode, hit.rule, digest, occurrences[key]))
 
 
 def _git_entries(root: pathlib.Path, commit: str | None) -> Iterator[Entry]:
@@ -383,18 +438,20 @@ class Scanner:
             yield Hit("escaping_symlink", 0, "tracked symlink escapes repository root")
 
     def _scan_entry(self, entry: Entry, raw: bytes, expected: str | None) -> Iterator[Hit]:
-        for name, pattern in FORBIDDEN_PATH_RES:
-            if pattern.search(entry.rel):
-                yield Hit(name, 0, "forbidden tracked path")
-        for hit in _scan_text(entry.rel, self.hashes, "path"):
-            yield hit._replace(line=0)
+        yield from _path_hits(entry, self.hashes)
         email: EmailMode = "content"
         if entry.mode == "120000":
-            yield from self._symlink_hits(entry.rel, os.fsdecode(raw))
+            for hit in self._symlink_hits(entry.rel, os.fsdecode(raw)):
+                yield hit.for_object(entry, "symlink", raw)
         elif expected and hashlib.sha256(raw).hexdigest() == expected:
             email = "skip"
-        for text in _decode_candidate_texts(raw):
-            yield from _scan_text(text, self.hashes, email)
+        for text, newline in _decode_candidate_texts(raw):
+            hits = _scan_text(text, self.hashes, email)
+            if entry.mode == "120000":
+                for hit in hits:
+                    yield hit.for_object(entry, "symlink", raw)
+            else:
+                yield from _line_hits(entry, raw, newline, hits)
 
     def snapshot(self, commit: str | None = None) -> tuple[int, Findings]:
         entries = list(_git_entries(self.root, commit))
@@ -433,7 +490,7 @@ class Scanner:
         for entry, hits in findings.items():
             label = prefix + _safe_display_path(entry.rel, self.hashes)
             for hit in hits:
-                if not inherited or (entry, hit.rule) not in inherited:
+                if not inherited or hit.fingerprint not in inherited:
                     yield hit.diagnostic(label)
 
 
@@ -522,8 +579,8 @@ def _legacy_headers(
 
 def _fingerprints(findings: Findings) -> Fingerprints:
     return {
-        (entry, hit.rule) for entry, hits in findings.items() for hit in hits
-        if hit.rule != "private_denylist"
+        hit.fingerprint for hits in findings.values() for hit in hits
+        if hit.fingerprint is not None and hit.rule != "private_denylist"
     }
 
 
@@ -539,20 +596,20 @@ def scan_range(
     graph = _git(root, "rev-list", "--topo-order", "--reverse", "--parents", f"{base}..{head}")
     rows = graph.decode("ascii").splitlines()
     scanner = Scanner(root, denylist_hashes)
-    baseline = _fingerprints(scanner.snapshot(base)[1])
-    carried: dict[str, Fingerprints] = {}
+    # Reachability from base propagates along parent edges in reverse topological order.
+    # Presence in this map denotes ancestry, even when a parent has fixed every hit.
+    carried: dict[str, Fingerprints] = {base: _fingerprints(scanner.snapshot(base)[1])}
     violations = []
     for row in rows:
         commit, *parents = row.split()
         legacy = emails if commit in legacy_commits else frozenset()
         violations.extend(_check_metadata(scanner, commit, legacy))
         _, findings = scanner.snapshot(commit)
-        # Reverse topological order guarantees that only out-of-range parents fall back
-        # to the baseline. A parent that fixed a hit breaks its inheritance at a merge.
-        parent_sets = [carried.get(parent, baseline) for parent in parents]
-        inherited = set.intersection(*parent_sets) if parent_sets else set()
+        desc_parents = [carried[parent] for parent in parents if parent in carried]
+        inherited = set.intersection(*desc_parents) if desc_parents else set()
         violations.extend(scanner.diagnostics(findings, f"commit:{commit[:12]}:", inherited))
-        carried[commit] = _fingerprints(findings)
+        if desc_parents:
+            carried[commit] = inherited & _fingerprints(findings)
 
     # Never exempt a release-tree finding, including when the endpoints are identical.
     _, tip = scanner.snapshot(head)

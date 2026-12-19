@@ -268,7 +268,7 @@ def test_range_continuous_inheritance_and_zero_exemption_tip(repo):
 
 
 @pytest.mark.parametrize(
-    "change", ["reintroduce", "mode", "blob", "rename", "filename", "artifact"],
+    "change", ["reintroduce", "mode", "line", "rename", "filename", "artifact"],
 )
 def test_changed_fingerprint_is_rejected_even_if_fixed_by_tip(repo, change):
     repo.stage("file", EMAIL)
@@ -279,8 +279,8 @@ def test_changed_fingerprint_is_rejected_even_if_fixed_by_tip(repo, change):
         repo.stage("file", EMAIL)
     elif change == "mode":
         repo.git("update-index", "--chmod=+x", "file")
-    elif change == "blob":
-        repo.stage("file", EMAIL + "\nedit")
+    elif change == "line":
+        repo.stage("file", EMAIL + " edited")
     elif change == "rename":
         repo.git("mv", "file", "other")
     elif change == "filename":
@@ -294,6 +294,104 @@ def test_changed_fingerprint_is_rejected_even_if_fixed_by_tip(repo, change):
     assert "commit:" + offending[:12] in report and "tip:" not in report
     assert ("[forbidden_env_file]" if change == "artifact" else "[personal_email]") in report
     assert EMAIL not in report and OTHER not in report
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "utf-16-le", "utf-16-be"])
+def test_unrelated_edits_and_line_moves_preserve_exact_occurrences(repo, encoding):
+    lines = f"{EMAIL}\n{EMAIL}\n"
+    repo.stage("file", ("old\n" + lines + "tail").encode(encoding))
+    base = repo.commit("published")
+    repo.stage("file", ("new\nheading\n" + lines + "changed tail").encode(encoding))
+    repo.commit("edit unrelated lines")
+    repo.stage("file", "clean")
+    repo.commit("remove both")
+    assert "2 range commits" in repo.outgoing(base)
+
+
+@pytest.mark.parametrize("extra", [EMAIL, OTHER], ids=["duplicate", "new"])
+def test_extra_violating_line_rejected_in_same_file(repo, extra):
+    repo.stage("file", f"header\n{EMAIL}\n")
+    base = repo.commit("published")
+    repo.stage("file", f"header\n{EMAIL}\n{extra}\n")
+    offending = repo.commit("add line")
+    repo.stage("file", "clean")
+    repo.commit("clean tip")
+    report = repo.outgoing(base, code=1)
+    assert f"commit:{offending[:12]}:file:3: [personal_email]" in report
+    assert report.count("[personal_email]") == 1
+
+
+def test_removed_duplicate_cannot_recover_its_baseline_exemption(repo):
+    repo.stage("file", (EMAIL + "\n") * 2)
+    base = repo.commit("published")
+    repo.stage("file", EMAIL + "\n")
+    repo.commit("remove one copy")
+    repo.stage("file", (EMAIL + "\n") * 2)
+    restored = repo.commit("restore second copy")
+    repo.stage("file", "clean")
+    repo.commit("clean tip")
+    report = repo.outgoing(base, code=1)
+    assert f"commit:{restored[:12]}:file:2: [personal_email]" in report
+    assert report.count("[personal_email]") == 1
+
+
+def test_line_identity_uses_original_bytes_not_lossy_decoded_text(repo):
+    repo.stage("file", b"\xff " + EMAIL.encode())
+    base = repo.commit("published")
+    repo.stage("file", b"\xfe " + EMAIL.encode())
+    changed = repo.commit("different invalid byte")
+    repo.stage("file", "clean")
+    repo.commit("clean tip")
+    report = repo.outgoing(base, code=1)
+    assert f"commit:{changed[:12]}:file:1: [personal_email]" in report
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_unaligned_lf_bytes_are_part_of_the_violating_line(repo, encoding):
+    # The two adjacent code units contain a spurious LF sequence at an odd byte offset.
+    prefix = "\u0a41\u0100" if encoding == "utf-16-le" else "\u4100\u0a01"
+    repo.stage("file", (prefix + EMAIL).encode(encoding))
+    base = repo.commit("published")
+    repo.stage("file", ("changed" + prefix + EMAIL).encode(encoding))
+    changed = repo.commit("same line changed")
+    repo.stage("file", "clean")
+    repo.commit("clean tip")
+    report = repo.outgoing(base, code=1)
+    assert f"commit:{changed[:12]}:file:1: [personal_email]" in report
+
+
+def test_multiline_rule_binds_continuation_bytes(repo):
+    prefix = "Bo" + "ard\n#"
+    repo.stage("file", prefix + "123")
+    base = repo.commit("published")
+    repo.stage("file", prefix + "456")
+    changed = repo.commit("changed continuation")
+    repo.stage("file", "clean")
+    repo.commit("clean tip")
+    report = repo.outgoing(base, code=1)
+    assert f"commit:{changed[:12]}:file:2: [local_board_ref]" in report
+    assert report.count("[local_board_ref]") == 1
+
+
+def test_path_rules_ignore_blob_edits_but_symlink_rules_bind_the_full_target(repo):
+    name = EMAIL + ".pem"
+    repo.stage(name, "one")
+    link = repo.root / "link"
+    link.symlink_to("../first\n" + EMAIL)
+    repo.git("add", "link")
+    base = repo.commit("published")
+    repo.stage(name, "two")
+    repo.commit("edit file under unchanged path")
+    link.unlink()
+    link.symlink_to("../second\n" + EMAIL)
+    repo.git("add", "link")
+    changed = repo.commit("different link target")
+    repo.git("rm", "-q", "link", name)
+    repo.commit("clean tip")
+    report = repo.outgoing(base, code=1)
+    assert f"commit:{changed[:12]}:link:0: [escaping_symlink]" in report
+    assert f"commit:{changed[:12]}:link:2: [personal_email]" in report
+    assert "[forbidden_key_file]" not in report and "<redacted-path>" not in report
 
 
 def test_inheritance_is_rule_specific_and_uses_each_commit_manifest(repo):
@@ -310,13 +408,34 @@ def test_inheritance_is_rule_specific_and_uses_each_commit_manifest(repo):
     assert "[secret_token]" not in report
 
 
-@pytest.mark.parametrize("side", ["unchanged", "fixed", "before-base"])
-def test_merge_requires_every_parent_to_carry_the_fingerprint(repo, side):
+@pytest.mark.parametrize("side_hit", [False, True])
+def test_pre_base_branch_cannot_break_or_claim_baseline_inheritance(repo, side_hit):
     ancestor = repo.commit("shared ancestor")
     repo.stage("file", EMAIL)
     base = repo.commit("published")
-    repo.git("switch", "-q", "-c", "side", ancestor if side == "before-base" else base)
-    if side == "fixed":
+    repo.git("switch", "-q", "-c", "side", ancestor)
+    if side_hit:
+        repo.stage("file", EMAIL)
+    side = repo.commit("independent work")
+    # The published base is the second parent; the first parent predates its lineage.
+    repo.git("merge", "-q", "--no-ff", "main", "-m", "join")
+    merge = repo.git("rev-parse", "HEAD")
+    repo.git("rm", "-q", "file")
+    repo.commit("clean tip")
+    if side_hit:
+        report = repo.outgoing(base, code=1)
+        assert f"commit:{side[:12]}:file:1: [personal_email]" in report
+        assert merge[:12] not in report
+    else:
+        assert "3 range commits" in repo.outgoing(base)
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_merge_requires_every_post_base_parent_to_carry_the_fingerprint(repo, fixed):
+    repo.stage("file", EMAIL)
+    base = repo.commit("published")
+    repo.git("switch", "-q", "-c", "side", base)
+    if fixed:
         repo.git("rm", "-q", "file")
     repo.commit("side work")
     repo.git("switch", "-q", "main")
@@ -325,16 +444,16 @@ def test_merge_requires_every_parent_to_carry_the_fingerprint(repo, side):
     merge = repo.git("rev-parse", "HEAD")
     repo.git("rm", "-q", "file")
     repo.commit("clean tip")
-    if side == "unchanged":
-        repo.outgoing(base)
-    else:
+    if fixed:
         report = repo.outgoing(base, "--legacy-header-until", merge, code=1)
         assert f"commit:{merge[:12]}:file:1: [personal_email]" in report
+    else:
+        repo.outgoing(base)
 
 
 def test_private_blob_and_path_never_inherited(repo):
     private_file(repo.default, digest(MARKER))
-    repo.stage(MARKER + ".txt", MARKER)
+    repo.stage(MARKER + ".txt", MARKER + " " + EMAIL)
     base = repo.commit()
     repeated = repo.commit("no changes")
     repo.git("rm", "-q", MARKER + ".txt")
@@ -342,6 +461,7 @@ def test_private_blob_and_path_never_inherited(repo):
     report = repo.outgoing(base, code=1)
     assert report.count(f"commit:{repeated[:12]}:<redacted-path>:") == 2
     assert report.count("[private_denylist]") == 2 and MARKER not in report
+    assert "[personal_email]" not in report
     assert "[private_denylist]" in repo.audit("--check-range", base + ".." + base, code=1)
 
 
