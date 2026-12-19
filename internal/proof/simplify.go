@@ -568,7 +568,7 @@ func (s *simplifier) turn(ctx context.Context, turn SimplifyTurn) ([]byte, error
 	if err != nil || len(skill) == 0 {
 		return nil, fmt.Errorf("%w: missing proof-simplify skill", ErrInvalid)
 	}
-	turn.ControllerTabID = "simplify-" + rand.Text()
+	turn.ControllerTabID = "simplify-" + strings.ToLower(rand.Text())[:20]
 	turn.RunID, turn.TargetDecl = s.problem.RunID, s.problem.TargetDecl
 	turn.EvidenceFiles = map[string][]byte{"Challenge.lean": bytes.Clone(s.challenge), skillPath: skill}
 	if turn.Solution == nil {

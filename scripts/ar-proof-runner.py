@@ -34,7 +34,7 @@ REQUEST = {"schema_version", "controller_tab_id", "run_id", "role", "family", "m
 MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*")
 SOLUTION = re.compile(r"(?:04_proof/)?Solution/(?:[A-Za-z_][A-Za-z0-9_']*/)*[A-Za-z_][A-Za-z0-9_']*\.lean")
 BRANCH = re.compile(r"fast_pass|b(?:0[1-9]|[1-9][0-9])")
-TAB = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+TAB = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
 EVIDENCE = {"Challenge.lean", "01_intake/Challenge.lean", "01_intake/problem.json", "01_intake/source_extracts.md",
             "skills/proof-simplify/SKILL.md", "findings.json", "04_proof/lemma_vault/index.json",
             "04_proof/falsify_log.jsonl", "04_proof/obstructions.jsonl", "04_proof/hints_inbox.json",

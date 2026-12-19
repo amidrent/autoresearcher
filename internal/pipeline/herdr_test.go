@@ -331,6 +331,19 @@ func TestHerdrPiTerminalClosesWorkingTUI(t *testing.T) {
 	}
 }
 
+func TestHerdrTabName(t *testing.T) {
+	for _, name := range []string{"0", "tab", "a._-" + strings.Repeat("a", 28)} {
+		if !tabName.MatchString(name) {
+			t.Errorf("rejected valid tab name %q", name)
+		}
+	}
+	for _, name := range []string{"", "-tab", "simplify-ABC", strings.Repeat("a", 33)} {
+		if tabName.MatchString(name) {
+			t.Errorf("accepted invalid tab name %q", name)
+		}
+	}
+}
+
 func TestV4InstalledRunnerIPC(t *testing.T) {
 	for _, family := range []string{"openai", "google"} {
 		t.Run(family, func(t *testing.T) {

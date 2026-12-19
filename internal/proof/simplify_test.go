@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -181,7 +182,11 @@ func (f *polishFixture) stages(t *testing.T, candidates ...[]byte) {
 }
 
 func (f *polishFixture) editor(t *testing.T, candidates ...[]byte) {
+	tabName := regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 	f.opts.Runner = func(ctx context.Context, turn SimplifyTurn) ([]byte, error) {
+		if !tabName.MatchString(turn.ControllerTabID) {
+			t.Fatalf("invalid Herdr tab name for %s pass %d: %q", turn.Role, turn.Pass, turn.ControllerTabID)
+		}
 		d, ok := ctx.Deadline()
 		if !ok || time.Until(d) > Tier2Reserve || turn.Pass < 1 || turn.Pass > len(candidates) {
 			t.Fatal("out of reserve", turn.Pass)
@@ -189,7 +194,7 @@ func (f *polishFixture) editor(t *testing.T, candidates ...[]byte) {
 		entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
 		must(t, err)
 		last := entries[len(entries)-1]
-		if turn.ControllerTabID == "" || last.Event != "simplify_launch" || last.ControllerTabID != turn.ControllerTabID || last.Role != turn.Role || last.Family != turn.Family {
+		if last.Event != "simplify_launch" || last.ControllerTabID != turn.ControllerTabID || last.Role != turn.Role || last.Family != turn.Family {
 			t.Fatal("unsigned launch")
 		}
 		if !bytes.Equal(turn.EvidenceFiles["Challenge.lean"], []byte(simplifyChallenge)) || !bytes.Contains(turn.EvidenceFiles["skills/proof-simplify/SKILL.md"], []byte(SimplifyFindingsSchema)) {

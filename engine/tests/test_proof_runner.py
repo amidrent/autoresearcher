@@ -90,6 +90,7 @@ def test_namespace_and_role_tools(tmp_path, role, family):
 
 @pytest.mark.parametrize("key,value", [
     ("extra", 1), ("schema_version", "ar.proof_runner_req.v2"), ("controller_tab_id", "--help"),
+    ("controller_tab_id", "simplify-ABC"), ("controller_tab_id", "a" * 33),
     ("controller_tab_id", "x/y"), ("controller_tab_id", ""), ("run_id", "x\n"), ("family", "google"),
     ("role", "strategist"), ("model", "unknown"), ("timeout_sec", 0), ("timeout_sec", True),
     ("rw_dir", ""), ("rw_dir", "/tmp/04_proof/Solution"), ("rw_dir", "/tmp/04_proof/.branches/b00/Solution"),
