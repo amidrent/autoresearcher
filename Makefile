@@ -11,6 +11,8 @@ OFFLINE_ENV = env -i HOME="$$HOME" PATH="$$PATH" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
 	ELAN_HOME="$${ELAN_HOME:-$$HOME/.elan}" ELAN_TOOLCHAIN="$$(cat verification/lean/lean-toolchain)" \
 	LAKE_NO_CACHE=true NEXT_TELEMETRY_DISABLED=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
 	$(foreach key,$(OFFLINE_PASSTHROUGH),$(if $($(key)),$(key)="$$$(key)"))
+# Forward even an explicitly empty setting (invalid), but keep the unset default optional.
+HYGIENE_ENV = $(OFFLINE_ENV) $(if $(filter undefined,$(origin AR_PRIVATE_HYGIENE_HASHES)),,AR_PRIVATE_HYGIENE_HASHES="$$AR_PRIVATE_HYGIENE_HASHES")
 OFFLINE_GO_ENV = $(OFFLINE_ENV) XDG_CONFIG_HOME="$$config"
 OFFLINE_TEST_ENV = $(OFFLINE_ENV) ARO_LH_REPO="$$ARO_LH_REPO" ARO_STYLE_LINTER="$$ARO_STYLE_LINTER"
 OFFLINE_PYTHON = $(if $(findstring /,$(PYTHON)),$(abspath $(PYTHON)),$(PYTHON))
@@ -31,6 +33,7 @@ CI_PYTEST_STDLIB_TESTS = \
 	engine/tests/test_memory_semantic_index.py \
 	engine/tests/test_pc_runner.py \
 	engine/tests/test_proof_runner.py \
+	engine/tests/test_public_hygiene.py \
 	engine/tests/test_redteam_runner.py \
 	engine/tests/test_sublemma_falsifier.py \
 	engine/tests/test_v4_memory.py \
@@ -82,7 +85,8 @@ verify-ci:
 			$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" go test -race -count=1 ./... \
 		) >"$$logs/go_test.log" 2>&1 & pid_gt=$$!; \
 		( \
-			$(OFFLINE_ENV) $(PYTHON) -B verification/gates/verify_public_hygiene.py --self-test && \
+			$(HYGIENE_ENV) $(PYTHON) -B verification/gates/verify_public_hygiene.py --self-test && \
+			$(HYGIENE_ENV) $(PYTHON) -B verification/gates/verify_public_hygiene.py && \
 			$(OFFLINE_ENV) $(PYTHON) -B verification/gates/verify_lean.py --mode=static --self-test && \
 			$(OFFLINE_ENV) $(PYTHON) -B verification/gates/verify_lean.py --mode=static && \
 			$(OFFLINE_ENV) $(PYTHON) -B -m pytest --require-complete -rs -o cache_dir=/tmp/pytest_cache -q $(CI_PYTEST_STDLIB_TESTS) \
@@ -172,7 +176,8 @@ verify-ci-cover:
 			'print(f"LCOV OK: {len(files)} files, {total_da} lines -> {lcov_path}")' \
 			| $(OFFLINE_ENV) $(PYTHON) -B - "$$cover" "$$lcov_out" "$$lcov_mode"; \
 		$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" $(MAKE) --no-print-directory verify-tables; \
-		$(OFFLINE_ENV) $(PYTHON) -B verification/gates/verify_public_hygiene.py --self-test; \
+		$(HYGIENE_ENV) $(PYTHON) -B verification/gates/verify_public_hygiene.py --self-test; \
+		$(HYGIENE_ENV) $(PYTHON) -B verification/gates/verify_public_hygiene.py; \
 		$(OFFLINE_ENV) $(PYTHON) -B verification/gates/verify_lean.py --mode=static --self-test; \
 		$(OFFLINE_ENV) $(PYTHON) -B verification/gates/verify_lean.py --mode=static; \
 		$(OFFLINE_ENV) $(PYTHON) -B -m pytest --require-complete -rs -o cache_dir=/tmp/pytest_cache -q $(CI_PYTEST_STDLIB_TESTS); \
@@ -316,7 +321,7 @@ verify-learn:
 	@$(PYTHON) -B -O -m unittest discover -s learn/tests -p 'test_*.py' -v
 
 verify-public-hygiene:
-	@$(PYTHON) -B verification/gates/verify_public_hygiene.py
-	@$(PYTHON) -B verification/gates/verify_public_hygiene.py --self-test
-	@$(PYTHON) -B -O verification/gates/verify_public_hygiene.py
-	@$(PYTHON) -B -O verification/gates/verify_public_hygiene.py --self-test
+	@$(HYGIENE_ENV) $(PYTHON) -B verification/gates/verify_public_hygiene.py
+	@$(HYGIENE_ENV) $(PYTHON) -B verification/gates/verify_public_hygiene.py --self-test
+	@$(HYGIENE_ENV) $(PYTHON) -B -O verification/gates/verify_public_hygiene.py
+	@$(HYGIENE_ENV) $(PYTHON) -B -O verification/gates/verify_public_hygiene.py --self-test

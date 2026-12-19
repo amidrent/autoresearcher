@@ -32,7 +32,7 @@
 
 ### 1.2 Explicit Out of Scope & Do-Not-Touch
 - **NEVER touch** live `ar-observer.service` on `:8447`, `apps/observer/`, `internal/observer/`, or `cmd/ar-observer/`.
-- **NEVER touch** frozen Lean verifier/admission rules (`internal/v6/verifier/`, `internal/admission/`), `~/projects/autoresearcher` (`main`), `~/worktrees/ar-phase-b-pilot` (read-only inspection ONLY), or `@thread:thr_ser2hn9zfu`.
+- **NEVER touch** frozen Lean verifier/admission rules (`internal/v6/verifier/`, `internal/admission/`), `~/projects/autoresearcher` (`main`), `~/worktrees/ar-phase-b-pilot` (read-only inspection ONLY), or the Autoresearcher Team Lead session.
 - **NO** Concept B (Cartographer), Concept C (Monograph), `A/B/C` switcher bar, `TactileJig`, or client-side `localStorage` mock rehearsal mode.
 - **NO** external publication, `git push`, `gh release`, arXiv upload, or Ed25519 private signing key access from Research Studio (Hard Red Stop).
 - **NO** cutover on `:8447` or public GitHub release tag without explicit owner confirmation after Stage 6 review.

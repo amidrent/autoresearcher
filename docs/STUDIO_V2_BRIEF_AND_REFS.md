@@ -1,7 +1,7 @@
 # Autoresearcher Research Studio v2 — Locked Brief (`Q1–Q9`) & Visual Reference Pack
 
-- **Owner Approval:** Confirmed 2026-12-17 in `@thread:thr_jfhuxxrcjq` (Stage 1 Grilling Rounds 1–3, `Q1–Q9`).
-- **Execution Branch / Worktree:** `~/worktrees/ar-studio-v2` (branch `feat/research-studio-v2` inside `amidrent/autoresearcher`, isolated from live `ar-observer.service` on `:8447` and `@thread:thr_ser2hn9zfu`).
+- **Owner Approval:** Confirmed 2026-12-17 in the coordinator session (Stage 1 Grilling Rounds 1–3, `Q1–Q9`).
+- **Execution Branch / Worktree:** `~/worktrees/ar-studio-v2` (branch `feat/research-studio-v2` inside `amidrent/autoresearcher`, isolated from live `ar-observer.service` on `:8447` and the Autoresearcher Team Lead session).
 - **Phase 1 Goal (NOW):** Build **3 genuinely distinct, high-craft, clickable interactive `/prototype` concepts (`A`, `B`, `C`)** authored by **`GPT-6.3 Astra` (`pi-astra-persist`)** on **100% real live `BSU T-1` + Phase B pilot data** (`01_intake..07_referee`), visually audited via headless Chromium screenshots, and exposed live for owner selection BEFORE Stage 2–6 production coding begins.
 
 ---
@@ -17,7 +17,7 @@
 | **Q5** | **RBAC (`owner` vs `advisor`)** | **`advisor` (scientific advisor):** full live read of stages `01..07`, dependency graph, Lean/LaTeX/PDF/`DEFENSE_RU`, metrics, and clean human-readable agent worklog; **write rights:** anchored annotations on graph nodes/lemmas/paper sections, submitting new research ideas/hypotheses into `Inbox (Proposed)`, scientific verdict (`Approve / Needs Revision / Reject`) on Stage `06–07`, AND sending live mathematical hints (`steer`) into active proof runs. **`owner` (Dmitry):** everything above + start/stop/restart stages, budget caps, user admin, and Hard Red Stop on external publication. |
 | **Q7** | **Codebase Boundary** | Lives inside `amidrent/autoresearcher` (`apps/studio` + `internal/studio`) sharing Go schemas for `01..07` + reusing proven Tauri/SQLite foundations, strictly separated behind `RunnerAdapter`. Smooth Stage 6 cutover replacing read-only `ar-observer` on `:8447`. |
 | **Q8** | **Safe `advisor steer` via `hints.jsonl`** | Advisor mathematical hints write to `audit_log` + append-only `runs/<id>/hints.jsonl` (author, anchored lemma/node ID, status `queued -> delivered -> acknowledged`). Active `RunnerAdapter` delivers hints at safe turn/wave boundaries — zero raw PTY injection, 100% runner-agnostic and auditable. |
-| **Q9** | **Parallel Track Execution** | Dedicated parallel worktree (`feat/research-studio-v2`) running independently of `@thread:thr_ser2hn9zfu` (`v0.3.0` Block 3). **Phase 1:** Reference Pack + 3 clickable Astra `/prototype` concepts on real `BSU T-1` data → Owner picks winner → **Phase 2:** Stage 2–6 spec, blind cross-family review, Go RBAC/HTTPS/RunnerAdapter backend, React/Tauri 3-OS production build & live cutover. |
+| **Q9** | **Parallel Track Execution** | Dedicated parallel worktree (`feat/research-studio-v2`) running independently of the Autoresearcher Team Lead session (`v0.3.0` Block 3). **Phase 1:** Reference Pack + 3 clickable Astra `/prototype` concepts on real `BSU T-1` data → Owner picks winner → **Phase 2:** Stage 2–6 spec, blind cross-family review, Go RBAC/HTTPS/RunnerAdapter backend, React/Tauri 3-OS production build & live cutover. |
 
 ---
 

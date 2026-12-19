@@ -14,9 +14,9 @@ a target directory during --self-test for:
 Every blob is scanned without binary-header skipping or size cutoffs across UTF-8
 (including NUL bytes), UTF-16 BOM, UTF-16LE, and UTF-16BE, plus tracked pathnames.
 
-Optionally (`--check-history`) audits all commits reachable from HEAD (author/committer
-emails, commit messages, and historical blobs), rejects shallow checkouts, and reads
-allowlist manifests strictly from each audited commit (never from the uncommitted index).
+Audit all of HEAD's history with --check-history or outgoing commits and their
+release tree with --check-range. Both require full history and read manifests from
+each audited commit. Private token hashes are loaded only from an off-Git file.
 
 Diagnostics never echo matched secrets, raw line contents, or sensitive filenames.
 Runs identically under `python3 -B` and `python3 -B -O` (no logic relies on `assert`).
@@ -30,9 +30,13 @@ import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
+from collections.abc import Iterable, Iterator
+from typing import Literal, NamedTuple
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -105,9 +109,11 @@ CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 CORPUS_EMAIL_ALLOW_PREFIX = "corpus/"
 
-COMBINED_ALL_RE = re.compile(
-    "|".join(f"(?P<{name}>{pat.pattern})" for name, pat in CONTENT_RULES)
-)
+PERSONAL_EMAIL_RE = dict(CONTENT_RULES)["personal_email"]
+RETINA_ICON_PATH_RE = re.compile(r"(?:^|/)icons/[A-Za-z0-9._-]+@[23]x\.png$")
+RETINA_ICON_LINE_RE = re.compile(r"(?:^|[\s\"'(=,/])icons/[A-Za-z0-9._-]+@[23]x\.png$")
+NOREPLY_RE = re.compile(r"[^@\s]+@users\.noreply\.github\.com", re.IGNORECASE | re.ASCII)
+TOKEN_RE = re.compile(r"[0-9A-Za-z\u00C0-\u024F\u0400-\u04FF_-]{3,}")
 COMBINED_NO_EMAIL_RE = re.compile(
     "|".join(
         f"(?P<{name}>{pat.pattern})"
@@ -133,11 +139,84 @@ def _decode_candidate_texts(raw: bytes) -> list[str]:
     return texts
 
 
-def _safe_display_path(rel: str) -> str:
-    """Redact any pathname that itself matches a sensitive hygiene rule."""
-    for _, pat in CONTENT_RULES:
-        if pat.search(rel) is not None:
-            return "<redacted-path>"
+class HygieneError(Exception):
+    """Configuration and input errors with a safe, value-free diagnostic."""
+
+
+class Hit(NamedTuple):
+    rule: str
+    line: int
+    detail: str = "hygiene rule violation"
+
+    def diagnostic(self, label: str) -> str:
+        return f"{label}:{self.line}: [{self.rule}] {self.detail}"
+
+
+def _validate_file(info: os.stat_result, default: bool) -> None:
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o444 == 0:
+        raise HygieneError("private denylist must be a readable regular file")
+    if default and (
+        info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+    ):
+        raise HygieneError("default private denylist requires owner, mode 0600 and one link")
+
+
+def _parse_denylist(lines: Iterable[str]) -> frozenset[str]:
+    hashes = set()
+    for raw in lines:
+        line = raw.rstrip("\n")
+        if not line.strip() or line.startswith("#"):
+            continue
+        if not re.fullmatch(r"[0-9a-f]{64}", line):
+            raise HygieneError("malformed private denylist")
+        hashes.add(line)
+    if not hashes:
+        raise HygieneError("empty private denylist")
+    return frozenset(hashes)
+
+
+def _load_denylist(explicit: str | None) -> frozenset[str]:
+    default = explicit is None
+    path = (
+        pathlib.Path.home() / ".local/state/autoresearcher/private-hygiene-hashes.txt"
+        if explicit is None else pathlib.Path(explicit)
+    )
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        if default:
+            return frozenset()
+        raise HygieneError("missing private denylist") from None
+    _validate_file(before, default)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as source:
+        opened = os.fstat(fd)
+        _validate_file(opened, default)
+        if not os.path.samestat(before, opened):
+            raise HygieneError("private denylist changed while opening")
+        return _parse_denylist(source)
+
+
+def _private_hits(text: str, hashes: frozenset[str]) -> Iterator[Hit]:
+    if not hashes:
+        return
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    for match in TOKEN_RE.finditer(normalized):
+        token = match.group()
+        parts = re.split("[-_]", token) if "-" in token or "_" in token else ()
+        for candidate in (token, *parts):
+            if len(candidate) < 3:
+                continue
+            digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+            if digest in hashes:
+                line = normalized.count("\n", 0, match.start()) + 1
+                yield Hit("private_denylist", line, digest[:12])
+
+
+def _safe_display_path(rel: str, denylist_hashes: frozenset[str]) -> str:
+    """Redact sensitive filenames even in diagnostics for unrelated rules."""
+    if any(pat.search(rel) for _, pat in CONTENT_RULES) or any(_private_hits(rel, denylist_hashes)):
+        return "<redacted-path>"
     return rel
 
 
@@ -178,44 +257,17 @@ def _parse_corpus_allowlist(manifest_md: str | None, migration_json: str | None)
     return allowed
 
 
-def _read_git_blob_optional(repo_root: pathlib.Path, spec: str) -> str | None:
-    try:
-        raw = subprocess.check_output(
-            ["git", "cat-file", "blob", spec],
-            cwd=repo_root,
-            stderr=subprocess.DEVNULL,
-        )
-        return raw.decode("utf-8", errors="replace")
-    except subprocess.CalledProcessError:
-        return None
-
-
-def _load_corpus_email_hashes(
+def _git(
     repo_root: pathlib.Path,
-    *,
-    git_ref: str | None,
-) -> dict[str, str]:
-    """Load exact corpus/ SHA-256 allowlist from git_ref (':' for index, '<commit>:' for commit, None for disk)."""
-    if git_ref is not None:
-        manifest_md = _read_git_blob_optional(repo_root, f"{git_ref}corpus/MANIFEST.md")
-        migration_json = _read_git_blob_optional(
-            repo_root, f"{git_ref}legacy/migration-manifest-r1b.json"
-        )
-        return _parse_corpus_allowlist(manifest_md, migration_json)
-
-    manifest_path = repo_root / "corpus/MANIFEST.md"
-    migration_path = repo_root / "legacy/migration-manifest-r1b.json"
-    manifest_md = (
-        manifest_path.read_text(encoding="utf-8", errors="replace")
-        if manifest_path.is_file()
-        else None
-    )
-    migration_json = (
-        migration_path.read_text(encoding="utf-8", errors="replace")
-        if migration_path.is_file()
-        else None
-    )
-    return _parse_corpus_allowlist(manifest_md, migration_json)
+    *args: str,
+    input: bytes | None = None,
+    env: dict[str, str] | None = None,
+) -> bytes:
+    """Use the same isolated trust boundary for every Git call, including self-tests."""
+    return subprocess.run(
+        ["git", "-c", f"safe.directory={repo_root.resolve()}", "--no-replace-objects", *args],
+        cwd=repo_root, capture_output=True, check=True, input=input, env=env,
+    ).stdout
 
 
 def _batch_read_git_blobs(repo_root: pathlib.Path, shas: list[str]) -> dict[str, bytes]:
@@ -224,290 +276,292 @@ def _batch_read_git_blobs(repo_root: pathlib.Path, shas: list[str]) -> dict[str,
     if not unique_shas:
         return {}
     payload = ("\n".join(unique_shas) + "\n").encode("ascii")
-    res = subprocess.run(
-        ["git", "cat-file", "--batch"],
-        cwd=repo_root,
-        input=payload,
-        capture_output=True,
-        check=True,
-    )
-    out = res.stdout
+    out = _git(repo_root, "cat-file", "--batch", input=payload)
     pos = 0
-    total = len(out)
     blobs: dict[str, bytes] = {}
     for sha in unique_shas:
-        nl = out.find(b"\n", pos)
-        if nl == -1:
-            break
-        header = out[pos:nl].decode("ascii").strip()
-        pos = nl + 1
-        parts = header.split(" ")
-        if len(parts) >= 3 and parts[1] == "blob":
-            size = int(parts[2])
-            blobs[sha] = out[pos : pos + size]
-            pos += size + 1  # skip trailing newline
-        if pos >= total:
-            break
+        nl = out.index(b"\n", pos)
+        oid, kind, size = out[pos:nl].decode("ascii").split()
+        if oid != sha or kind != "blob":
+            raise HygieneError("unexpected Git object")
+        end = nl + 1 + int(size)
+        if out[end:end + 1] != b"\n":
+            raise HygieneError("truncated Git blob")
+        blobs[sha] = out[nl + 1:end]
+        pos = end + 1
     return blobs
 
 
-def _scan_path_name(rel: str, safe_rel: str, *, context_prefix: str = "") -> list[str]:
-    """Scan a tracked pathname against forbidden-artifact and content hygiene rules."""
-    violations: list[str] = []
-    prefix = f"{context_prefix}:" if context_prefix else ""
-    for rule_name, pat in FORBIDDEN_PATH_RES:
-        if pat.search(rel):
-            violations.append(f"{prefix}{safe_rel}:0: [{rule_name}] forbidden tracked path")
-    for rule_name, pat in CONTENT_RULES:
-        if pat.search(rel) is not None:
-            violations.append(
-                f"{prefix}{safe_rel}:0: [{rule_name}] hygiene rule violation in tracked path"
-            )
-    return violations
+EmailMode = Literal["content", "path", "metadata", "skip"]
 
 
-def _scan_text_lines(
-    display_label: str,
-    text: str,
-    *,
-    allow_email: bool,
-) -> list[str]:
-    violations: list[str] = []
-    seen: set[tuple[int, str]] = set()
-    combined = COMBINED_NO_EMAIL_RE if allow_email else COMBINED_ALL_RE
-    for match in combined.finditer(text):
-        rule_name = match.lastgroup
-        if rule_name is None:
+def _scan_text(text: str, hashes: frozenset[str], email: EmailMode) -> Iterator[Hit]:
+    # No email exemption is allowed to swallow an overlapping secret or private token.
+    for match in COMBINED_NO_EMAIL_RE.finditer(text):
+        if match.lastgroup:
+            yield Hit(match.lastgroup, text.count("\n", 0, match.start()) + 1)
+    yield from _private_hits(text, hashes)
+    if email != "skip" and "@" in text:
+        yield from _email_hits(text, email)
+
+
+def _email_hits(text: str, email: EmailMode) -> Iterator[Hit]:
+    if email == "path":
+        icon = RETINA_ICON_PATH_RE.search(text)
+        if icon and icon.end() == len(text):
+            text = text[:icon.start()]
+    for match in PERSONAL_EMAIL_RE.finditer(text):
+        # Only the current match may be exempt. Deduplication happens after this check.
+        if email == "content":
+            start = text.rfind("\n", 0, match.start()) + 1
+            if RETINA_ICON_LINE_RE.search(text[start:match.end()]):
+                continue
+        yield Hit("personal_email", text.count("\n", 0, match.start()) + 1)
+
+
+class Entry(NamedTuple):
+    rel: str
+    mode: str
+    sha: str
+
+
+Findings = dict[Entry, tuple[Hit, ...]]
+Fingerprints = set[tuple[Entry, str]]
+MANIFESTS = ("corpus/MANIFEST.md", "legacy/migration-manifest-r1b.json")
+
+
+def _git_entries(root: pathlib.Path, commit: str | None) -> Iterator[Entry]:
+    args = ("ls-tree", "-r", "-z", commit) if commit else ("ls-files", "-s", "-z")
+    for record in _git(root, *args).split(b"\0"):
+        if not record:
             continue
-        lineno = text.count("\n", 0, match.start()) + 1
-        key = (lineno, rule_name)
-        if key not in seen:
-            seen.add(key)
-            # Never echo matched values or raw snippets (prevents secret leakage in CI logs).
-            violations.append(f"{display_label}:{lineno}: [{rule_name}] hygiene rule violation")
-    return violations
+        header, name = record.split(b"\t", 1)
+        mode, second, third = header.decode("ascii").split()
+        if not commit and third != "0":
+            raise HygieneError("unmerged index")
+        yield Entry(os.fsdecode(name), mode, third if commit else second)
 
 
-def _scan_blob(
-    rel: str,
-    safe_rel: str,
-    mode: str,
-    raw: bytes,
-    repo_root: pathlib.Path,
-    corpus_email_hashes: dict[str, str],
-    *,
-    context_prefix: str = "",
-) -> list[str]:
-    violations: list[str] = []
-    display_label = f"{context_prefix}:{safe_rel}" if context_prefix else safe_rel
+def _git_allowlist(root: pathlib.Path, entries: list[Entry]) -> dict[str, str]:
+    # Read manifests by OID from this snapshot, never from another commit or the worktree.
+    manifests = {e.rel: e.sha for e in entries if e.rel in MANIFESTS and e.mode != "160000"}
+    data = _batch_read_git_blobs(root, list(manifests.values()))
+    texts = {rel: data[oid].decode("utf-8", errors="replace") for rel, oid in manifests.items()}
+    return _parse_corpus_allowlist(*(texts.get(name) for name in MANIFESTS))
 
-    if mode == "120000":
-        target = raw.decode("utf-8", errors="replace")
+
+def _disk_entries(root: pathlib.Path) -> Iterator[Entry]:
+    for base, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+        for name in sorted(dirs + files):
+            path = pathlib.Path(base) / name
+            rel = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                yield Entry(rel, "120000", "")
+            elif path.is_file():
+                yield Entry(rel, "100644", "")
+
+
+class Scanner:
+    """Cache immutable Git findings, not exemptions or formatted diagnostics."""
+
+    def __init__(self, root: pathlib.Path, hashes: frozenset[str]):
+        self.root = root.resolve()
+        self.hashes = hashes
+        self.cache: dict[tuple[Entry, str | None], tuple[Hit, ...]] = {}
+
+    def _symlink_hits(self, rel: str, target: str) -> Iterator[Hit]:
         if os.path.isabs(target):
-            violations.append(f"{display_label}:0: [absolute_symlink] tracked symlink has absolute target")
-        else:
-            resolved = (repo_root / rel).parent.joinpath(target).resolve()
-            try:
-                resolved.relative_to(repo_root.resolve())
-            except ValueError:
-                violations.append(
-                    f"{display_label}:0: [escaping_symlink] tracked symlink escapes repository root"
-                )
-        violations.extend(_scan_text_lines(display_label, target, allow_email=False))
-        return violations
+            yield Hit("absolute_symlink", 0, "tracked symlink has absolute target")
+            return
+        try:
+            destination = ((self.root / rel).parent / target).resolve()
+        except RuntimeError:
+            # Older pathlib versions include the potentially sensitive path in loop errors.
+            raise HygieneError("cannot resolve tracked symlink") from None
+        if not destination.is_relative_to(self.root):
+            yield Hit("escaping_symlink", 0, "tracked symlink escapes repository root")
 
-    allow_email = False
-    if rel in corpus_email_hashes:
-        actual_sha = hashlib.sha256(raw).hexdigest()
-        if actual_sha == corpus_email_hashes[rel]:
-            allow_email = True
+    def _scan_entry(self, entry: Entry, raw: bytes, expected: str | None) -> Iterator[Hit]:
+        for name, pattern in FORBIDDEN_PATH_RES:
+            if pattern.search(entry.rel):
+                yield Hit(name, 0, "forbidden tracked path")
+        for hit in _scan_text(entry.rel, self.hashes, "path"):
+            yield hit._replace(line=0)
+        email: EmailMode = "content"
+        if entry.mode == "120000":
+            yield from self._symlink_hits(entry.rel, os.fsdecode(raw))
+        elif expected and hashlib.sha256(raw).hexdigest() == expected:
+            email = "skip"
+        for text in _decode_candidate_texts(raw):
+            yield from _scan_text(text, self.hashes, email)
 
-    seen_v: set[str] = set()
-    for text in _decode_candidate_texts(raw):
-        for v in _scan_text_lines(display_label, text, allow_email=allow_email):
-            if v not in seen_v:
-                seen_v.add(v)
-                violations.append(v)
-    return violations
+    def snapshot(self, commit: str | None = None) -> tuple[int, Findings]:
+        entries = list(_git_entries(self.root, commit))
+        allowed = _git_allowlist(self.root, entries)
+        keys = [(e, allowed.get(e.rel)) for e in entries]
+        missing = [e.sha for e, h in keys if e.mode != "160000" and (e, h) not in self.cache]
+        blobs = _batch_read_git_blobs(self.root, missing)
+        findings = {}
+        for key in keys:
+            entry, expected = key
+            if key not in self.cache:
+                raw = b"" if entry.mode == "160000" else blobs[entry.sha]
+                self.cache[key] = tuple(dict.fromkeys(self._scan_entry(entry, raw, expected)))
+            if self.cache[key]:
+                findings[entry] = self.cache[key]
+        return sum(e.mode != "160000" for e in entries), findings
+
+    def directory(self) -> tuple[int, Findings]:
+        allowed = _parse_corpus_allowlist(*(
+            p.read_text(encoding="utf-8", errors="replace") if p.is_file() else None
+            for p in (self.root / name for name in MANIFESTS)
+        ))
+        findings = {}
+        entries = list(_disk_entries(self.root))
+        for entry in entries:
+            path = self.root / entry.rel
+            raw = os.fsencode(os.readlink(path)) if entry.mode == "120000" else path.read_bytes()
+            hits = tuple(dict.fromkeys(self._scan_entry(entry, raw, allowed.get(entry.rel))))
+            if hits:
+                findings[entry] = hits
+        return len(entries), findings
+
+    def diagnostics(
+        self, findings: Findings, prefix: str = "", inherited: Fingerprints | None = None,
+    ) -> Iterator[str]:
+        for entry, hits in findings.items():
+            label = prefix + _safe_display_path(entry.rel, self.hashes)
+            for hit in hits:
+                if not inherited or (entry, hit.rule) not in inherited:
+                    yield hit.diagnostic(label)
 
 
-def scan_tree(repo_root: pathlib.Path, *, use_git: bool = True) -> tuple[int, list[str]]:
-    """Scan the exact Git index snapshot (when use_git=True) or directory tree (for self-tests)."""
-    corpus_email_hashes = _load_corpus_email_hashes(
-        repo_root, git_ref=":" if use_git else None
+def scan_tree(
+    repo_root: pathlib.Path, *, use_git: bool = True, denylist_hashes: frozenset[str] = frozenset(),
+) -> tuple[int, list[str]]:
+    """Scan the Git index or an exported directory (also used by isolated self-tests)."""
+    scanner = Scanner(repo_root, denylist_hashes)
+    count, findings = scanner.snapshot() if use_git else scanner.directory()
+    return count, list(scanner.diagnostics(findings))
+
+
+def _metadata(root: pathlib.Path, commit: str) -> dict[str, str]:
+    fields = ("an", "ae", "cn", "ce", "s", "b")
+    fmt = "%x00".join("%" + key for key in fields)
+    data = _git(
+        root, "show", "-s", "--no-show-signature", "--no-notes", "--encoding=UTF-8",
+        "--format=format:" + fmt, commit,
     )
-    violations: list[str] = []
-
-    if use_git:
-        out = subprocess.check_output(
-            ["git", "-c", "core.quotepath=false", "ls-files", "-s", "-z"],
-            cwd=repo_root,
-        )
-        entries: list[tuple[str, str, str]] = []
-        for entry in out.split(b"\x00"):
-            if not entry:
-                continue
-            header, rel_b = entry.split(b"\t", 1)
-            mode, blob_sha, _stage = header.decode("ascii").split(" ")
-            rel = rel_b.decode("utf-8", errors="replace")
-            entries.append((mode, blob_sha, rel))
-
-        blobs = _batch_read_git_blobs(
-            repo_root, [sha for mode, sha, _ in entries if mode != "160000"]
-        )
-        scanned = 0
-        for mode, blob_sha, rel in entries:
-            safe_rel = _safe_display_path(rel)
-            violations.extend(_scan_path_name(rel, safe_rel))
-            if mode == "160000":
-                continue
-            scanned += 1
-            raw = blobs[blob_sha]
-            violations.extend(
-                _scan_blob(rel, safe_rel, mode, raw, repo_root, corpus_email_hashes)
-            )
-        return scanned, violations
-
-    # Non-git directory scan (used by isolated --self-test temp directories)
-    rel_list: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        base = pathlib.Path(dirpath)
-        for d in list(dirnames):
-            dp = base / d
-            if dp.is_symlink():
-                rel_list.append(dp.relative_to(repo_root).as_posix())
-                dirnames.remove(d)
-        for fname in sorted(filenames):
-            rel_list.append((base / fname).relative_to(repo_root).as_posix())
-
-    scanned = 0
-    for rel in sorted(rel_list):
-        safe_rel = _safe_display_path(rel)
-        violations.extend(_scan_path_name(rel, safe_rel))
-        full = repo_root / rel
-        if full.is_symlink():
-            scanned += 1
-            raw = os.readlink(full).encode("utf-8", errors="replace")
-            violations.extend(
-                _scan_blob(rel, safe_rel, "120000", raw, repo_root, corpus_email_hashes)
-            )
-            continue
-        if not full.is_file():
-            continue
-        scanned += 1
-        raw = full.read_bytes()
-        violations.extend(
-            _scan_blob(rel, safe_rel, "100644", raw, repo_root, corpus_email_hashes)
-        )
-
-    return scanned, violations
+    values = data.decode("utf-8", errors="surrogateescape").split("\0")
+    return dict(zip(fields, values, strict=True))
 
 
-def scan_history(repo_root: pathlib.Path) -> tuple[int, list[str]]:
-    """Scan all commits reachable from HEAD (metadata, messages, and blobs).
+def _check_metadata(
+    scanner: Scanner, commit: str, legacy: frozenset[str] = frozenset(),
+) -> Iterator[str]:
+    for key, value in _metadata(scanner.root, commit).items():
+        label = f"commit:{commit[:12]}:meta:{key}"
+        header = key in ("ae", "ce")
+        # Header policy replaces *only* the email rule. Names and messages get no exemptions.
+        hits = _scan_text(value, scanner.hashes, "skip" if header else "metadata")
+        for hit in dict.fromkeys(hits):
+            yield hit.diagnostic(label)
+        if header and not NOREPLY_RE.fullmatch(value) and value not in legacy:
+            yield Hit("personal_email", 1).diagnostic(label)
 
-    Rejects shallow repositories and reads corpus manifests strictly from each
-    audited commit (never from the uncommitted Git index).
-    """
-    is_shallow = subprocess.check_output(
-        ["git", "rev-parse", "--is-shallow-repository"],
-        cwd=repo_root,
-        text=True,
-    ).strip()
-    if is_shallow == "true":
+
+def _shallow(root: pathlib.Path) -> bool:
+    return _git(root, "rev-parse", "--is-shallow-repository").strip() != b"false"
+
+
+def scan_history(
+    repo_root: pathlib.Path, denylist_hashes: frozenset[str] = frozenset(),
+) -> tuple[int, list[str]]:
+    if _shallow(repo_root):
         return 0, ["repo:0: [shallow_repository] --check-history requires a full non-shallow clone"]
-
-    commits = subprocess.check_output(
-        ["git", "rev-list", "HEAD"],
-        cwd=repo_root,
-        text=True,
-    ).splitlines()
-    violations: list[str] = []
-    seen_blob_checks: set[tuple[str, str, str, str]] = set()
-    manifest_cache: dict[tuple[str | None, str | None], dict[str, str]] = {}
-
+    scanner = Scanner(repo_root, denylist_hashes)
+    commits = _git(repo_root, "rev-list", "HEAD").decode("ascii").splitlines()
+    violations = []
     for commit in commits:
-        meta = subprocess.check_output(
-            ["git", "show", "-s", "--format=%an%n%ae%n%cn%n%ce%n%s%n%b", commit],
-            cwd=repo_root,
-            text=True,
-        )
-        short = commit[:12]
-        for lineno, line in enumerate(meta.splitlines(), 1):
-            seen_meta_rules: set[str] = set()
-            for match in COMBINED_ALL_RE.finditer(line):
-                rule_name = match.lastgroup
-                if rule_name is None or rule_name in seen_meta_rules:
-                    continue
-                if rule_name == "personal_email" and match.group(0).lower().endswith(
-                    "@users.noreply.github.com"
-                ):
-                    continue
-                seen_meta_rules.add(rule_name)
-                violations.append(
-                    f"commit:{short}:meta:{lineno}: [{rule_name}] history metadata violation"
-                )
-
-        tree_out = subprocess.check_output(
-            ["git", "ls-tree", "-r", "-z", commit],
-            cwd=repo_root,
-        )
-        entries: list[tuple[str, str, str, str]] = []
-        manifest_sha: str | None = None
-        migration_sha: str | None = None
-        for entry in tree_out.split(b"\x00"):
-            if not entry:
-                continue
-            header, rel_b = entry.split(b"\t", 1)
-            mode, obj_type, blob_sha = header.decode("ascii").split(" ")
-            rel = rel_b.decode("utf-8", errors="replace")
-            entries.append((mode, obj_type, blob_sha, rel))
-            if obj_type == "blob" and rel == "corpus/MANIFEST.md":
-                manifest_sha = blob_sha
-            elif obj_type == "blob" and rel == "legacy/migration-manifest-r1b.json":
-                migration_sha = blob_sha
-
-        mkey = (manifest_sha, migration_sha)
-        if mkey not in manifest_cache:
-            manifest_cache[mkey] = _load_corpus_email_hashes(repo_root, git_ref=f"{commit}:")
-        corpus_email_hashes = manifest_cache[mkey]
-
-        to_fetch: list[tuple[str, str, str, str]] = []
-        for mode, obj_type, blob_sha, rel in entries:
-            safe_rel = _safe_display_path(rel)
-            violations.extend(_scan_path_name(rel, safe_rel, context_prefix=f"commit:{short}"))
-            if obj_type != "blob":
-                continue
-            expected_sha = corpus_email_hashes.get(rel, "")
-            ckey = (mode, blob_sha, rel, expected_sha)
-            if ckey in seen_blob_checks:
-                continue
-            seen_blob_checks.add(ckey)
-            to_fetch.append((mode, blob_sha, rel, safe_rel))
-
-        blobs = _batch_read_git_blobs(repo_root, [sha for _, sha, _, _ in to_fetch])
-        for mode, blob_sha, rel, safe_rel in to_fetch:
-            violations.extend(
-                _scan_blob(
-                    rel,
-                    safe_rel,
-                    mode,
-                    blobs[blob_sha],
-                    repo_root,
-                    corpus_email_hashes,
-                    context_prefix=f"commit:{short}",
-                )
-            )
-
+        violations.extend(_check_metadata(scanner, commit))
+        _, findings = scanner.snapshot(commit)
+        violations.extend(scanner.diagnostics(findings, f"commit:{commit[:12]}:"))
     return len(commits), violations
 
 
-def run_self_test() -> None:
-    """Negative and positive self-tests proving every hygiene rule triggers accurately."""
-    secret_gh = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1"
+def _resolve_commit(root: pathlib.Path, ref: str) -> str:
+    if not ref or ref.startswith(("-", ".")) or ".." in ref:
+        raise HygieneError("invalid commit reference")
+    try:
+        oid = _git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+    except subprocess.CalledProcessError:
+        raise HygieneError("unknown commit reference") from None
+    return oid.decode("ascii").strip()
+
+
+def _require_ancestor(root: pathlib.Path, base: str, head: str) -> None:
+    try:
+        _git(root, "merge-base", "--is-ancestor", base, head)
+    except subprocess.CalledProcessError:
+        raise HygieneError("range endpoints or legacy cutoff are not in ancestry order") from None
+
+
+def _legacy_headers(
+    root: pathlib.Path, base: str, head: str, cutoff: str | None,
+) -> tuple[set[str], frozenset[str]]:
+    if cutoff is None:
+        return set(), frozenset()
+    until = _resolve_commit(root, cutoff)
+    _require_ancestor(root, base, until)
+    _require_ancestor(root, until, head)
+    meta = _metadata(root, base)
+    commits = _git(root, "rev-list", f"{base}..{until}").decode("ascii").splitlines()
+    return set(commits), frozenset((meta["ae"], meta["ce"]))
+
+
+def _fingerprints(findings: Findings) -> Fingerprints:
+    return {
+        (entry, hit.rule) for entry, hits in findings.items() for hit in hits
+        if hit.rule != "private_denylist"
+    }
+
+
+def scan_range(
+    root: pathlib.Path, revision: str, cutoff: str | None, denylist_hashes: frozenset[str],
+) -> tuple[int, list[str]]:
+    if _shallow(root):
+        raise HygieneError("[shallow_repository] --check-range requires a full clone")
+    left, _, right = revision.partition("..")
+    base, head = _resolve_commit(root, left), _resolve_commit(root, right)
+    _require_ancestor(root, base, head)
+    legacy_commits, emails = _legacy_headers(root, base, head, cutoff)
+    graph = _git(root, "rev-list", "--topo-order", "--reverse", "--parents", f"{base}..{head}")
+    rows = graph.decode("ascii").splitlines()
+    scanner = Scanner(root, denylist_hashes)
+    baseline = _fingerprints(scanner.snapshot(base)[1])
+    carried: dict[str, Fingerprints] = {}
+    violations = []
+    for row in rows:
+        commit, *parents = row.split()
+        legacy = emails if commit in legacy_commits else frozenset()
+        violations.extend(_check_metadata(scanner, commit, legacy))
+        _, findings = scanner.snapshot(commit)
+        # Reverse topological order guarantees that only out-of-range parents fall back
+        # to the baseline. A parent that fixed a hit breaks its inheritance at a merge.
+        parent_sets = [carried.get(parent, baseline) for parent in parents]
+        inherited = set.intersection(*parent_sets) if parent_sets else set()
+        violations.extend(scanner.diagnostics(findings, f"commit:{commit[:12]}:", inherited))
+        carried[commit] = _fingerprints(findings)
+
+    # Never exempt a release-tree finding, including when the endpoints are identical.
+    _, tip = scanner.snapshot(head)
+    violations.extend(scanner.diagnostics(tip, f"tip:{head[:12]}:"))
+    return len(rows), violations
+
+
+def _test_rules(secret_gh: str, synth_email: str) -> int:
     secret_oai = "s" + "k-" + "0123456789abcdefghijklmno"
-    synth_email = "alice" + "@example.org"
     negative_cases: list[tuple[str, str, str, str]] = [
         ("host_unix_path", "notes.md", "path /ho" + "me/alice/project\n", "host_unix_path"),
         ("host_media_path", "notes.md", "cache /me" + "dia/bob/disk\n", "host_unix_path"),
@@ -561,7 +615,10 @@ def run_self_test() -> None:
                         f"Self-test {label!r} FAILED: sensitive value leaked into diagnostic: {v!r}"
                     )
 
-    # Negative encoding tests: UTF-16 BOM, BOM-less UTF-16LE with Cyrillic, >2MiB UTF-16LE, UTF-8 with NUL
+    return len(negative_cases)
+
+
+def _test_encodings(secret_gh: str) -> int:
     encoding_cases: list[tuple[str, bytes]] = [
         ("utf16_bom", f"token={secret_gh}\n".encode("utf-16")),
         ("utf16_le_cyrillic", f"секретный токен {secret_gh}\n".encode("utf-16-le")),
@@ -578,7 +635,10 @@ def run_self_test() -> None:
             if any(secret_gh in v for v in violations):
                 raise RuntimeError(f"Self-test {enc_label} FAILED: secret leaked into diagnostic!")
 
-    # Negative symlink test: tracked .lake symlink pointing to host path
+    return len(encoding_cases)
+
+
+def _test_symlink() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         lake_link = root / "verification/lean/.lake"
@@ -592,20 +652,15 @@ def run_self_test() -> None:
         if not any("[host_unix_path]" in v for v in violations):
             raise RuntimeError(f"Symlink self-test missed host_unix_path: {violations}")
 
-    # Negative Git index snapshot test: staged secret caught even if working-tree file is overwritten or deleted
+
+def _test_index(secret_gh: str) -> None:
+    # A staged secret must be caught even if the working copy is overwritten or deleted.
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
-        git_env = {
-            **os.environ,
-            "GIT_AUTHOR_NAME": "ARO Contributor",
-            "GIT_AUTHOR_EMAIL": "aro-contributors" + "@users.noreply.github.com",
-            "GIT_COMMITTER_NAME": "ARO Contributor",
-            "GIT_COMMITTER_EMAIL": "aro-contributors" + "@users.noreply.github.com",
-        }
-        subprocess.check_call(["git", "init", "-q"], cwd=root, env=git_env)
+        _git(root, "init", "-q")
         staged = root / "staged_secret.txt"
         staged.write_text(f"token={secret_gh}\n", encoding="utf-8")
-        subprocess.check_call(["git", "add", "staged_secret.txt"], cwd=root, env=git_env)
+        _git(root, "add", "staged_secret.txt")
         staged.write_text("clean on disk\n", encoding="utf-8")
         _, idx_overwritten = scan_tree(root, use_git=True)
         if not any("[secret_token]" in v for v in idx_overwritten):
@@ -615,7 +670,8 @@ def run_self_test() -> None:
         if not any("[secret_token]" in v for v in idx_deleted):
             raise RuntimeError(f"Git index delete self-test missed staged secret: {idx_deleted}")
 
-    # Negative & positive --check-history self-test (clean, dirty, shallow clone, uncommitted index manifest)
+
+def _test_history(synth_email: str) -> None:
     with tempfile.TemporaryDirectory() as td:
         base = pathlib.Path(td)
         root = base / "origin"
@@ -627,26 +683,26 @@ def run_self_test() -> None:
             "GIT_COMMITTER_NAME": "ARO Contributor",
             "GIT_COMMITTER_EMAIL": "aro-contributors" + "@users.noreply.github.com",
         }
-        subprocess.check_call(["git", "init", "-q"], cwd=root, env=git_env)
+        _git(root, "init", "-q", env=git_env)
         (root / "clean.txt").write_text("clean content\n", encoding="utf-8")
-        subprocess.check_call(["git", "add", "clean.txt"], cwd=root, env=git_env)
-        subprocess.check_call(["git", "commit", "-q", "-m", "initial clean"], cwd=root, env=git_env)
+        _git(root, "add", "clean.txt", env=git_env)
+        _git(root, "commit", "-q", "-m", "initial clean", env=git_env)
         _, clean_hist = scan_history(root)
         if clean_hist:
             raise RuntimeError(f"Clean history self-test failed: {clean_hist}")
 
-        # Commit an unlisted corpus/tex_src email without MANIFEST.md; staging MANIFEST.md in index must NOT bypass history check
+        # Staging a manifest must not exempt an email in a committed, unlisted paper.
         tex = root / "corpus/tex_src/p/paper.tex"
         tex.parent.mkdir(parents=True, exist_ok=True)
         tex_bytes = f"author {synth_email}\n".encode("utf-8")
         tex.write_bytes(tex_bytes)
-        subprocess.check_call(["git", "add", "corpus/tex_src/p/paper.tex"], cwd=root, env=git_env)
-        subprocess.check_call(["git", "commit", "-q", "-m", "add tex without manifest"], cwd=root, env=git_env)
+        _git(root, "add", "corpus/tex_src/p/paper.tex", env=git_env)
+        _git(root, "commit", "-q", "-m", "add tex without manifest", env=git_env)
         tex_sha = hashlib.sha256(tex_bytes).hexdigest()
         (root / "corpus/MANIFEST.md").write_text(
             f"{tex_sha}  corpus/tex_src/p/paper.tex\n", encoding="utf-8"
         )
-        subprocess.check_call(["git", "add", "corpus/MANIFEST.md"], cwd=root, env=git_env)
+        _git(root, "add", "corpus/MANIFEST.md", env=git_env)
         _, staged_manifest_hist = scan_history(root)
         if not any("[personal_email]" in v for v in staged_manifest_hist):
             raise RuntimeError(
@@ -658,49 +714,43 @@ def run_self_test() -> None:
         (root / "corpus/MANIFEST.md").write_text(
             f"{'0' * 64}  corpus/tex_src/p/paper.tex\n", encoding="utf-8"
         )
-        subprocess.check_call(["git", "add", "corpus/MANIFEST.md"], cwd=root, env=git_env)
-        subprocess.check_call(["git", "commit", "-q", "-m", "bad manifest hash"], cwd=root, env=git_env)
+        _git(root, "add", "corpus/MANIFEST.md", env=git_env)
+        _git(root, "commit", "-q", "-m", "bad manifest hash", env=git_env)
         (root / "corpus/MANIFEST.md").write_text(
             f"{tex_sha}  corpus/tex_src/p/paper.tex\n", encoding="utf-8"
         )
-        subprocess.check_call(["git", "add", "corpus/MANIFEST.md"], cwd=root, env=git_env)
-        subprocess.check_call(["git", "commit", "-q", "-m", "fix manifest hash"], cwd=root, env=git_env)
+        _git(root, "add", "corpus/MANIFEST.md", env=git_env)
+        _git(root, "commit", "-q", "-m", "fix manifest hash", env=git_env)
         _, mismatched_hist = scan_history(root)
         if not any("[personal_email]" in v for v in mismatched_hist):
             raise RuntimeError(
                 "History cache improperly masked older commit with mismatched MANIFEST hash!"
             )
 
-        # Commit 4: subject line with BOTH personal email and GitHub noreply email must still flag personal email
-        (root / "clean2.txt").write_text("ok\n", encoding="utf-8")
-        subprocess.check_call(["git", "add", "clean2.txt"], cwd=root, env=git_env)
-        subprocess.check_call(
-            [
-                "git",
-                "commit",
-                "-q",
-                "-m",
-                f"co-authored by {synth_email} and aro-contributors" + "@users.noreply.github.com",
-            ],
-            cwd=root,
-            env=git_env,
-        )
-        _, noreply_mix_hist = scan_history(root)
-        if not any(":meta:" in v and "[personal_email]" in v for v in noreply_mix_hist):
-            raise RuntimeError(
-                "GitHub noreply suffix improperly masked another email on the same metadata line!"
-            )
+        _test_mixed_subject(root, synth_email, git_env)
 
         shallow = base / "shallow"
-        subprocess.check_call(
-            ["git", "clone", "-q", "--depth=1", f"file://{root}", str(shallow)],
-            env=git_env,
-        )
+        _git(root, "clone", "-q", "--depth=1", f"file://{root}", str(shallow), env=git_env)
         _, shallow_hist = scan_history(shallow)
         if not any("[shallow_repository]" in v for v in shallow_hist):
             raise RuntimeError(f"Shallow history self-test missed rejection: {shallow_hist}")
 
-    # Positive cases: benign Python variables, portable paths, and SHA-256-verified corpus/tex_src email
+
+def _test_mixed_subject(root: pathlib.Path, email: str, git_env: dict[str, str]) -> None:
+    (root / "clean2.txt").write_text("ok\n", encoding="utf-8")
+    _git(root, "add", "clean2.txt", env=git_env)
+    _git(
+        root, "commit", "-q", "-m",
+        f"co-authored by {email} and aro-contributors" + "@users.noreply.github.com",
+        env=git_env,
+    )
+    _, violations = scan_history(root)
+    if not any(":meta:" in v and "[personal_email]" in v for v in violations):
+        raise RuntimeError("GitHub noreply suffix masked another email on the same metadata line!")
+
+
+def _test_positive() -> None:
+    # Benign Python variables, portable paths and SHA-256-verified primary literature.
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         (root / "learn.py").write_text(
@@ -721,25 +771,76 @@ def run_self_test() -> None:
         if violations:
             raise RuntimeError(f"Self-test positive case FAILED with unexpected violations: {violations}")
 
+
+def run_self_test() -> None:
+    """Negative and positive self-tests proving every hygiene rule triggers accurately."""
+    secret = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1"
+    email = "alice" + "@example.org"
+    rules = _test_rules(secret, email)
+    encodings = _test_encodings(secret)
+    _test_symlink()
+    _test_index(secret)
+    _test_history(email)
+    _test_positive()
     print(
-        f"PUBLIC HYGIENE SELF-TEST OK: {len(negative_cases)} content/path + {len(encoding_cases)} encoding + "
-        "1 symlink + 2 index-snapshot + 3 history (clean/uncommitted-manifest/shallow) + 2 positive controls verified (zero leak echo)"
+        f"PUBLIC HYGIENE SELF-TEST OK: {rules} content/path + {encodings} encoding + "
+        "1 symlink + 2 index-snapshot + 3 history (clean/uncommitted-manifest/shallow) + "
+        "2 positive controls verified (zero leak echo)"
     )
+
+
+def _audit(args: argparse.Namespace) -> int:
+    hashes = _load_denylist(args.private_denylist)
+    if args.self_test:
+        run_self_test()
+        return 0
+    root = args.root.resolve()
+    if args.check_range is not None:
+        count, violations = scan_range(root, args.check_range, args.legacy_header_until, hashes)
+        title = "PUBLIC RANGE HYGIENE"
+        units = "range commit and tip tree" if count == 1 else "range commits and tip tree"
+    elif args.check_history:
+        count, violations = scan_history(root, hashes)
+        title, units = "PUBLIC HISTORY HYGIENE", "reachable commits"
+    else:
+        count, violations = scan_tree(root, denylist_hashes=hashes)
+        title, units = "PUBLIC HYGIENE", "indexed blobs"
+    if not violations:
+        print(f"{title} OK: {count} {units} verified, 0 violations")
+        return 0
+    summary = f"{len(violations)} violation(s) across {count} {units}"
+    print(f"{title} FAILED ({summary}):", file=sys.stderr)
+    for violation in violations[:50]:
+        print(f"  - {violation}", file=sys.stderr)
+    if len(violations) > 50:
+        print(f"  ... and {len(violations) - 50} more", file=sys.stderr)
+    return 1
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Verify public-repository hygiene across the Git index snapshot."
+        description="Verify public-repository hygiene across the Git index or committed trees.",
+        allow_abbrev=False,
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--self-test",
         action="store_true",
         help="Run negative and positive self-tests in isolated temporary directories.",
     )
+    mode.add_argument("--check-range", metavar="BASE..HEAD", help="Audit outgoing commits and tip.")
     parser.add_argument(
+        "--legacy-header-until", metavar="COMMIT",
+        help="Allow exact base email headers through this ancestor only.",
+    )
+    parser.add_argument(
+        "--private-denylist", default=os.environ.get("AR_PRIVATE_HYGIENE_HASHES"),
+        help="Override the off-Git SHA-256 token denylist path.",
+    )
+    mode.add_argument(
         "--check-history",
         action="store_true",
-        help="Audit all commits reachable from HEAD (metadata, messages, and blobs; rejects shallow clones).",
+        help="Audit all commits reachable from HEAD, including metadata (requires a full clone).",
     )
     parser.add_argument(
         "--root",
@@ -749,40 +850,16 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if args.self_test:
-        run_self_test()
-        return 0
-
-    repo_root = args.root.resolve()
-    if args.check_history:
-        commit_count, violations = scan_history(repo_root)
-        if violations:
-            print(
-                f"PUBLIC HISTORY HYGIENE FAILED ({len(violations)} violation(s) across {commit_count} commits):",
-                file=sys.stderr,
-            )
-            for v in violations[:50]:
-                print(f"  - {v}", file=sys.stderr)
-            if len(violations) > 50:
-                print(f"  ... and {len(violations) - 50} more", file=sys.stderr)
-            return 1
-        print(f"PUBLIC HISTORY HYGIENE OK: {commit_count} reachable commits verified, 0 violations")
-        return 0
-
-    scanned, violations = scan_tree(repo_root, use_git=True)
-    if violations:
-        print(
-            f"PUBLIC HYGIENE FAILED ({len(violations)} violation(s) across {scanned} indexed blobs):",
-            file=sys.stderr,
-        )
-        for v in violations[:50]:
-            print(f"  - {v}", file=sys.stderr)
-        if len(violations) > 50:
-            print(f"  ... and {len(violations) - 50} more", file=sys.stderr)
-        return 1
-
-    print(f"PUBLIC HYGIENE OK: {scanned} indexed blobs verified, 0 violations")
-    return 0
+    if args.legacy_header_until is not None and args.check_range is None:
+        parser.error("--legacy-header-until requires --check-range")
+    try:
+        return _audit(args)
+    except HygieneError as exc:
+        print(f"PUBLIC HYGIENE ERROR: {exc}", file=sys.stderr)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        # OS and Git errors can include sensitive arguments, filenames or input data.
+        print("PUBLIC HYGIENE ERROR: cannot read denylist or repository snapshot", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

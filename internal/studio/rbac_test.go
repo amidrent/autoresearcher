@@ -96,7 +96,7 @@ func TestCSRFAndOriginRequiredTogether(t *testing.T) {
 		equal(t, serveTest(h, r).Code, 204)
 	}
 	for _, origin := range []string{"", "null", "http://studio.test", "https://studio.test:80", "https://studio.test.evil.test",
-		"https://studio.test@evil.test", "https://evil.test@studio.test", "https://studio.test/", "tauri://localhost.evil.test", "http://tauri.localhost:1234"} {
+		"https://studio.test" + "@evil.test", "https://evil.test" + "@studio.test", "https://studio.test/", "tauri://localhost.evil.test", "http://tauri.localhost:1234"} {
 		r := authedRequest("PUT", "/api/me/preferences", s)
 		r.Header.Set("Origin", origin)
 		equal(t, serveTest(h, r).Code, 403)

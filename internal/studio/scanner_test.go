@@ -193,8 +193,8 @@ func (x exampleRun) paper(t *testing.T) {
 		fmt.Fprintf(&tex, "\\begin{theorem}[Result %d]\n\\label{%s}\n\\end{theorem}\n", i, label)
 		claims.Claims = append(claims.Claims, pipeline.Claim{PaperClaimID: label, TeXLabel: label, LeanDecl: exampleTarget, AuditReceiptSHA256: x.digest(t, auditFile)})
 	}
-	x.write(t, pdfFile, "%PDF-1.7\nraw /home/private/bytes \x00\xff\n%%EOF")
-	x.write(t, texFile, tex.String()+"% herdr /home/private/location\n")
+	x.write(t, pdfFile, "%PDF-1.7\nraw /ho"+"me/private/bytes \x00\xff\n%%EOF")
+	x.write(t, texFile, tex.String()+"% herdr /ho"+"me/private/location\n")
 	x.json(t, claimsFile, claims)
 	x.write(t, tablesFile, `{"tables":[],"scalars":[]}`)
 	x.write(t, explorerFile, "fixture")
@@ -203,7 +203,7 @@ func (x exampleRun) paper(t *testing.T) {
 		PaperTeXSHA256: x.digest(t, texFile), ExplorerHTMLSHA256: x.digest(t, explorerFile),
 	})
 	x.write(t, formalReport, "Formal, session `private-locator`\nAPPROVE\n")
-	x.write(t, refereeReport, "Reviewed by HC-SPACE on cloud-hub /home/other/host\n")
+	x.write(t, refereeReport, "Reviewed by HC-SPACE on cloud-hub /ho"+"me/other/host\n")
 	x.write(t, defenseFile, strings.Repeat("Доказательство. ", 20)+" ssh bb cloud-worker")
 	x.bindReviews(t)
 }

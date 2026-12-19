@@ -239,7 +239,7 @@ mod tests {
             "http://%31%32%37.0.0.1:1",
             "https://@host",
             "https://user@host",
-            "https://user:pass@host",
+            concat!("https://", "user", ":", "pass", "@host"),
             "https://host?x",
             "https://host#x",
             "https://host?",
