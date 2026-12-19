@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"syscall"
 	"testing"
+
+	"autoresearcher/internal/novelty"
 )
 
 func hintRoot(t *testing.T) *os.Root {
@@ -25,11 +28,52 @@ func inbox(t *testing.T, root *os.Root) []HintEvent {
 	raw, err := root.ReadFile(hintInbox)
 	must(t, err)
 	var entries []HintEvent
-	must(t, json.Unmarshal(raw, &entries))
+	must(t, novelty.Decode(raw, &entries))
 	if entries == nil {
 		t.Fatal("null inbox")
 	}
 	return entries
+}
+
+func TestHintClosedStudioWire(t *testing.T) {
+	for _, ctx := range []*HintContext{nil, {}, {Anchor: "Challenge.lean#L1"}} {
+		queued := HintEvent{HintID: "h1", Status: "queued", ActorLogin: "advisor", Body: "a < b && c > d", Context: ctx}
+		// Studio uses encoding/json v1; worker snapshots use closed v2 decoding.
+		raw, err := json.Marshal(queued)
+		must(t, err)
+		events, err := parseHints(raw)
+		must(t, err)
+		if !reflect.DeepEqual(events, []HintEvent{queued}) {
+			t.Fatal(events)
+		}
+		root := hintRoot(t)
+		must(t, root.WriteFile(hintLog, raw, 0600))
+		must(t, syncHintsAtBoundary(root, 1))
+		queued.Status = "delivered"
+		if got := inbox(t, root); !reflect.DeepEqual(got, []HintEvent{queued}) {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestHintRejectsInvalidStudioRecords(t *testing.T) {
+	root := hintRoot(t)
+	for _, member := range []string{
+		`"other":1`, `"wave":null`, `"wave":-1`, `"wave":1,"wave":2`, `"ts_utc":"yesterday"`,
+		`"context":null`, `"context":{"Stage":1}`, `"context":{"stage":8}`, `"context":{"unknown":1}`,
+		`"context":{"stage":4,"stage":5}`, `"context":{"anchor":"../outside"}`, `"context":{"revision_sha256":""}`,
+		`"context":{"revision_sha256":"short"}`, `"source":"strategist_controller"`,
+	} {
+		raw := []byte(`{"hint_id":"h1","status":"queued","body":"idea",` + member + `}`)
+		must(t, root.WriteFile(hintLog, raw, 0600))
+		if _, err := ReadHints(root); err == nil || syncHintsAtBoundary(root, 1) == nil {
+			t.Fatalf("accepted invalid record %s", raw)
+		}
+	}
+	must(t, root.WriteFile(hintLog, nil, 0600))
+	if AppendHint(root, HintEvent{HintID: "h1", Status: "queued", Body: "idea", Context: &HintContext{Stage: -1}}) == nil {
+		t.Fatal("appended invalid context")
+	}
 }
 
 func TestHintFastPassBoundary(t *testing.T) {
@@ -209,5 +253,111 @@ func TestHintRefusesAliasesAndInvalidHistory(t *testing.T) {
 	must(t, root.Chmod(hintLog, 0644))
 	if _, err := ReadHints(root); err == nil {
 		t.Fatal("accepted public hints")
+	}
+}
+
+func TestBoundaryRetainsUnacknowledgedDeliveries(t *testing.T) {
+	root := hintRoot(t)
+	must(t, syncHintsAtBoundary(root, 0))
+	must(t, AppendHint(root, HintEvent{HintID: "H1", Status: "queued", Body: "a\nb"}))
+	must(t, syncHintsAtBoundary(root, 0))
+	must(t, AppendHint(root, HintEvent{HintID: "H2", Status: "queued", Body: "c"}))
+	must(t, syncHintsAtBoundary(root, 1))
+	got := inbox(t, root)
+	if len(got) != 2 || got[0].Body != "a\nb" || got[1].Body != "c" {
+		t.Fatal(got)
+	}
+	const ack = `{"hint_id":"H1","wave":1,"ts_utc":"2026-12-01T01:00:00Z"}` + "\n"
+	// A mixed batch must fail atomically, not silently ignore a foreign ID.
+	must(t, root.WriteFile(hintACK, []byte(ack+`{"hint_id":"unknown","wave":1}`), 0600))
+	if syncHintsAtBoundary(root, 2) == nil || !reflect.DeepEqual(inbox(t, root), got) {
+		t.Fatal("unknown ACK consumed a pending delivery")
+	}
+	must(t, root.WriteFile(hintACK, []byte(ack), 0600))
+	for range 2 {
+		must(t, syncHintsAtBoundary(root, 2))
+	}
+	got = inbox(t, root)
+	if len(got) != 1 || got[0].HintID != "H2" {
+		t.Fatal(got)
+	}
+	checkHintHistory(t, root)
+}
+
+func checkHintHistory(t *testing.T, root *os.Root) {
+	t.Helper()
+	events, err := ReadHints(root)
+	must(t, err)
+	if len(events) != 5 || events[1].Status != "delivered" || events[4].Status != "acknowledged" || events[4].HintID != "H1" {
+		t.Fatal(events)
+	}
+}
+
+func TestBoundaryPreservesQueuedContextUntilAcknowledged(t *testing.T) {
+	root := hintRoot(t)
+	must(t, root.WriteFile(hintLog, []byte(`{"hint_id":"legacy","status":"queued","body":"first"}`), 0600))
+	ctx := &HintContext{Stage: 4, DeclarationID: "Solution.result", Anchor: "Solution/Main.lean#L3", RevisionSHA256: digest([]byte("proof"))}
+	queued := HintEvent{HintID: "H1", Status: "queued", Body: "use induction", Context: ctx}
+	must(t, AppendHint(root, queued))
+	want := []HintEvent{{HintID: "legacy", Status: "delivered", Body: "first"}, queued}
+	want[1].Status = "delivered"
+	for wave := range 2 {
+		must(t, syncHintsAtBoundary(root, wave))
+		if items := inbox(t, root); !reflect.DeepEqual(items, want) {
+			t.Fatal(items)
+		}
+	}
+	must(t, root.WriteFile(hintACK, []byte(`{"hint_id":"H1","wave":2}`), 0600))
+	must(t, syncHintsAtBoundary(root, 2))
+	if items := inbox(t, root); !reflect.DeepEqual(items, want[:1]) {
+		t.Fatal(items)
+	}
+	events, err := ReadHints(root)
+	must(t, err)
+	if len(events) != 5 || !reflect.DeepEqual(events[1], queued) {
+		t.Fatal(events)
+	}
+	for i, change := range []HintEvent{{HintID: "H1", Status: "delivered"}, {HintID: "H1", Status: "acknowledged", Wave: 2}} {
+		change.Timestamp = events[3+i].Timestamp
+		if events[3+i] != change {
+			t.Fatal(events[3+i])
+		}
+	}
+}
+
+func TestHintLogUnterminatedFinalLineAndPrivateMode(t *testing.T) {
+	root := hintRoot(t)
+	must(t, root.WriteFile(hintLog, []byte(`{"hint_id":"a","status":"queued","body":"first"}`), 0600))
+	must(t, syncHintsAtBoundary(root, 0))
+	events, err := ReadHints(root)
+	must(t, err)
+	if len(events) != 2 || events[1].Status != "delivered" {
+		t.Fatal(events)
+	}
+	must(t, root.Chmod(hintLog, 0644))
+	if AppendHint(root, HintEvent{HintID: "b", Status: "queued"}) == nil {
+		t.Fatal("appended to permissive file")
+	}
+	must(t, root.Chmod(hintLog, 0600))
+	must(t, root.WriteFile(hintLog, []byte(`{"hint_id":"a","status":"invalid"}`), 0600))
+	if syncHintsAtBoundary(root, 1) == nil {
+		t.Fatal("unknown state accepted")
+	}
+}
+
+func TestHintBoundaryRefusesCorruptOrAliasedRecords(t *testing.T) {
+	root := hintRoot(t)
+	must(t, root.WriteFile(hintLog, []byte(`{"hint_id":"H1","status":"delivered","body":"kept"}`+"\n"), 0600))
+	must(t, syncHintsAtBoundary(root, 1))
+	if got := inbox(t, root); len(got) != 1 || got[0].Body != "kept" {
+		t.Fatal(got)
+	}
+	must(t, root.WriteFile(hintACK, []byte("broken"), 0600))
+	if syncHintsAtBoundary(root, 2) == nil {
+		t.Fatal("accepted bad ack")
+	}
+	must(t, os.Link(filepath.Join(root.Name(), hintLog), filepath.Join(root.Name(), "other")))
+	if AppendHint(root, HintEvent{}) == nil || syncHintsAtBoundary(root, 2) == nil {
+		t.Fatal("accepted hard link")
 	}
 }

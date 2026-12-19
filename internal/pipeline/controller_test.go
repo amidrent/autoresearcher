@@ -17,6 +17,7 @@ import (
 
 	"autoresearcher/internal/admission"
 	"autoresearcher/internal/admission/testdata/runfixture"
+	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/novelty/testdata/testkeys"
 	"autoresearcher/internal/proof"
 	"autoresearcher/internal/v6/verifier"
@@ -297,6 +298,120 @@ func TestWorkerFailuresAndAdmissionFence(t *testing.T) {
 	}
 }
 
+func TestTighteningFinalizesGuardAndSyncsHints(t *testing.T) {
+	t.Parallel()
+	r := sample(t)
+	admit(t, r)
+	r.Put(t, hintLog, []byte(`{"hint_id":"H1","status":"queued","body":"use compactness"}`+"\n"))
+	// The launch inbox is delivered at wave 0, before the first completion.
+	cmd := runaway + `umask 077
+grep -q compactness 04_proof/hints_inbox.json
+printf '%s\n' '{"hint_id":"H1","wave":0,"ts_utc":"2026-12-01T01:00:00Z"}' >> 04_proof/hints_ack.jsonl
+until grep -q acknowledged hints.jsonl; do sleep 0.01; done
+wave 1
+wait`
+	o := proofOptions(r, cmd)
+	o.MaxWavesOverride = 1
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	m, err := ProofRun(ctx, o)
+	g := expectStop(t, r, m, err)
+	if g.WavesCompleted != 1 || m.WavesUsed != 1 || string(load(t, r.Path(hintInbox))) != "[]" {
+		t.Fatal(g, m)
+	}
+}
+
+func TestStudioLimitsAndContextReachFastPass(t *testing.T) {
+	r := sample(t)
+	admit(t, r)
+	root, err := openDir(r.Dir)
+	must(t, err)
+	defer root.Close()
+	h := HintEvent{HintID: "h1", Status: "queued", Body: "Use reflexivity", ActorLogin: "advisor",
+		Context: &HintContext{Anchor: "Challenge.lean#L1", RevisionSHA256: r.P.ChallengeSHA256}}
+	must(t, AppendHint(root, h))
+	h.Status = "delivered"
+	svc := testServices(t, r)
+	svc.actor = func(_ context.Context, req runnerRequest) ([]byte, error) {
+		var got []HintEvent
+		if req.Role != "formalizer" || req.TimeoutSec < 1 || req.TimeoutSec > 60 ||
+			novelty.Decode(req.Evidence[hintInbox], &got) != nil || !reflect.DeepEqual(got, []HintEvent{h}) {
+			return nil, errors.New("incorrect Fast Pass limits or Studio snapshot")
+		}
+		return []byte(`{}`), nil
+	}
+	o := proofOptions(r, "")
+	o.MaxWavesOverride, o.MaxWallMinutesOverride = 1, 1
+	m, err := runEngine(t.Context(), o, svc, time.Minute)
+	if !errors.Is(err, ErrGuardStop) || m.Status != exhausted || m.Stage4Mode != fastPass {
+		t.Fatal(m, err)
+	}
+	assertEpochs(t, r, 1, 1)
+	assertACK(t, r, h.HintID, fastPassSource)
+	if got := artifact[admission.Problem](t, r, admission.ProblemPath); got.BudgetCap != r.P.BudgetCap {
+		t.Fatal("override changed intake")
+	}
+	runCheck(t, r, 4, 0, "")
+}
+
+func TestStudioOverrideCannotMaskReadmission(t *testing.T) {
+	r := sample(t)
+	admit(t, r)
+	o := proofOptions(r, "")
+	o.MaxWavesOverride = 1
+	svc := testServices(t, r)
+	svc.published = func(event string) error {
+		if event == "intake" {
+			r.P.BudgetCap.MaxWaves-- // different valid intake, same effective cap
+			admit(t, r)
+		}
+		return nil
+	}
+	if _, err := runEngine(t.Context(), o, svc, time.Minute); err == nil || !strings.Contains(err.Error(), "proof admission changed") {
+		t.Fatal("did not reject changed intake before worker launch", err)
+	}
+	assertAbsent(t, r.Path(fastPassHints), r.Path(provenancePath))
+}
+
+func TestNegativeBudgetOverridesRejected(t *testing.T) {
+	for _, o := range []ProofOptions{{MaxWallMinutesOverride: -1}, {MaxWavesOverride: -1}} {
+		if _, err := (run{}).tighten(o); err == nil {
+			t.Fatal("accepted negative budget")
+		}
+	}
+}
+
+func TestTightenedMoonshotStopsWithBarrier(t *testing.T) {
+	t.Parallel()
+	r := sample(t)
+	moonshot(t, r)
+	o := proofOptions(r, runaway+"echo 'sorry' > 04_proof/Solution/Main.lean\nwave 1\nwait")
+	o.MaxWavesOverride = 1
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	m, err := ProofRun(ctx, o)
+	g := expectStop(t, r, m, err)
+	if g.ConsecutiveStallWaves != 0 || m.Status != barrier || m.WavesUsed != 1 {
+		t.Fatal(m, g)
+	}
+	must(t, fileExists(r.Path(barrierPath)))
+}
+
+func TestTightenedWallStop(t *testing.T) {
+	t.Parallel()
+	r := sample(t)
+	admit(t, r)
+	o := proofOptions(r, runaway+"wait")
+	o.MaxWallMinutesOverride = 1
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	m, err := proofRun(ctx, o, verifier.Verify, 350*time.Millisecond)
+	g := expectStop(t, r, m, err)
+	if g.WavesCompleted != 0 || m.WallMinutes != 1 {
+		t.Fatal(g, m)
+	}
+}
+
 func TestHerdrTransport(t *testing.T) {
 	// Exercise launch, standalone delivery, session rotation and cleanup without
 	// contacting real Herdr or a model. The terminal's turn never advances.
@@ -323,6 +438,10 @@ func TestHerdrTransport(t *testing.T) {
 				t.Fatal(m, err)
 			}
 			checkDelivery(t, r, bin, o.LeanRoot)
+			goal := string(load(t, filepath.Join(bin, "goal")))
+			if !strings.Contains(goal, hintInbox) || !strings.Contains(goal, hintACK) {
+				t.Fatal("missing boundary instructions")
+			}
 		})
 	}
 }

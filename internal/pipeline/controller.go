@@ -26,6 +26,7 @@ type ProofOptions struct {
 	FastPassMinutes, MaxMidproofQueries                  int
 	Recover                                              bool
 	PollInterval                                         time.Duration
+	MaxWavesOverride, MaxWallMinutesOverride             int
 }
 
 var ErrGuardStop = errors.New("PROOF_GUARD_STOP")
@@ -39,18 +40,19 @@ type verification struct {
 
 type controller struct {
 	*run
-	store    *telemetry.Store
-	worker   worker
-	verify   verifyFunc
-	opts     verifier.Options
-	started  time.Time
-	limit    time.Duration
-	guard    GuardState
-	baseline bool
-	current  screen
-	last     verifier.Receipt
-	attempt  string
-	checking <-chan verification
+	intakeCap admission.BudgetCap // original admission, before Studio execution limits
+	store     *telemetry.Store
+	worker    worker
+	verify    verifyFunc
+	opts      verifier.Options
+	started   time.Time
+	limit     time.Duration
+	guard     GuardState
+	baseline  bool
+	current   screen
+	last      verifier.Receipt
+	attempt   string
+	checking  <-chan verification
 }
 
 // ProofRun consumes a fresh, live admission. Wave limits stop model compute;
@@ -104,11 +106,11 @@ func runEngine(ctx context.Context, opts ProofOptions, services engineServices, 
 	if opts.Recover && (!present(root, ledgerPath) || !present(root, proofDir+"/.run_mutation.lock")) {
 		return RunMeta{}, errors.New("recovery requires an existing v4 run")
 	}
-	r.lease, err = proof.AcquireRunMutationExclusive(root.Name())
+	e.lease, err = proof.AcquireRunMutationExclusive(root.Name())
 	if err != nil {
 		return RunMeta{}, err
 	}
-	defer r.lease.Close()
+	defer e.lease.Close()
 	e.pin, err = proof.PinDir(root.Name())
 	if err != nil {
 		return RunMeta{}, err
@@ -149,7 +151,31 @@ func runEngine(ctx context.Context, opts ProofOptions, services engineServices, 
 	return e.executeProof(ctx)
 }
 
+// Use a private execution copy: neither the admitted problem on disk nor its
+// clearance is rewritten. The worker and the guard see the same tighter cap.
+func (r run) tighten(opts ProofOptions) (*run, error) {
+	cap := &r.problem.BudgetCap
+	waves, wall := opts.MaxWavesOverride, opts.MaxWallMinutesOverride
+	if waves < 0 || waves > cap.MaxWaves || wall < 0 || wall > cap.MaxWallMinutes {
+		return nil, errors.New("proof budget override outside intake cap")
+	}
+	if opts.Recover && (waves != 0 || wall != 0) {
+		return nil, errors.New("--recover cannot change proof budgets")
+	}
+	if waves > 0 {
+		cap.MaxWaves = waves
+	}
+	if wall > 0 {
+		cap.MaxWallMinutes = wall
+	}
+	return &r, nil
+}
+
 func (r *run) newProofEngine(o ProofOptions, tools engineServices, minute time.Duration) (*proofEngine, error) {
+	execution, err := r.tighten(o)
+	if err != nil {
+		return nil, err
+	}
 	families, err := proofFamilies(r.problem, o.StrategistFamily)
 	if err != nil {
 		return nil, err
@@ -166,7 +192,7 @@ func (r *run) newProofEngine(o ProofOptions, tools engineServices, minute time.D
 	if o.FastPassMinutes == 0 {
 		o.FastPassMinutes = 8
 	}
-	o.FastPassMinutes = min(8, max(1, o.FastPassMinutes), r.problem.BudgetCap.MaxWallMinutes)
+	o.FastPassMinutes = min(8, max(1, o.FastPassMinutes), execution.problem.BudgetCap.MaxWallMinutes)
 	o.RunDir = r.root.Name()
 	o.PolicyPath, err = filepath.Abs(o.PolicyPath)
 	if err != nil {
@@ -194,7 +220,8 @@ func (r *run) newProofEngine(o ProofOptions, tools engineServices, minute time.D
 	if tools.verify == nil {
 		tools.verify = verifier.Verify
 	}
-	c := &controller{run: r, verify: tools.verify, opts: r.verifierOptions(o.LeanRoot), limit: time.Duration(r.problem.BudgetCap.MaxWallMinutes) * minute}
+	c := &controller{run: execution, intakeCap: r.problem.BudgetCap, verify: tools.verify,
+		opts: r.verifierOptions(o.LeanRoot), limit: time.Duration(execution.problem.BudgetCap.MaxWallMinutes) * minute}
 	e := &proofEngine{controller: c, options: o, tools: tools, minute: minute, auth: proof.Authority{TrustDir: trust, Policy: r.policy}, falsifier: proof.Falsifier{Runtime: runtime}, families: families, mode: portfolio, schedule: newScheduler(r.problem.Mode)}
 	if r.problem.Mode == admission.Standard {
 		e.mode = fastPass
@@ -221,7 +248,9 @@ func (e *proofEngine) recheck(ctx context.Context) error {
 	if err := r.liveAdmission(ctx); err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(r.problem, e.problem) || r.policy.Digest() != e.auth.Policy.Digest() {
+	// Comparing only tightened caps would hide a change in the signed intake.
+	execution, err := r.tighten(e.options)
+	if err != nil || r.problem.BudgetCap != e.intakeCap || !reflect.DeepEqual(execution.problem, e.problem) || r.policy.Digest() != e.auth.Policy.Digest() {
 		return errors.New("proof admission changed")
 	}
 	return nil
@@ -274,6 +303,11 @@ func (e *proofEngine) localTest(ctx context.Context) (RunMeta, error) {
 	if err := e.bootstrap(); err != nil {
 		return RunMeta{}, err
 	}
+	if err := syncHintsAtBoundary(e.root, 0); err != nil {
+		return RunMeta{}, err
+	}
+	// Opening SQLite, scanning or syncing hints can outlast the last
+	// seconds of a valid TTL. Recheck the signed bundle at the launch edge.
 	if err := e.freshClearance(); err != nil {
 		return RunMeta{}, err
 	}
@@ -435,7 +469,8 @@ func (c *controller) execute(parent context.Context, opts ProofOptions) (RunMeta
 	if opts.WorkerCmd != "" {
 		c.worker, err = localWorker(c.root, opts.WorkerCmd)
 		if err != nil {
-			return RunMeta{}, err
+			// Transport startup itself may consume a tightened wall budget.
+			return c.finish(time.Since(c.started), err, nil)
 		}
 	} else if c.worker.stop == nil {
 		return RunMeta{}, errors.New("local worker command required")
@@ -451,6 +486,10 @@ func (c *controller) execute(parent context.Context, opts ProofOptions) (RunMeta
 		// Verify honours cancellation; reap its sandbox before returning.
 		<-c.checking
 	}
+	return c.finish(elapsed, err, stopErr)
+}
+
+func (c *controller) finish(elapsed time.Duration, err, stopErr error) (RunMeta, error) {
 	if elapsed >= c.limit || errors.Is(err, ErrGuardStop) {
 		if err == context.DeadlineExceeded {
 			err = nil
@@ -501,6 +540,12 @@ func (c *controller) observe(ctx context.Context, result *verification) (bool, e
 	// Even a winning wave must be counted and logged exactly once.
 	accepted := c.accept(result)
 	if err := c.charge(ctx, completed); err != nil {
+		return false, err
+	}
+	if err := syncHintsAtBoundary(c.root, c.guard.WavesCompleted); err != nil {
+		if c.capped() {
+			return false, errors.Join(ErrGuardStop, err)
+		}
 		return false, err
 	}
 	if accepted {

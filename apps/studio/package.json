@@ -1,0 +1,33 @@
+{
+  "name": "research-studio",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test scripts/studio.test.mjs",
+    "audit": "node scripts/audit.mjs",
+    "tauri": "tauri",
+    "tauri:build": "npm run build && tauri build --no-bundle -- --locked",
+    "tauri:deb": "bash src-tauri/scripts/deb.sh",
+    "tauri:smoke": "node src-tauri/scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/ibm-plex-sans": "5.3.1",
+    "@fontsource-variable/jetbrains-mono": "5.3.1",
+    "katex": "0.19.1",
+    "lucide-react": "1.94.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "apca-w3": "0.1.9",
+    "playwright-core": "1.66.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.4"
+  }
+}

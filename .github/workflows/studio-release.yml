@@ -1,0 +1,132 @@
+name: Studio desktop artifacts
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['studio-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # Protected, owner-provisioned environments, one disposable owner per OS.
+    # Point them only at an HTTPS staging ar-studio with a COPY of the BSU T-1
+    # pilot. Never use production credentials. Missing secrets fail the smoke.
+    environment: studio-staging-${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/studio
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/studio/package-lock.json
+      - name: Install Linux bundle and WebView dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64 xvfb xauth
+      - name: Install pinned Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy --no-self-update
+          rustup override set 1.100.0
+      - name: Build shared frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Verify desktop shell and live loopback tests
+        working-directory: apps/studio/src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Build and inspect Linux .deb and .AppImage
+        if: runner.os == 'Linux'
+        run: |
+          (cd src-tauri && cargo build --release --features custom-protocol --locked)
+          # On UID/GID > 999999 the Tauri ar headers overflow. deb.sh copies
+          # Tauri data + control, runs dpkg-deb --build --root-owner-group,
+          # then checks --info, --contents, ownership, md5sums and binary identity.
+          bash src-tauri/scripts/deb.sh
+          npm run tauri -- bundle --ci --bundles appimage --features custom-protocol --no-binary-patching
+          cd src-tauri/target
+          mkdir packages
+          cp release/bundle/deb/*.deb release/bundle/appimage/*.AppImage packages/
+          dpkg-deb --extract packages/*.deb "$RUNNER_TEMP/studio"
+          echo "STUDIO_CLIENT=$RUNNER_TEMP/studio/usr/bin/ar-studio-desktop" >> "$GITHUB_ENV"
+      - name: Build Windows MSI and NSIS installers and extract MSI payload
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm run tauri -- build --ci --bundles 'msi,nsis' -- --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location src-tauri/target
+          New-Item -ItemType Directory packages | Out-Null
+          $msi = (Get-Item release/bundle/msi/*.msi).FullName
+          $exe = (Get-Item release/bundle/nsis/*.exe).FullName
+          Copy-Item $msi,$exe packages/
+          $dir = Join-Path $env:RUNNER_TEMP 'studio'
+          $argsList = "/a `"$msi`" /qn TARGETDIR=`"$dir`""
+          $unpack = Start-Process msiexec.exe -ArgumentList $argsList -Wait -PassThru
+          if ($unpack.ExitCode) { exit $unpack.ExitCode }
+          $client = @(Get-ChildItem $dir -Recurse -File -Filter ar-studio-desktop.exe)
+          if ($client.Count -ne 1) { throw 'Expected one installed Studio binary' }
+          "STUDIO_CLIENT=$($client[0].FullName)" >> $env:GITHUB_ENV
+      - name: Build macOS DMG and preserve .app permissions in ZIP
+        if: runner.os == 'macOS'
+        run: |
+          npm run tauri -- build --ci --bundles app,dmg -- --locked
+          cd src-tauri/target
+          mkdir packages
+          cp release/bundle/dmg/*.dmg packages/
+          app=(release/bundle/macos/*.app)
+          test -x "${app[0]}/Contents/MacOS/ar-studio-desktop"
+          plutil -extract NSAppTransportSecurity.NSExceptionDomains xml1 -o - "${app[0]}/Contents/Info.plist" | grep -q '<key>127.0.0.1</key>'
+          ditto -c -k --keepParent "${app[0]}" packages/Research-Studio.app.zip
+          echo "STUDIO_CLIENT=$PWD/${app[0]}/Contents/MacOS/ar-studio-desktop" >> "$GITHUB_ENV"
+
+      - name: Packaged WebView smoke — config, owner login, CSRF, audit SSE, PDF SHA-256, logout
+        shell: bash
+        env:
+          STUDIO_STAGING_URL: ${{ secrets.STUDIO_STAGING_URL }}
+          STUDIO_STAGING_LOGIN: ${{ secrets.STUDIO_STAGING_LOGIN }}
+          STUDIO_STAGING_PASSWORD: ${{ secrets.STUDIO_STAGING_PASSWORD }}
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a npm run tauri:smoke -- "$STUDIO_CLIENT" --staging
+            APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a npm run tauri:smoke -- src-tauri/target/packages/*.AppImage --staging
+          else
+            npm run tauri:smoke -- "$STUDIO_CLIENT" --staging
+          fi
+      - name: Generate and verify SHA-256 checksums
+        shell: bash
+        working-directory: apps/studio/src-tauri/target/packages
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            shasum -a 256 ./* > SHA256SUMS
+            shasum -a 256 --check SHA256SUMS
+          else
+            sha256sum ./* > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          fi
+      - name: Upload installers and checksums only
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: studio-${{ matrix.os }}-${{ github.sha }}
+          path: apps/studio/src-tauri/target/packages/
+          if-no-files-found: error
+          compression-level: 0

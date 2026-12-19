@@ -1,0 +1,69 @@
+@media (max-width: 1000px) {
+  .splitter { display: none; }
+  .workspace.split { grid-template-rows: 36px minmax(0, 55fr) minmax(0, 45fr); }
+  dialog.drawer { width: min(440px, 100vw); height: 100dvh; max-height: 100dvh; max-width: 100vw; margin: 0 0 0 auto; border-radius: 0; border: 0; }
+  dialog.drawer:has(.sidebar) { margin: 0 auto 0 0; width: min(312px, 94vw); }
+  dialog.drawer:has(.focused) { width: 100vw; }
+  .drawer > section { height: 100%; max-height: none; }
+  .drawer > section > header { display: none; }
+  .drawer .sidebar, .drawer .inspector { flex: 1; }
+  .account > svg:first-child { display: block; }
+  .account :is(span, strong, svg:last-child), .control span { display: none; }
+  .account { margin-left: 0; }
+  .mast .control, .mast .account { justify-content: center; padding: 0; width: 32px; }
+}
+@media (max-width: 640px) {
+  .bar { padding: 0 10px; height: 48px; gap: 5px; }
+  .icon, .mast .control, .mast .account, .tools .icon, .log-head .icon, .source-tools .icon, .zoom .icon, .inspector > .bar .icon { width: 44px; height: 44px; }
+  button, summary, .picker-menu [role="option"] { min-height: 44px; }
+  input:not([type="checkbox"]), textarea { font-size: 16px; }
+  .mast { padding: 0 4px; gap: 0; }
+  .mast h1 { display: none; }
+  .mast h1[data-tauri-drag-region] { display: block; min-width: 28px; margin: 0; }
+  .mast .run-name { flex: 1; max-width: none; padding: 0 1px; font-size: 13px; }
+  .mast .dot { top: 9px; right: 9px; }
+  .stage-rail { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 44px auto; height: auto; padding: 0 7px; gap: 0; }
+  .stage-rail nav { gap: 0; }
+  .stage-rail nav button { position: static; justify-content: center; flex: 1; padding: 0; }
+  .stage-rail nav .stage-preview { left: 10px; top: 100%; }
+  .hidden-inputs { left: 6px; bottom: 8px; max-width: 45%; }
+  .node-popover { padding-block: 4px; }
+  .node-popover .icon { width: 44px; height: 44px; }
+  .stage-detail { padding-block: 7px; }
+  .stage-controls { gap: 4px; }
+  .stage-detail .key, .stage-detail input, .notes .key { min-height: 44px; }
+  .stage-rail nav button span:first-of-type { color: inherit; }
+  .metrics { justify-content: space-between; min-height: 28px; gap: 6px; flex-wrap: wrap; padding: 0 6px; }
+  .metrics .run-status { gap: 4px; }
+  .tools { padding: 0 6px; gap: 0; height: 48px; }
+  .tools .picker { max-width: calc(100% - 230px); }
+  .modes { background: transparent; box-shadow: none; padding: 0; flex: none; }
+  .modes button { border-radius: 0; padding: 0 8px; border-bottom: 1px solid transparent; }
+  .modes button[aria-pressed="true"] { border-color: var(--accent); background: transparent; box-shadow: none; }
+  .workspace { grid-template-rows: 48px minmax(0, 1fr); }
+  .workspace.split { grid-template-rows: 48px minmax(0, 55fr) minmax(0, 45fr); }
+  .zoom { right: 10px; bottom: 8px; }
+  .zoom button { min-width: 44px; padding: 0 4px; }
+  .log-head { padding-left: 15px; gap: 0; }
+  .event { padding: 0 13px; }
+  .event > summary { min-height: 48px; }
+  .event-content { margin-left: 22px; }
+  .focused .reader .prose { padding: 16px; font-size: 15px; }
+  .report-ref, .math-source { min-height: 0; }
+  .source-tools { height: 48px; gap: 0; padding-inline: 4px; }
+  .source-tools .picker:nth-child(2) > button { width: 44px; justify-content: center; }
+  .source-tools .picker:nth-child(2) > button > span { display: none; }
+  .claim-nav { flex-wrap: wrap; }
+  .settings-tabs { flex-wrap: wrap; }
+  .settings-tabs button { padding: 6px; }
+  .saved-themes form { flex-wrap: wrap; }
+  .saved-themes form input { flex: 1 1 135px; }
+  .swatches { flex-wrap: wrap; }
+  .swatches button { flex-basis: 28%; }
+  .dialog-body { padding: 16px; }
+  .budget button { width: 100%; }
+}
+@media (max-width: 375px) {
+  .tools .modes button { padding-inline: 5px; }
+  .tools .picker { max-width: calc(100% - 210px); }
+}

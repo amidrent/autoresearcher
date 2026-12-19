@@ -1,0 +1,1 @@
+Build the Studio Vite bundle in dist/ before packaging ar-studio. No UI is served without dist/index.html.

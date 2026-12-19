@@ -2,8 +2,7 @@ package pipeline
 
 import (
 	"bytes"
-	"encoding/json"
-	strict "encoding/json/v2"
+	json "encoding/json/v2"
 	"errors"
 	"io"
 	"io/fs"
@@ -12,7 +11,10 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/proof"
 )
 
@@ -28,24 +30,48 @@ const (
 // additionally serializes the entire read/fold/append with Studio processes.
 var hintsMu sync.Mutex
 
-// HintContext and HintEvent are the Research Studio v2 wire contract. Source
-// is private to the ACK log; root lifecycle events never repeat hint prose.
+// HintContext identifies the evidence the author was looking at when queuing a hint.
 type HintContext struct {
-	Stage          int    `json:"stage,omitempty"`
-	DeclarationID  string `json:"declaration_id,omitempty"`
-	Anchor         string `json:"anchor,omitempty"`
-	RevisionSHA256 string `json:"revision_sha256,omitempty"`
+	Stage          int    `json:"stage,omitzero"`
+	DeclarationID  string `json:"declaration_id,omitzero"`
+	Anchor         string `json:"anchor,omitzero"`
+	RevisionSHA256 string `json:"revision_sha256,omitzero"`
 }
 
+func validHintReference(s string) bool {
+	return utf8.ValidString(s) && utf8.RuneCountInString(s) <= 256 && strings.IndexFunc(s, unicode.IsControl) < 0 &&
+		!strings.Contains(s, "..") && !strings.HasPrefix(s, "/") && !strings.Contains(s, `\`)
+}
+
+// Valid checks optional context both at Studio submission and on disk replay.
+// Studio separately binds a supplied revision to the actual target artifact.
+func (c *HintContext) Valid() bool {
+	return c == nil || c.Stage >= 0 && c.Stage <= 7 && validHintReference(c.Anchor) && validHintReference(c.DeclarationID) &&
+		(c.RevisionSHA256 == "" || shaPattern.MatchString(c.RevisionSHA256))
+}
+
+// HintEvent is the wire contract shared by the controller and Studio. Source
+// is private to the ACK log; root lifecycle events never repeat hint prose.
 type HintEvent struct {
 	HintID     string       `json:"hint_id"`
 	Status     string       `json:"status"`
-	ActorLogin string       `json:"actor_login,omitempty"`
-	Body       string       `json:"body,omitempty"`
+	ActorLogin string       `json:"actor_login,omitzero"`
+	Body       string       `json:"body,omitzero"`
 	Wave       int          `json:"wave"`
 	Timestamp  string       `json:"ts_utc"`
-	Context    *HintContext `json:"context,omitempty"`
-	Source     string       `json:"source,omitempty"`
+	Context    *HintContext `json:"context,omitzero"`
+	Source     string       `json:"source,omitzero"`
+}
+
+func (e HintEvent) valid() bool {
+	if strings.TrimSpace(e.HintID) == "" || e.Wave < 0 || !e.Context.Valid() {
+		return false
+	}
+	if e.Timestamp == "" {
+		return true
+	}
+	_, err := time.Parse(time.RFC3339Nano, e.Timestamp)
+	return err == nil
 }
 
 func hintIdentity(root *os.Root, name string, f *os.File) (os.FileInfo, error) {
@@ -108,8 +134,26 @@ func parseHints(raw []byte) ([]HintEvent, error) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		var event HintEvent
-		if strict.Unmarshal(line, &event, strict.RejectUnknownMembers(true)) != nil || strings.TrimSpace(event.HintID) == "" || event.Wave < 0 {
+		// Legacy Studio rows can omit wave/time, and ACKs can omit status.
+		// Keep those omissions local to JSONL, not the full worker inbox.
+		var row struct {
+			HintEvent
+			Status    string  `json:"status,omitzero"`
+			Wave      *int    `json:"wave,omitzero"`
+			Timestamp *string `json:"ts_utc,omitzero"`
+		}
+		if novelty.Decode(line, &row) != nil || row.Wave == nil && (row.Status == "" || row.Status == "acknowledged") {
+			return nil, errors.New("invalid proof hint record")
+		}
+		event := row.HintEvent
+		event.Status = row.Status
+		if row.Wave != nil {
+			event.Wave = *row.Wave
+		}
+		if row.Timestamp != nil {
+			event.Timestamp = *row.Timestamp
+		}
+		if !event.valid() {
 			return nil, errors.New("invalid proof hint record")
 		}
 		out = append(out, event)
@@ -133,7 +177,14 @@ func ReadHints(root *os.Root) ([]HintEvent, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseHints(data)
+	events, err := parseHints(data)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := foldHints(events); err != nil {
+		return nil, err
+	}
+	return events, nil
 }
 
 // Preserve even an unterminated final Studio record. One append per batch;
@@ -146,11 +197,13 @@ func appendHints(root *os.Root, name string, f *os.File, previous []byte, events
 	if len(previous) > 0 && previous[len(previous)-1] != '\n' {
 		data.WriteByte('\n')
 	}
-	enc := json.NewEncoder(&data)
 	for _, event := range events {
-		if err := enc.Encode(event); err != nil {
+		line, err := json.Marshal(event)
+		if err != nil {
 			return err
 		}
+		data.Write(line)
+		data.WriteByte('\n')
 		if len(previous)+data.Len() > maxSource {
 			return errUnsafe
 		}
@@ -171,6 +224,9 @@ func appendHints(root *os.Root, name string, f *os.File, previous []byte, events
 
 // AppendHint is Studio's append-only producer interface.
 func AppendHint(root *os.Root, event HintEvent) error {
+	if !event.valid() {
+		return errors.New("invalid proof hint record")
+	}
 	hintsMu.Lock()
 	defer hintsMu.Unlock()
 	f, err := lockHints(root, hintLog, true)
@@ -235,7 +291,7 @@ func fastPassDelivery(root *os.Root) (map[string]bool, error) {
 	defer f.Close()
 	data, err := hintBytes(root, fastPassHints, f)
 	var ids []string
-	if err != nil || strict.Unmarshal(data, &ids) != nil || ids == nil {
+	if err != nil || novelty.Decode(data, &ids) != nil || ids == nil {
 		return nil, errors.New("invalid Fast Pass delivery")
 	}
 	out := map[string]bool{}
