@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -43,16 +45,61 @@ type Budget struct {
 	slots [3]os.FileInfo
 }
 
+func validateHomeDir(home string) (string, error) {
+	if !filepath.IsAbs(home) || filepath.Clean(home) != home || home == "/" || strings.ContainsAny(home, "\x00\r\n") {
+		return "", ErrUnsafePath
+	}
+	return home, nil
+}
+
+func parsePasswdHome(raw []byte, uid string) (string, error) {
+	line := strings.TrimSuffix(string(raw), "\n")
+	if strings.ContainsAny(line, "\x00\r\n") {
+		return "", ErrUnsafePath
+	}
+	fields := strings.SplitN(line, ":", 8)
+	if len(fields) != 7 || fields[0] == "" || fields[2] != uid {
+		return "", ErrUnsafePath
+	}
+	return validateHomeDir(fields[5])
+}
+
+func lookupNSSHome(uid string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/getent", "passwd", uid)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
+	raw, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("getent passwd: %w", err)
+	}
+	return parsePasswdHome(raw, uid)
+}
+
+func ownerHomeDir(uid string) (string, error) {
+	entry, err := user.LookupId(uid)
+	if err != nil {
+		return lookupNSSHome(uid)
+	}
+	if entry.Uid != uid {
+		return "", ErrUnsafePath
+	}
+	// Without cgo, LookupId can also return a cached Current synthesized
+	// from USER and HOME for a missing local UID. Its Name is always empty;
+	// confirm ambiguous records via NSS rather than trusting the environment.
+	if entry.Name == "" && uid == strconv.Itoa(os.Getuid()) {
+		return lookupNSSHome(uid)
+	}
+	return validateHomeDir(entry.HomeDir)
+}
+
 func budgetPath() (string, error) {
 	uid := strconv.Itoa(os.Geteuid())
-	entry, err := user.LookupId(uid)
+	home, err := ownerHomeDir(uid)
 	if err != nil {
 		return "", err
 	}
-	if entry.Uid != uid || !filepath.IsAbs(entry.HomeDir) || filepath.Clean(entry.HomeDir) != entry.HomeDir || entry.HomeDir == "/" {
-		return "", ErrUnsafePath
-	}
-	return filepath.Join(entry.HomeDir, ".local", "state", "autoresearcher", "lean-budget-"+uid), nil
+	return filepath.Join(home, ".local", "state", "autoresearcher", "lean-budget-"+uid), nil
 }
 
 // NewBudget never consults HOME, XDG_RUNTIME_DIR, TMPDIR or a run/trust root.

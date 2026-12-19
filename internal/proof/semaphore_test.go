@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -23,11 +22,57 @@ func testBudget(t *testing.T, path string) *Budget {
 	return b
 }
 
+func TestParsePasswdHome(t *testing.T) {
+	const record = "worker:x:123:456::/srv/worker:/bin/sh"
+	for _, raw := range []string{record, record + "\n"} {
+		if got, err := parsePasswdHome([]byte(raw), "123"); err != nil || got != "/srv/worker" {
+			t.Fatalf("valid record: got %q, %v", got, err)
+		}
+	}
+	for name, raw := range map[string]string{
+		"empty":         "",
+		"truncated":     "worker:x:123:456::/srv/worker",
+		"extra field":   record + ":extra",
+		"multiple rows": record + "\n" + record + "\n",
+		"blank row":     record + "\n\n",
+		"wrong uid":     "worker:x:124:456::/srv/worker:/bin/sh",
+		"relative":      "worker:x:123:456::srv/worker:/bin/sh",
+		"root":          "worker:x:123:456::/:/bin/sh",
+		"unclean":       "worker:x:123:456::/srv/../worker:/bin/sh",
+		"nul":           "worker:x:123:456::/srv/worker\x00:/bin/sh",
+	} {
+		if got, err := parsePasswdHome([]byte(raw), "123"); !errors.Is(err, ErrUnsafePath) || got != "" {
+			t.Errorf("%s: got %q, %v", name, got, err)
+		}
+	}
+}
+
+func TestBudgetPathScrambledEnv(t *testing.T) {
+	if want := os.Getenv("V4_TEST_BUDGET_PATH"); want != "" {
+		got, err := budgetPath()
+		if err != nil || got != want {
+			t.Fatal("budget changed under scrambled environment", err)
+		}
+		return
+	}
+	want, err := budgetPath()
+	must(t, err)
+	// Start with a fresh os/user.Current cache, both with and without USER.
+	for _, user := range []string{"", "worker"} {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestBudgetPathScrambledEnv$")
+		cmd.Env = []string{"V4_TEST_BUDGET_PATH=" + want, "USER=" + user, "PATH=/nonexistent",
+			"HOME=/nonexistent", "XDG_RUNTIME_DIR=/nonexistent", "TMPDIR=/nonexistent"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("USER=%q: %v: %s", user, err, out)
+		}
+	}
+}
+
 func TestBudgetAuthority(t *testing.T) {
 	uid := strconv.Itoa(os.Geteuid())
-	u, err := user.LookupId(uid)
+	home, err := ownerHomeDir(uid)
 	must(t, err)
-	want := filepath.Join(u.HomeDir, ".local/state/autoresearcher", "lean-budget-"+uid)
+	want := filepath.Join(home, ".local/state/autoresearcher", "lean-budget-"+uid)
 	for range 2 {
 		for _, key := range []string{"HOME", "XDG_RUNTIME_DIR", "TMPDIR", "AR_TRUST_DIR"} {
 			t.Setenv(key, t.TempDir())

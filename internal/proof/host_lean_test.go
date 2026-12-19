@@ -12,7 +12,6 @@ import (
 	"maps"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -107,9 +106,9 @@ func hostBudget(t *testing.T) *Budget {
 	must(t, err)
 	t.Cleanup(func() { must(t, b.Close()) })
 	uid := strconv.Itoa(os.Geteuid())
-	pw, err := user.LookupId(uid)
+	home, err := ownerHomeDir(uid)
 	must(t, err)
-	if b.dir.path != filepath.Join(pw.HomeDir, ".local/state/autoresearcher/lean-budget-"+uid) {
+	if b.dir.path != filepath.Join(home, ".local/state/autoresearcher/lean-budget-"+uid) {
 		t.Fatal("budget is not rooted at the passwd home")
 	}
 	return b

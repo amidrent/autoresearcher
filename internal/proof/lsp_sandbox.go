@@ -12,7 +12,6 @@ import (
 	"maps"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -153,14 +152,14 @@ func loadLeanRuntime(r ToolRuntime) (*leanRuntime, error) {
 		return nil, err
 	}
 	uid := strconv.Itoa(os.Geteuid())
-	owner, err := user.LookupId(uid)
+	home, err := ownerHomeDir(uid)
 	if err != nil {
 		lake.Close()
 		return nil, err
 	}
 	elan := os.Getenv("ELAN_HOME")
 	if elan == "" {
-		elan = filepath.Join(owner.HomeDir, ".elan")
+		elan = filepath.Join(home, ".elan")
 	}
 	tc := strings.NewReplacer("/", "--", ":", "---").Replace(strings.TrimSpace(string(pin)))
 	tcPath := filepath.Join(elan, "toolchains", tc)
