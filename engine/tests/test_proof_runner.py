@@ -52,6 +52,21 @@ def turn(tmp_path):
         yield args, req, rw, sock
 
 
+def test_strategist_prompt_allows_only_controller_mediated_lookups():
+    prompt = RUN["prompt"]("strategist", "nonce")
+    assert "Never delegate, contact external services directly, or disclose private material" in prompt
+    assert ("returning public controller-mediated midproof_queries in structured_json is allowed "
+            "when can_request_lookup is true.") in prompt
+    assert "Never delegate, contact external services or disclose private material." not in prompt
+
+
+@pytest.mark.parametrize("role", ["formalizer", "simplify-finder", "simplify-editor"])
+def test_non_strategist_prompt_forbids_external_contact(role):
+    prompt = RUN["prompt"](role, "nonce")
+    assert "Never delegate, contact external services or disclose private material." in prompt
+    assert "midproof_queries" not in prompt
+
+
 @pytest.mark.parametrize("role", sorted(RUN["RO"] | RUN["RW"]))
 @pytest.mark.parametrize("family", ["google", "openai"])
 def test_namespace_and_role_tools(tmp_path, role, family):

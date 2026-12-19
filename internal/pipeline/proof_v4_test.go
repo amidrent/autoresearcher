@@ -737,6 +737,19 @@ type proofTransport func(*http.Request) (*http.Response, error)
 
 func (f proofTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestV4StrategistTaskPublicLookupGuidance(t *testing.T) {
+	for _, guidance := range []string{
+		"When can_request_lookup is true",
+		"a delivered hint requests a public lookup",
+		"populate midproof_queries with {source,query,branch_id,top_k}",
+		"only words from problem.json public_search_terms, basic math terms, or Mathlib types",
+	} {
+		if !strings.Contains(strategistTask, guidance) {
+			t.Errorf("strategistTask missing %q", guidance)
+		}
+	}
+}
+
 func TestV4StrategistTokenAndMandatoryQueryDispositions(t *testing.T) {
 	t.Parallel()
 	for _, omit := range []bool{true, false} {
