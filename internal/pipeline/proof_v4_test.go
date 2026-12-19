@@ -750,6 +750,76 @@ func TestV4StrategistTaskPublicLookupGuidance(t *testing.T) {
 	}
 }
 
+func TestV4StrategistPrivateMidproofQuerySkippedSafely(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                string
+		wantHTTP, wantTurns int
+	}{
+		{"all_private", 0, 1},
+		{"mixed", 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := sample(t)
+			moonshot(t, r)
+			svc := testServices(t, r)
+			public := proof.MidproofQuery{Source: "arxiv_api", Query: "public mathematics", TopK: 1, BranchID: "b01"}
+			private := public
+			private.Query += " " + r.P.TargetDecl
+			var requests, turns int
+			svc.transport = proofTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.URL.Host != "export.arxiv.org" || req.URL.Query().Get("search_query") != `all:"public mathematics"` {
+					return nil, errors.New("unexpected external query")
+				}
+				const feed = `<feed xmlns="http://www.w3.org/2005/Atom"></feed>`
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(feed))}, nil
+			})
+			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "formalizer" {
+					return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(solution), 0600)
+				}
+				turns++
+				p := testPlan("blueprint", testBranch("b01", testNode("base", "True")))
+				if turns == 1 {
+					p.MidproofQueries = []proof.MidproofQuery{private}
+					if tc.wantHTTP == 1 {
+						p.MidproofQueries = append(p.MidproofQueries, public)
+					}
+				} else {
+					var prior proof.BlueprintPlan
+					must(t, novelty.Decode(req.Evidence[blueprintPath], &prior))
+					if !slices.Equal(prior.MidproofQueries, []proof.MidproofQuery{public}) || strings.Contains(req.Task, private.Query) {
+						t.Fatal("rejected query leaked into refinement")
+					}
+					if len(req.Evidence[proofDir+"/retrieved_refs/q-001.json"]) == 0 || !strings.Contains(req.Task, "Required dispositions: q-001 (1 unauthorized query blocked by privacy filter with 0 external calls.)") {
+						t.Fatal("missing public lookup or refinement instructions")
+					}
+					p.QueryDispositions = []proof.QueryDisposition{{QueryID: "q-001", Disposition: "discarded", DiscardReason: "No hits"}}
+				}
+				return novelty.Canonical(p)
+			}
+			m, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
+			must(t, err)
+			if m.Status != proved || requests != tc.wantHTTP || turns != tc.wantTurns {
+				t.Fatalf("status=%s HTTP calls=%d strategist turns=%d", m.Status, requests, turns)
+			}
+			plan := artifact[proof.BlueprintPlan](t, r, blueprintPath)
+			if plan.MidproofQueries == nil || len(plan.MidproofQueries) != 0 {
+				t.Fatal("expected empty midproof_queries in final plan")
+			}
+			if tc.wantHTTP == 0 {
+				assertAbsent(t, r.Path(tracePath))
+				return
+			}
+			trace := artifact[proof.CitationsTrace](t, r, tracePath)
+			if len(trace.Entries) != 1 || trace.Entries[0].QueryID != "q-001" || trace.Entries[0].QuerySHA256 != digest([]byte(public.Query)) || trace.Entries[0].Status != "delivered" {
+				t.Fatal("expected only the public lookup in citations trace")
+			}
+		})
+	}
+}
+
 func TestV4StrategistTokenAndMandatoryQueryDispositions(t *testing.T) {
 	t.Parallel()
 	for _, omit := range []bool{true, false} {

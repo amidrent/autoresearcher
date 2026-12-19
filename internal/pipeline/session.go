@@ -150,15 +150,20 @@ func (e *proofEngine) lookup(ctx context.Context, turn *proof.StrategistTurn, p 
 	if e.refined || len(p.MidproofQueries) > e.options.MaxMidproofQueries {
 		return nil, proof.ErrMidproofQuota
 	}
-	e.refined = true
 	client := proof.Retriever{RunDir: e.root.Name(), PolicyPath: e.policyPath, CredentialsEnv: e.options.CredentialsEnv, MaxQueries: e.options.MaxMidproofQueries, StrategistTokenFile: turn.TokenFile(), Transport: e.tools.transport}
 	branches := byBranch(p.Branches)
 	var delivered []string
+	var accepted []proof.MidproofQuery
+	var rejected int
 	for _, q := range p.MidproofQueries {
 		if _, ok := branches[q.BranchID]; !ok {
 			return nil, proof.ErrInvalid
 		}
 		refs, err := client.Lookup(ctx, q)
+		if errors.Is(err, proof.ErrPrivateQuery) {
+			rejected++
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -168,13 +173,22 @@ func (e *proofEngine) lookup(ctx context.Context, turn *proof.StrategistTurn, p 
 		}
 		req.Evidence[proofDir+"/retrieved_refs/"+refs.QueryID+".json"] = raw
 		delivered = append(delivered, refs.QueryID)
+		accepted = append(accepted, q)
 	}
+	if len(delivered) == 0 {
+		return nil, nil
+	}
+	e.refined = true
+	p.MidproofQueries = accepted
 	raw, err := novelty.Canonical(p)
 	if err != nil {
 		return nil, err
 	}
 	req.Evidence[blueprintPath] = raw
 	req.Task += "\nRefine that plan in the same mode using the retrieved_refs files. No more queries. Required dispositions: " + strings.Join(delivered, ", ")
+	if rejected > 0 {
+		req.Task += fmt.Sprintf(" (%d unauthorized query blocked by privacy filter with 0 external calls.)", rejected)
+	}
 	return delivered, nil
 }
 
@@ -211,6 +225,9 @@ func (e *proofEngine) askStrategist(ctx context.Context, mode string, split *spl
 			return err
 		}
 		delivered, err = e.lookup(ctx, turn, plan, &req)
+		if err == nil && len(delivered) == 0 {
+			plan.MidproofQueries = []proof.MidproofQuery{}
+		}
 		return err
 	}
 	if err = ask(); err == nil && len(delivered) > 0 {
