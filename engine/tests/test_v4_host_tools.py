@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import select
 import signal
 import subprocess
@@ -271,3 +272,176 @@ def test_real_mcp_catalog_goal_and_disabled_tools(tmp_path):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 raise
+
+
+NODE_BIN = "/usr/bin/node"
+PROOF_RUNNER = runpy.run_path(str(REPO / "scripts/ar-proof-runner.py"))
+NODE_DRIVER = r'''import {pathToFileURL} from "node:url";
+const [, , mode, adapterPath] = process.argv;
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+const mod = await import(pathToFileURL(adapterPath).href);
+if (mode === "format") {
+  process.stdout.write(JSON.stringify(input.map(item => mod.formatReply(item))));
+} else if (mode === "render") {
+  const out = input.map(item => {
+    const component = mod.renderResult(item.result, item.options, item.theme, item.context);
+    if (!component || typeof component.render !== "function" || typeof component.invalidate !== "function") {
+      throw new Error("renderResult did not return a Component");
+    }
+    const lines = component.render(item.width);
+    component.invalidate();
+    const widths = lines.map(line => mod.visibleWidth(line));
+    return {lines, widths};
+  });
+  process.stdout.write(JSON.stringify(out));
+} else {
+  throw new Error("unknown mode");
+}
+'''
+
+
+def node_eval(tmp_path, mode, payload):
+    assert Path(NODE_BIN).is_file(), "host /usr/bin/node is required"
+    adapter = tmp_path / "ar-tools.mjs"
+    adapter.write_text(PROOF_RUNNER["TOOL_ADAPTER"], encoding="utf-8")
+    driver = tmp_path / "driver.mjs"
+    driver.write_text(NODE_DRIVER, encoding="utf-8")
+    proc = subprocess.run(
+        [NODE_BIN, str(driver), mode, str(adapter)],
+        input=json.dumps(payload), text=True, encoding="utf-8",
+        capture_output=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def display_width(text):
+    width = 0
+    for ch in text:
+        cp = ord(ch)
+        if cp in (0x200b, 0x200c, 0x200d, 0xfeff) or 0x300 <= cp <= 0x36f or 0xfe00 <= cp <= 0xfe0f:
+            continue
+        if (0x1100 <= cp <= 0x115f or 0x2e80 <= cp <= 0xa4cf or 0xac00 <= cp <= 0xd7a3
+                or 0xf900 <= cp <= 0xfaff or 0xfe30 <= cp <= 0xfe6f or 0xff01 <= cp <= 0xff60
+                or 0x1f300 <= cp <= 0x1faff or 0x20000 <= cp <= 0x3fffd):
+            width += 2
+        else:
+            width += 1
+    return width
+
+
+def test_node_tool_adapter_format_reply(tmp_path):
+    cases = [
+        {
+            "content": [{"type": "text", "text": '{"b":2,"a":1}'}],
+            "structuredContent": {"a": 1, "b": 2},
+        },
+        {
+            "content": [{"type": "text", "text": '{"a":1,"b":2}'}],
+            "structuredContent": {"b": 2, "a": 1},
+        },
+        {
+            "content": [{"type": "text", "text": "plain output"}],
+            "structuredContent": None,
+        },
+        {
+            "content": [{"type": "text", "text": "error: bad proof"}],
+            "structuredContent": {"code": "E1"},
+            "isError": True,
+        },
+        {
+            "content": [
+                {"type": "text", "text": ' {"a": 1} '},
+                {"type": "text", "text": "diagnostic: line 3"},
+                {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+            ],
+            "structuredContent": {"a": 1},
+        },
+        {
+            "content": [{"type": "text", "text": "[1,2]"}],
+            "structuredContent": [1, 2],
+        },
+        {
+            "content": [],
+            "structuredContent": {"x": 1},
+            "isError": True,
+        },
+        {
+            "content": [],
+            "structuredContent": None,
+        },
+    ]
+    results = node_eval(tmp_path, "format", cases)
+    assert all("fullText" not in item["details"] for item in results)
+    assert results[0] == {
+        "content": [{"type": "text", "text": '{"a":1,"b":2}'}],
+        "details": {"structured": {"a": 1, "b": 2}, "isError": False},
+    }
+    assert results[1]["content"] == [{"type": "text", "text": '{"b":2,"a":1}'}]
+    assert results[1]["details"] == {"structured": {"b": 2, "a": 1}, "isError": False}
+    assert results[2] == {
+        "content": [{"type": "text", "text": "plain output"}],
+        "details": {"structured": None, "isError": False},
+    }
+    assert results[3] == {
+        "content": [{"type": "text", "text": "error: bad proof"}],
+        "details": {"structured": {"code": "E1"}, "isError": True},
+    }
+    assert results[4]["content"] == [
+        {"type": "text", "text": '{"a":1}'},
+        {"type": "text", "text": "diagnostic: line 3"},
+        {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+    ]
+    assert results[4]["details"] == {"structured": {"a": 1}, "isError": False}
+    assert results[5] == {
+        "content": [{"type": "text", "text": "[1,2]"}],
+        "details": {"structured": None, "isError": False},
+    }
+    assert results[6] == {
+        "content": [{"type": "text", "text": '{"x":1}'}],
+        "details": {"structured": {"x": 1}, "isError": True},
+    }
+    assert json.loads(results[7]["content"][0]["text"]) == {"content": [], "structuredContent": None}
+    assert results[7]["details"] == {"structured": None, "isError": False}
+
+
+def test_node_tool_adapter_render_result(tmp_path):
+    ansi_text = "\x1b[31mred\x1b[0m \x1b]0;title\x07 ok\x00\x07\x08\x0b\x7f\x1b[32mgreen\x1b[0m"
+    cases = [
+        {"name": "collapsed-explicit", "result": {"content": [{"type": "text", "text": "line one\nline two\nline three"}], "details": {"structured": {"a": 1}}}, "options": {"expanded": False}, "width": 24},
+        {"name": "collapsed-default", "result": {"content": [{"type": "text", "text": "compact summary"}], "details": {}}, "options": {}, "width": 24},
+        {"name": "expanded-wrap", "result": {"content": [{"type": "text", "text": "word " * 30}], "details": None}, "options": {"expanded": True}, "width": 12},
+        {"name": "lean-unicode", "result": {"content": [{"type": "text", "text": "∀∃→ℝℕ≤≥ λ α β π theorem proof"}], "details": {}}, "options": {"expanded": True}, "width": 12},
+        {"name": "cyrillic", "result": {"content": [{"type": "text", "text": "Привет мир доказательство теорем"}], "details": {}}, "options": {"expanded": True}, "width": 12},
+        {"name": "wide-cjk-emoji", "result": {"content": [{"type": "text", "text": "汉😀a" * 10}], "details": {}}, "options": {"expanded": True}, "width": 12},
+        {"name": "combining", "result": {"content": [{"type": "text", "text": "e\u0301" * 20}], "details": {}}, "options": {"expanded": True}, "width": 12},
+        {"name": "ansi-controls", "result": {"content": [{"type": "text", "text": ansi_text}], "details": {}}, "options": {"expanded": True}, "width": 24},
+        {"name": "null-details", "result": {"content": [], "details": None}, "options": {"expanded": True}, "width": 12},
+        {"name": "null-result", "result": None, "options": {"expanded": False}, "width": 12},
+        {"name": "narrow-one", "result": {"content": [{"type": "text", "text": "汉😀a"}], "details": {}}, "options": {"expanded": True}, "width": 1},
+        {"name": "collapsed-wide", "result": {"content": [{"type": "text", "text": "汉😀 a long summary ∀∃"}], "details": {}}, "options": {"expanded": False}, "width": 12},
+    ]
+    rendered = node_eval(tmp_path, "render", cases)
+    for case, item in zip(cases, rendered):
+        lines = item["lines"]
+        limit = max(1, case["width"])
+        assert isinstance(lines, list) and all(isinstance(line, str) for line in lines), case["name"]
+        assert all(display_width(line) <= limit for line in lines), (case["name"], lines)
+        assert item["widths"] == [display_width(line) for line in lines], (case["name"], lines)
+        if case["options"].get("expanded") is True:
+            assert 0 < len(lines) <= 40, case["name"]
+        else:
+            assert len(lines) == 1 and "\n" not in lines[0], case["name"]
+    assert len(rendered[2]["lines"]) > 1
+    assert "".join(rendered[3]["lines"]) == "∀∃→ℝℕ≤≥ λ α β π theorem proof"
+    assert "".join(rendered[4]["lines"]) == "Привет мир доказательство теорем"
+    assert "".join(rendered[5]["lines"]) == "汉😀a" * 10
+    assert "".join(rendered[6]["lines"]) == "e\u0301" * 20
+    ansi_joined = "".join(rendered[7]["lines"])
+    assert "red" in ansi_joined and "green" in ansi_joined and "ok" in ansi_joined
+    assert "[31m" not in ansi_joined and "title" not in ansi_joined
+    assert all(not (ord(ch) < 32 or ord(ch) == 127) for ch in ansi_joined)
+    assert len(rendered[11]["lines"]) == 1
+    assert display_width(rendered[11]["lines"][0]) <= 12

@@ -218,11 +218,205 @@ def snapshot(mounts, sensitive=()):
 # read-only adapter speaks only the controller's newline-delimited ToolRequest.
 # Domain 0, not the JavaScript client, enforces the per-role allowlist.
 TOOL_ADAPTER = r'''import {createConnection} from "node:net";
+export function isStructuredObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+export function canonicalJson(v) {
+  if (v === null) return "null";
+  if (Array.isArray(v)) {
+    return "[" + v.map(item => canonicalJson(item)).join(",") + "]";
+  }
+  if (typeof v === "object") {
+    const keys = Object.keys(v).filter(key => v[key] !== undefined &&
+      typeof v[key] !== "function" && typeof v[key] !== "symbol").sort();
+    return "{" + keys.map(key => JSON.stringify(key) + ":" + canonicalJson(v[key])).join(",") + "}";
+  }
+  const encoded = JSON.stringify(v);
+  return encoded === undefined ? "null" : encoded;
+}
+export function isDuplicateJsonText(text, sc) {
+  if (typeof text !== "string") return false;
+  try {
+    return canonicalJson(JSON.parse(text)) === canonicalJson(sc);
+  } catch {
+    return false;
+  }
+}
+export function formatReply(reply) {
+  const rawContent = reply && Array.isArray(reply.content) ? reply.content : [];
+  const sc = reply && reply.structuredContent;
+  if (isStructuredObject(sc) && reply?.isError !== true) {
+    const canon = JSON.stringify(sc);
+    const extras = [];
+    for (const block of rawContent) {
+      if (block && typeof block === "object" && !Array.isArray(block) &&
+          block.type === "text" && typeof block.text === "string" &&
+          isDuplicateJsonText(block.text, sc)) {
+        continue;
+      }
+      extras.push(block);
+    }
+    return {content: [{type: "text", text: canon}, ...extras],
+            details: {structured: sc, isError: false}};
+  }
+  const content = rawContent.slice();
+  if (content.length === 0) {
+    content.push({type: "text",
+                  text: sc !== undefined && sc !== null ? JSON.stringify(sc) : JSON.stringify(reply ?? {})});
+  }
+  return {content,
+          details: {structured: isStructuredObject(sc) ? sc : null, isError: Boolean(reply?.isError)}};
+}
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+const MARK_RE = /^\p{M}$/u;
+function sanitize(input) {
+  let s = input === undefined || input === null ? "" : String(input);
+  return s.replace(ANSI_OSC_RE, "").replace(ANSI_CSI_RE, "").replace(CONTROL_RE, "");
+}
+function isWideCodePoint(cp) {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 || cp === 0x232a ||
+    (cp >= 0x231a && cp <= 0x231b) ||
+    (cp >= 0x23e9 && cp <= 0x23ec) || cp === 0x23f0 || cp === 0x23f3 ||
+    (cp >= 0x25fd && cp <= 0x25fe) ||
+    (cp >= 0x2614 && cp <= 0x2615) ||
+    (cp >= 0x2648 && cp <= 0x2653) ||
+    cp === 0x267f || cp === 0x2693 || cp === 0x26a1 ||
+    (cp >= 0x26aa && cp <= 0x26ab) ||
+    (cp >= 0x26bd && cp <= 0x26be) ||
+    (cp >= 0x26c4 && cp <= 0x26c5) ||
+    cp === 0x26ce || cp === 0x26d4 || cp === 0x26ea ||
+    (cp >= 0x26f2 && cp <= 0x26f3) || cp === 0x26f5 ||
+    cp === 0x26fa || cp === 0x26fd || cp === 0x2705 ||
+    (cp >= 0x270a && cp <= 0x270b) || cp === 0x2728 ||
+    cp === 0x274c || cp === 0x274e ||
+    (cp >= 0x2753 && cp <= 0x2755) || cp === 0x2757 ||
+    (cp >= 0x2795 && cp <= 0x2797) || cp === 0x27b0 || cp === 0x27bf ||
+    (cp >= 0x2b1b && cp <= 0x2b1c) || cp === 0x2b50 || cp === 0x2b55 ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xa960 && cp <= 0xa97f) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff01 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1b000 && cp <= 0x1b2ff) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+export function charWidth(cp) {
+  if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff) return 0;
+  if (cp === 0 || cp === 0x200b || cp === 0x200c || cp === 0x200d || cp === 0xfeff) return 0;
+  if (cp < 32 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  if (cp >= 0x300 && cp <= 0x36f) return 0;
+  if (cp >= 0x1ab0 && cp <= 0x1aff) return 0;
+  if (cp >= 0x1dc0 && cp <= 0x1dff) return 0;
+  if (cp >= 0x20d0 && cp <= 0x20ff) return 0;
+  if (cp >= 0xfe00 && cp <= 0xfe0f) return 0;
+  if (cp >= 0xfe20 && cp <= 0xfe2f) return 0;
+  if (cp >= 0xe0100 && cp <= 0xe01ef) return 0;
+  if (MARK_RE.test(String.fromCodePoint(cp))) return 0;
+  return isWideCodePoint(cp) ? 2 : 1;
+}
+export function visibleWidth(str) {
+  let width = 0;
+  for (const ch of String(str)) width += charWidth(ch.codePointAt(0));
+  return width;
+}
+export function truncateToWidth(str, maxWidth) {
+  const limit = Number.isFinite(maxWidth) ? Math.max(0, Math.floor(maxWidth)) : 0;
+  let out = "";
+  let used = 0;
+  for (const ch of String(str)) {
+    const cw = charWidth(ch.codePointAt(0));
+    if (used + cw > limit) break;
+    out += ch;
+    used += cw;
+  }
+  return out;
+}
+function wrapLine(line, limit) {
+  if (line === "") return [""];
+  const lines = [];
+  let current = "";
+  let used = 0;
+  for (const ch of line) {
+    const cw = charWidth(ch.codePointAt(0));
+    if (used + cw > limit && current !== "") {
+      lines.push(current);
+      current = "";
+      used = 0;
+    }
+    if (cw > limit) continue;
+    current += ch;
+    used += cw;
+  }
+  if (current !== "" || lines.length === 0) lines.push(current);
+  return lines;
+}
+function collectText(result) {
+  const blocks = result && Array.isArray(result.content) ? result.content : [];
+  const parts = [];
+  for (const block of blocks) {
+    if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text);
+    }
+  }
+  if (parts.length === 0) {
+    const details = result && result.details;
+    if (details && typeof details === "object" && details.structured !== undefined && details.structured !== null) {
+      try {
+        parts.push(JSON.stringify(details.structured));
+      } catch {
+        parts.push("");
+      }
+    }
+  }
+  return parts.join("\n");
+}
+export function renderResult(result, options, theme, context) {
+  const expanded = Boolean(options && options.expanded === true);
+  const makeLines = (width) => {
+    const limit = Math.max(1, Number.isFinite(width) ? Math.floor(width) : 80);
+    const raw = sanitize(collectText(result));
+    if (!expanded) {
+      const collapsed = raw.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+      const details = result && result.details;
+      let summary = collapsed || "(empty)";
+      if (details && details.isError === true) summary = collapsed ? "error: " + collapsed : "error";
+      return [truncateToWidth(summary, limit)];
+    }
+    const logical = raw.length === 0 ? ["(empty)"] : raw.replace(/\t/g, " ").split("\n");
+    const lines = [];
+    for (const line of logical) {
+      if (lines.length >= 40) break;
+      for (const wrapped of wrapLine(line, limit)) {
+        if (lines.length >= 40) break;
+        lines.push(truncateToWidth(wrapped, limit));
+      }
+    }
+    if (lines.length === 0) lines.push("");
+    return lines;
+  };
+  return {
+    render(width) {
+      return makeLines(width);
+    },
+    invalidate() {},
+  };
+}
 export default function (pi) {
   pi.registerTool({name:"ar_tools", label:"Proof tools",
     description:"Use loogle-local (pattern, limit) or lean_goal, lean_term_goal, lean_diagnostic_messages, lean_hover_info, lean_file_outline, lean_completions (file_path: Solution/...lean; line and column 1-based). No completions for finder.",
     parameters:{type:"object",required:["tool","arguments"],additionalProperties:false,
                 properties:{tool:{type:"string"},arguments:{type:"object",additionalProperties:true}}},
+    renderResult,
     execute: async (_id, req, signal) => new Promise((resolve, reject) => {
       const s = createConnection({path:"/run/ar-tools.sock", signal});
       let result = "";
@@ -233,7 +427,22 @@ export default function (pi) {
         result += data;
         if (result.length > 4194304) s.destroy(new Error("oversized tool response"));
       });
-      s.on("end", () => resolve({content:[{type:"text",text:result}],details:{}}));
+      s.on("end", () => {
+        let reply;
+        try {
+          const envelope = JSON.parse(result);
+          if (envelope && typeof envelope === "object" && !Array.isArray(envelope) &&
+              Object.prototype.hasOwnProperty.call(envelope, "result") &&
+              Object.prototype.hasOwnProperty.call(envelope, "error")) {
+            reply = envelope.error ? {content:[{type:"text",text:String(envelope.error)}], isError:true} : envelope.result;
+          } else {
+            reply = envelope;
+          }
+        } catch {
+          reply = {content:[{type:"text",text:result}], isError:true};
+        }
+        resolve(formatReply(reply));
+      });
     })});
 }
 '''
@@ -244,8 +453,18 @@ def sandbox(args, home, evidence, out, auth, mounts):
     # Only a disposable single-provider copy and Pi transcript live in /out.
     cmd = PC["sandbox"](args, home, evidence, [])[:-3]
     cmd += ["--bind", str(out), "/out", "--ro-bind", "/dev/null", "/04_proof/.strategist_token"]
+    settings = evidence.parent / "settings.json"
+    fd = os.open(settings, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(b'{"theme":"dark"}')
+    finally:
+        os.close(fd)
+    cmd += ["--dir", str(home / ".pi/agent"),
+            "--ro-bind", str(settings), str(home / ".pi/agent/settings.json")]
     if auth:
-        cmd += ["--dir", str(home / ".pi/agent"), "--symlink", "/out/auth.json", auth[-1]]
+        cmd += ["--symlink", "/out/auth.json", auth[-1]]
     if "solution" in mounts:
         if args.role not in RW:
             raise ValueError

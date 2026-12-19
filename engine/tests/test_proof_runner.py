@@ -103,6 +103,66 @@ def test_namespace_and_role_tools(tmp_path, role, family):
     assert ("--extension" in cmd) == (role != "strategist")
 
 
+def test_tool_adapter_contract_and_zero_dependencies():
+    source = RUN["TOOL_ADAPTER"]
+    assert source.startswith('import {createConnection} from "node:net";')
+    assert re.findall(r'\bfrom\s+["\']([^"\']+)["\']', source) == ["node:net"]
+    assert "require(" not in source.replace(" ", "")
+    assert "import(" not in source
+    for token in (
+        "function isStructuredObject(v)",
+        "!Array.isArray(v)",
+        "function canonicalJson(v)",
+        "function isDuplicateJsonText(text, sc)",
+        "export function formatReply(reply)",
+        "isStructuredObject(sc) && reply?.isError !== true",
+        "export function renderResult(result, options, theme, context)",
+        "render(width)",
+        "invalidate()",
+        "function charWidth(cp)",
+        "export function truncateToWidth(str, maxWidth)",
+        "export function visibleWidth(str)",
+        "renderResult,",
+        "pi.registerTool({",
+        "resolve(formatReply(reply))",
+    ):
+        assert token in source, token
+    assert "fullText" not in source
+    assert "structured: isStructuredObject(sc) ? sc : null" in source
+    assert "isError: Boolean(reply?.isError)" in source
+
+
+@pytest.mark.parametrize("role", ["strategist", "formalizer"])
+def test_dark_settings_json_readonly_mount(tmp_path, role):
+    args = config(tmp_path, role)
+    req = stage(tmp_path, args)
+    home, evidence, out = (tmp_path / name for name in ("owner", "evidence", "out"))
+    mounts = {"solution": None} if req["rw_dir"] else {}
+    if req["tool_socket"]:
+        mounts["socket"] = None
+    cmd = RUN["sandbox"](args, home, evidence, out, [], mounts)
+    settings = evidence.parent / "settings.json"
+    assert settings.is_file() and stat.S_IMODE(settings.stat().st_mode) == 0o600
+    assert settings.read_bytes() == b'{"theme":"dark"}'
+    target = str(home / ".pi/agent/settings.json")
+    triples = [cmd[i:i + 3] for i, name in enumerate(cmd) if name.startswith(("--bind", "--ro-bind"))]
+    assert ["--ro-bind", str(settings), target] in triples
+    assert not any(item[2] == target and item[0] != "--ro-bind" for item in triples)
+    host_settings = str(Path.home() / ".pi/agent/settings.json")
+    assert str(settings) != host_settings
+    assert all(item[1] != host_settings for item in triples)
+    assert settings.parent == evidence.parent
+    assert not str(settings).startswith(str(home))
+    assert cmd[0] == args.bwrap_bin
+    assert any(cmd[i:i + 2] == ["--tmpfs", str(home)] for i in range(len(cmd) - 1))
+    mount_at = next(i for i in range(len(cmd) - 2) if cmd[i:i + 3] == ["--ro-bind", str(settings), target])
+    chdir_at = cmd.index("--chdir")
+    assert mount_at < chdir_at
+    assert cmd[chdir_at + 1] == str(evidence)
+    sep = cmd.index("--", chdir_at)
+    assert cmd[sep + 1] == "/usr/local/bin/pi"
+
+
 @pytest.mark.parametrize("key,value", [
     ("extra", 1), ("schema_version", "ar.proof_runner_req.v2"), ("controller_tab_id", "--help"),
     ("controller_tab_id", "simplify-ABC"), ("controller_tab_id", "a" * 33),
