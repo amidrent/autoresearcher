@@ -25,7 +25,10 @@ Only the controller's verified non-`hardened` fast track may shorten this flow: 
 
 ## Scientific evidence
 
-Follow the [seven-stage research pipeline](docs/PIPELINE_V030.md) under `runs/<id>/` (`01_intake` through `07_referee`). Provision external trust with `trust-init`, then check registry health with `novelty-doctor`. Run `novelty-check` on the frozen intake, then `falsify-run` and `admit`. Only a positive live admission permits `proof-run`. After verified proof, run `paper-run` for Stages 6–7; only the owner may use `paper-override-sign` for eligible non-soundness exceptions. Use `pipeline-check` at each handoff, ending with `--through-stage 7` after the PC decision.
+Follow the seven stages under `runs/<id>/` (`01_intake` through `07_referee`). Provision external trust and the pinned Mathlib index with `trust-init` (upgrade without `--force`). Check registry health with `novelty-doctor`. Run `novelty-check` on the frozen intake, then `falsify-run` and `admit`.
+
+- **Stages 4–5 (v0.4.0):** Follow [docs/PIPELINE_V040.md](docs/PIPELINE_V040.md). Require fresh positive live admission. `proof-run` starts with Fast Pass for `STANDARD` or Blueprint Portfolio for `BOUNDED_MOONSHOT`; Stage 4.5 simplification follows verified proof automatically. Use offline `loogle-local` and `sublemma-falsify`; only the controller may perform `midproof-lookup` for an active Strategist. For authenticated reuse, run `proof-import` then one-shot `proof-simplify`. After interruption use `proof-run --recover`, never reset the budget or edit signed evidence.
+- **Stages 6–7:** Follow [docs/PIPELINE_V030.md](docs/PIPELINE_V030.md) after live Stage 5 passes. `paper-run` requires two distinct trusted reviewer families outside **all** proof contributors. Only the owner may use `paper-override-sign` for eligible non-soundness exceptions. Use `pipeline-check` at every handoff, ending with `--through-stage 7` after the PC decision. Archive replay grants no compute authority.
 
 Use the [roadmap](docs/ROADMAP.md), [domain pack](domains/ogu_aro/), [profiles](pipeline/profiles.json) and [skills](.agents/skills/). Write code, research, guides and factory artifacts in English; reserve Russian for owner chat and optional final translation.
 
