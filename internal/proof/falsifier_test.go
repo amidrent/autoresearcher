@@ -1,6 +1,8 @@
 package proof
 
 import (
+	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/v6/verifier"
 	"context"
 	"errors"
 	"fmt"
@@ -93,19 +95,58 @@ func TestWireGoldens(t *testing.T) {
 	}
 }
 
-func TestIRV2ActivationGuard(t *testing.T) {
-	s := checkSpec("∀ i : Fin 2, i = 0 ∨ i = 1")
-	ir, err := TranslateSubLemma(s)
-	must(t, err)
-	if ir.SchemaVersion != SubLemmaIRSchemaV2 || !ir.IsDiscrete() || !ir.IsHardPrunable() {
-		t.Fatal(ir)
+func fakeReplay(_ context.Context, s SubLemmaCheckSpec, ir SubLemmaIR, w map[string]string) (*KernelReplayReceipt, error) {
+	o := replaySources(s, ir, w)
+	r := &KernelReplayReceipt{SchemaVersion: KernelReplayReceiptSchema, StatementRef: s.StatementRef, LeanStatement: s.LeanStatement, ChallengeSource: verifier.RefutationChallenge, ExpectedTypeSource: string(o.ExpectedType), SolutionSource: string(o.Source), ExpectedTypeSHA256: digest(o.ExpectedType), SourceSHA256: digest(o.Source), Witness: w}
+	r.VerifierReceipt = verifier.Receipt{Status: "verified", SandboxEnforced: true, ComparatorPass: true, LeancheckerPass: true, TargetDecl: o.Decl, ChallengeSHA256: digest([]byte(r.ChallengeSource)), ExpectedTypeSHA256: r.ExpectedTypeSHA256, SolutionFiles: []verifier.FileDigest{{SHA256: r.SourceSHA256}}}
+	return r, r.Validate()
+}
+func (f Falsifier) check(ctx context.Context, branch string, s SubLemmaCheckSpec, invoke func(context.Context, []byte) ([]byte, error)) (SubLemmaScreenRecord, error) {
+	if s.Kind == "auto" {
+		s.Kind = "smt2_structured"
 	}
-	for _, kind := range []string{"auto", "smt2_structured", "sympy", "finite_grid"} {
-		s.Kind = kind
-		got, err := (Falsifier{}).check(t.Context(), "b01", s, func(context.Context, []byte) ([]byte, error) { t.Fatal("legacy backend invoked"); return nil, nil })
+	c := cascade{now: time.Now, replay: fakeReplay, search: func(ctx context.Context, b string, _ SubLemmaCheckSpec, ir SubLemmaIR, in []byte) (solverResult, error) {
+		raw, err := invoke(ctx, in)
+		if err != nil {
+			return solverResult{}, err
+		}
+		return decodeCandidate(raw, b, ir)
+	}}
+	d, err := f.run(ctx, branch, s, c)
+	return d.Screen, err
+}
+func TestKernelReplayBinding(t *testing.T) {
+	auth := testAuthority(t)
+	for _, statement := range []string{"False", "∀ n : ℕ, n = 0"} {
+		s := checkSpec(statement)
+		ir, err := TranslateSubLemma(s)
 		must(t, err)
-		if got.Verdict != "inconclusive_unsupported" || got.IRSHA256 != ir.SHA256() || got.SolverBackend != "" || got.SandboxEnforced || got.WitnessReplayed || len(got.Witness) != 0 {
-			t.Fatal(kind, got)
+		w := map[string]string{}
+		if statement != "False" {
+			w["n"] = "1"
+		}
+		r, err := fakeReplay(t.Context(), s, ir, w)
+		must(t, err)
+		screen := SubLemmaScreenRecord{SchemaVersion: SubLemmaScreenSchema, StatementRef: s.StatementRef, BranchID: "b01", Verdict: "falsified", SolverBackend: "z3", SandboxEnforced: true, WitnessReplayed: true, Witness: w, IRSHA256: ir.SHA256(), KernelReplaySHA256: r.SHA256(), TimestampUTC: testTime}
+		e := KernelReplayEnvelope{SchemaVersion: KernelReplayEnvelopeSchema, Receipt: *r}
+		if e.VerifyForScreen(auth.Policy, screen) == nil {
+			t.Fatal("unsigned replay")
+		}
+		e.Signature, err = novelty.SignV3(auth.TrustDir, auth.Policy, novelty.V4KernelReplay, *r)
+		must(t, err)
+		must(t, e.VerifyForScreen(auth.Policy, screen))
+		for _, change := range []func(*SubLemmaScreenRecord){func(x *SubLemmaScreenRecord) { x.NodeRevision++ }, func(x *SubLemmaScreenRecord) { x.NodeID = "other" }, func(x *SubLemmaScreenRecord) { x.Witness = map[string]string{"n": "2"} }, func(x *SubLemmaScreenRecord) { x.KernelReplaySHA256 = digest(nil) }} {
+			bad := screen
+			change(&bad)
+			if e.VerifyForScreen(auth.Policy, bad) == nil {
+				t.Fatal("substitution", bad)
+			}
+		}
+		r.ExpectedTypeSource = strings.TrimSpace(r.ExpectedTypeSource) + " ∨ True\n"
+		r.ExpectedTypeSHA256 = digest([]byte(r.ExpectedTypeSource))
+		r.VerifierReceipt.ExpectedTypeSHA256 = r.ExpectedTypeSHA256
+		if r.Validate() == nil {
+			t.Fatal("weakened negation accepted")
 		}
 	}
 }
@@ -295,9 +336,203 @@ func TestSolverBridgeRejectsFalseAuthority(t *testing.T) {
 			return canonical(t, result), nil
 		})
 		must(t, err)
-		if got.Verdict != tc.want || got.StatementRef != candidate.StatementRef || !got.SandboxEnforced || got.WitnessReplayed != (tc.want == "falsified") {
+		if got.Verdict != tc.want || got.StatementRef != candidate.StatementRef || got.SolverBackend != "" && !got.SandboxEnforced || got.WitnessReplayed != (tc.want == "falsified") {
 			t.Fatalf("want %s: %+v", tc.want, got)
 		}
+	}
+}
+
+func TestFalsifierTotalRouting(t *testing.T) {
+	const discrete = "∀ n : ℕ, n = 0"
+	const continuous = "∀ x : ℝ, x = 0"
+	const soft = "∀ x : ℝ, ∃ y : ℝ, y = x"
+	type row struct{ kind, statement, outcomes, backends, verdict, warning string }
+	cases := []row{
+		{"auto", "CategoryTheory.Functor F", "", "", "inconclusive_unsupported", ""},
+		{"unsupported_abstract", discrete, "", "", "inconclusive_translation_mismatch", ""},
+		{"plausible", continuous, "", "", "inconclusive_unsupported", ""},
+		{"plausible", discrete, "+", "plausible", "falsified", ""},
+		{"plausible", discrete, "-", "plausible", "inconclusive_unreplayed", ""},
+		{"plausible", discrete, "!", "plausible", "inconclusive_timeout", ""},
+		{"auto", discrete, "+", "plausible", "falsified", ""},
+		{"auto", discrete, "!", "plausible", "inconclusive_timeout", ""},
+		{"auto", discrete, "L", "plausible", "inconclusive_unreplayed", ""},
+		{"auto", continuous, "L", "z3", "inconclusive_unreplayed", ""},
+		{"auto", continuous, "!", "z3", "inconclusive_timeout", ""},
+		{"auto", discrete, "-+", "plausible z3", "falsified", ""},
+		{"auto", discrete, "-??", "plausible z3 numeric", "inconclusive_unreplayed", ""},
+		{"auto", discrete, "E?E", "plausible z3 numeric", "inconclusive_error", ""},
+		{"auto", discrete, "T?T", "plausible z3 numeric", "inconclusive_timeout", ""},
+		{"auto", discrete, "?S", "plausible z3", "survived", ""},
+		{"auto", continuous, "U", "z3", "inconclusive_empty_domain", "exact_unsat"},
+		{"auto", continuous, "S", "z3", "survived", ""},
+		{"auto", continuous, "+", "z3", "falsified", ""},
+		{"auto", continuous, "?+", "z3 numeric", "falsified", ""},
+		{"auto", continuous, "P?", "z3 numeric", "inconclusive_unreplayed", ""},
+		{"auto", continuous, "-T", "z3 numeric", "inconclusive_unreplayed", ""},
+		{"auto", continuous, "--", "z3 numeric", "inconclusive_unreplayed", "numerical_violation"},
+		{"auto", continuous, "EU", "z3 numeric", "inconclusive_empty_domain", "numerical_phase1"},
+		{"auto", soft, "??", "z3 numeric", "inconclusive_unknown", ""},
+		{"auto", soft, "?P", "z3 numeric", "inconclusive_unreplayed", "numerical_violation"},
+		{"numeric", soft, "+", "numeric", "inconclusive_unreplayed", "numerical_violation"},
+		{"numeric", discrete, "U", "numeric", "inconclusive_empty_domain", "numerical_phase1"},
+		{"numeric", continuous, "!", "numeric", "inconclusive_timeout", "numerical_violation"},
+		{"numeric", continuous, "-", "numeric", "inconclusive_unreplayed", "numerical_violation"},
+		{"numeric", continuous, "P", "numeric", "inconclusive_unreplayed", "numerical_violation"},
+		{"numeric", "False", "+", "numeric", "falsified", ""},
+	}
+	for kind, b := range map[string]string{"plausible": "plausible", "smt2_structured": "z3", "sympy": "sympy", "finite_grid": "finite_grid", "numeric": "numeric"} {
+		for code, want := range map[string]string{"?": "inconclusive_unknown", "E": "inconclusive_error", "T": "inconclusive_timeout"} {
+			cases = append(cases, row{kind, discrete, code, b, want, ""})
+		}
+		if oneOf(b, "plausible", "numeric") {
+			continue
+		}
+		for code, want := range map[string]string{"+": "falsified", "-": "inconclusive_unreplayed", "!": "inconclusive_timeout", "P": "inconclusive_unreplayed", "S": "survived", "U": "inconclusive_empty_domain"} {
+			warning := ""
+			if code == "U" && b != "finite_grid" {
+				warning = "exact_unsat"
+			}
+			cases = append(cases, row{kind, discrete, code, b, want, warning})
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.kind+tc.outcomes, func(t *testing.T) {
+			s := checkSpec(tc.statement)
+			s.Kind = tc.kind
+			if s.Kind == "finite_grid" {
+				s.Variables = []SolverVariable{{"n", "Nat", []string{"1"}}}
+			}
+			now := time.Now()
+			start := now
+			var calls []string
+			var code byte
+			c := cascade{now: func() time.Time { return now }}
+			c.search = func(ctx context.Context, b string, s SubLemmaCheckSpec, ir SubLemmaIR, input []byte) (solverResult, error) {
+				until, ok := ctx.Deadline()
+				if !ok || until.Sub(now) > 5*time.Second || until.Sub(start) > 15*time.Second || len(calls) >= len(tc.outcomes) {
+					t.Fatalf("unexpected search %s %v", b, until)
+				}
+				code = tc.outcomes[len(calls)]
+				calls = append(calls, b)
+				now = now.Add(time.Second)
+				r := solverResult{SolverBackend: b, IRSHA256: ir.SHA256(), EvaluatedFeasiblePoints: 1}
+				switch code {
+				case '?':
+					r.Verdict = "inconclusive_unknown"
+				case 'S':
+					r.Verdict = "survived"
+				case 'T':
+					r.Verdict = "inconclusive_timeout"
+				case 'E':
+					r.Verdict = "inconclusive_error"
+				case 'U':
+					r.Verdict = "inconclusive_empty_domain"
+					r.EvaluatedFeasiblePoints = 0
+					r.Infeasible = oneOf(b, "sympy", "z3")
+					if b == "numeric" {
+						r.Diagnostic = &numericDiagnostic{DefectClass: "infeasible_hypotheses", Residual: .25, Scale: 1}
+					}
+				default:
+					r.Verdict = "falsified"
+					r.WitnessReplayed = true
+					r.Witness = map[string]string{}
+					for _, v := range ir.Variables {
+						r.Witness[v.Name] = "1"
+					}
+					if code == 'P' {
+						r.Verdict = "inconclusive_unreplayed"
+						r.Witness = nil
+						r.WitnessReplayed = false
+					}
+					if b == "numeric" {
+						r.Diagnostic = &numericDiagnostic{DefectClass: "general_numeric_violation", Margin: .5, Scale: 1}
+					}
+				}
+				return r, nil
+			}
+			c.replay = func(ctx context.Context, s SubLemmaCheckSpec, ir SubLemmaIR, w map[string]string) (*KernelReplayReceipt, error) {
+				end, _ := ctx.Deadline()
+				if end.Sub(start) != 30*time.Second || !ir.IsHardPrunable() {
+					t.Fatal(end, ir)
+				}
+				switch code {
+				case '+':
+					return fakeReplay(ctx, s, ir, w)
+				case 'L':
+					now = start.Add(17 * time.Second)
+				case '!':
+					now = end
+				case '-':
+				default:
+					t.Fatal("unfiltered candidate")
+				}
+				return nil, ErrInvalid
+			}
+			d, err := (Falsifier{}).run(t.Context(), "b01", s, c)
+			must(t, err)
+			r := d.Screen
+			var round SubLemmaScreenRecord
+			must(t, Decode(canonical(t, r), &round))
+			must(t, round.Validate())
+			backend, warning := "", ""
+			if len(calls) > 0 {
+				backend = calls[len(calls)-1]
+			}
+			if len(d.Warnings) > 0 {
+				warning = d.Warnings[0].EvidenceKind
+				must(t, d.Warnings[0].Validate())
+			}
+			if strings.Join(calls, " ") != tc.backends || backend != r.SolverBackend || r.Verdict != tc.verdict || tc.warning != warning || (d.Replay != nil) != (r.Verdict == "falsified") {
+				t.Fatalf("%+v got %+v %v", tc, d, calls)
+			}
+		})
+	}
+}
+
+func TestFalsifierSearchCutoffAndBudget(t *testing.T) {
+	s := checkSpec("∀ n : ℕ, n = 0")
+	ir, err := TranslateSubLemma(s)
+	must(t, err)
+	for _, out := range []string{"Unable to find a counter-example", "bad import", "Found a counter-example!\nn := 3\n-------------------"} {
+		r := parsePlausible(out, ErrInvalid, ir)
+		if (r.Verdict == "falsified") != strings.HasPrefix(out, "Found") || (r.Verdict == "inconclusive_error") != (out == "bad import") {
+			t.Fatal(r)
+		}
+	}
+	now := time.Now()
+	calls := 0
+	c := cascade{now: func() time.Time { return now }, search: func(ctx context.Context, b string, _ SubLemmaCheckSpec, _ SubLemmaIR, _ []byte) (solverResult, error) {
+		end, _ := ctx.Deadline()
+		if end.Sub(now) != 2*time.Second {
+			t.Fatal(end)
+		}
+		now = end
+		calls++
+		return solverResult{Verdict: "inconclusive_unknown"}, nil
+	}}
+	d, err := (Falsifier{Timeout: 4 * time.Second}).run(t.Context(), "b01", s, c)
+	must(t, err)
+	if calls != 1 || d.Screen.Verdict != "inconclusive_unknown" || d.Screen.SolverBackend != "plausible" {
+		t.Fatal(d)
+	}
+	b := testBudget(t, t.TempDir())
+	lsp, err := b.AcquireInteractive(t.Context())
+	must(t, err)
+	defer lsp.Close()
+	batch, err := b.AcquireBatch(t.Context())
+	must(t, err)
+	defer batch.Close()
+	f := Falsifier{Budget: b}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err = f.replay(ctx, s, ir, map[string]string{"n": "1"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("escaped third slot", err)
+	}
+	ctx, cancel = context.WithCancel(t.Context())
+	cancel()
+	if _, err = f.Check(ctx, "b01", s); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
 }
 
@@ -335,7 +570,7 @@ exit "$2"`
 			if got.Verdict != "inconclusive_timeout" || !got.SandboxEnforced || got.WitnessReplayed {
 				t.Fatal(tc, got)
 			}
-		} else if err == nil {
+		} else if err == nil && (tc.receipt != "1" || got.Verdict != "inconclusive_error") {
 			t.Fatal("unconfirmed resource exit accepted", tc, got)
 		}
 	}
@@ -343,7 +578,7 @@ exit "$2"`
 
 func TestSolverLimitsAndRuntime(t *testing.T) {
 	s := checkSpec("False")
-	for _, d := range []time.Duration{-1, 15*time.Second + 1} {
+	for _, d := range []time.Duration{-1, 30*time.Second + 1} {
 		if _, err := (Falsifier{Timeout: d}).Check(t.Context(), "b01", s); !errors.Is(err, ErrInvalid) {
 			t.Fatal("bad timeout", err)
 		}
@@ -354,7 +589,7 @@ func TestSolverLimitsAndRuntime(t *testing.T) {
 		t.Fatal(got)
 	}
 	args := solverArgs("4", "5", "6")
-	for _, required := range []string{"--unshare-net", "--unshare-pid", "--die-with-parent", "--clearenv", "--ro-bind-fd", "/opt/venv-site", "PYTHONPATH", "--cpu=15:15", "--as=2147483648:2147483648", "/usr/bin/python3", "-B", "-s"} {
+	for _, required := range []string{"--unshare-net", "--unshare-pid", "--die-with-parent", "--clearenv", "--ro-bind-fd", "/opt/venv-site", "PYTHONPATH", "--cpu=6:6", "--as=2147483648:2147483648", "/usr/bin/python3", "-B", "-s"} {
 		if !slices.Contains(args, required) {
 			t.Fatal("unsafe sandbox", args)
 		}
@@ -407,7 +642,14 @@ func TestFalsifierRequiresTrustedRuntime(t *testing.T) {
 			if kind == "finite_grid" {
 				s.Variables = []SolverVariable{{"x₁", "Real", []string{"2"}}, {"y", "Int", []string{"1"}}}
 			}
-			r, err := f.Check(t.Context(), "b01", s)
+			d, err := f.run(t.Context(), "b01", s, cascade{time.Now, f.search, func(ctx context.Context, s SubLemmaCheckSpec, ir SubLemmaIR, w map[string]string) (*KernelReplayReceipt, error) {
+				r, err := f.replay(ctx, s, ir, w)
+				if err != nil {
+					t.Logf("%s %v: %v", kind, w, err)
+				}
+				return r, err
+			}})
+			r := d.Screen
 			must(t, err)
 			if r.Verdict != "falsified" || !r.SandboxEnforced || !r.WitnessReplayed || r.IRSHA256 != typedDigest {
 				t.Fatal(r)

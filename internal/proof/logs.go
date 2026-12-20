@@ -19,6 +19,7 @@ const (
 	ledgerName       = "run_ledger.jsonl"
 	obstructionsName = "obstructions.jsonl"
 	falsifyName      = "falsify_log.jsonl"
+	warningsName     = "falsify_warnings.jsonl"
 )
 
 // Authority is supplied by the trusted controller, never deserialized from a
@@ -44,7 +45,7 @@ func InitProofLogs(runRoot string) error {
 		return err
 	}
 	defer d.Close()
-	for _, name := range []string{obstructionsName, falsifyName, ledgerName} {
+	for _, name := range []string{obstructionsName, falsifyName, warningsName, ledgerName} {
 		f, err := d.openRegular(name, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
 		if err != nil {
 			return err
@@ -111,6 +112,8 @@ func checkEvidence(name string, raw []byte) error {
 			err = Decode(line, &ObstructionEvent{})
 		case falsifyName:
 			err = Decode(line, &SubLemmaScreenRecord{})
+		case warningsName:
+			err = Decode(line, &FalsifyWarning{})
 		default:
 			return ErrInvalid
 		}
@@ -118,6 +121,31 @@ func checkEvidence(name string, raw []byte) error {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		raw = rest
+	}
+	return nil
+}
+
+// Serialized by .helper_screen.lock, including retries after a crash before screen publication.
+func appendWarnings(d *PinnedDir, warnings []FalsifyWarning) error {
+	if len(warnings) == 0 {
+		return nil
+	}
+	existing, err := readEvidence[FalsifyWarning](d, warningsName)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, w := range existing {
+		seen[w.WarningID] = true
+	}
+	for _, w := range warnings {
+		if seen[w.WarningID] {
+			continue
+		}
+		if err := appendLine(d, warningsName, func([]byte) (any, error) { return w, w.Validate() }); err != nil {
+			return err
+		}
+		seen[w.WarningID] = true
 	}
 	return nil
 }

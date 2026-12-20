@@ -408,7 +408,9 @@ func (e *proofEngine) screenPlan(ctx context.Context, b *branch, split *splitReq
 		spec := plannedCheck(b.id(), n)
 		key := screenKey{b.id(), spec.StatementRef}
 		record, seen := e.screened[key]
-		if !seen {
+		// Re-enter the locked publication path for cached refutations: the worker
+		// may have died after the screen fsync but before the obstruction fsync.
+		if !seen || record.Verdict == "falsified" && e.tools.check == nil {
 			var err error
 			record, err = check(ctx, e.root.Name(), b.id(), spec)
 			if err != nil {
@@ -421,6 +423,9 @@ func (e *proofEngine) screenPlan(ctx context.Context, b *branch, split *splitReq
 		}
 		if record.Verdict != "falsified" {
 			continue
+		}
+		if err := proof.VerifyScreenReplay(e.root.Name(), e.policy, record); err != nil {
+			return err
 		}
 		if err := e.absorbObstructions(); err != nil {
 			return err

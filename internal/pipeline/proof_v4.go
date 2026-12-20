@@ -702,6 +702,48 @@ func (e *proofEngine) restoreCheckpoint(epochs int) error {
 			return err
 		}
 	}
+	if err := proof.InitProofLogs(e.root.Name()); err != nil {
+		return err
+	}
+	rows, err := readEvidenceLog[proof.SubLemmaScreenRecord](e.root, falsifyPath, "")
+	if err != nil {
+		return err
+	}
+	screens, err := indexScreens(rows)
+	if err != nil {
+		return err
+	}
+	for i := range e.graph.Nodes {
+		n := &e.graph.Nodes[i]
+		if n.Status != "falsified" {
+			continue
+		}
+		s := screens[screenKey{n.BranchID, n.StatementRef()}]
+		if s.Verdict != "falsified" {
+			return proof.ErrInvalid
+		}
+		if s.SchemaVersion == proof.SubLemmaScreenSchemaV1 {
+			n.Status = "superseded"
+			n.ObstructionIDs = nil
+		}
+	}
+	latest := map[[2]string]int{}
+	for _, s := range rows {
+		latest[[2]string{s.BranchID, s.NodeID}] = s.NodeRevision
+	}
+	for _, s := range rows {
+		if s.Verdict != "falsified" || s.SchemaVersion == proof.SubLemmaScreenSchemaV1 {
+			continue
+		}
+		if err := proof.VerifyScreenReplay(e.root.Name(), e.policy, s); err != nil {
+			return err
+		}
+		if s.NodeRevision == latest[[2]string{s.BranchID, s.NodeID}] {
+			if err := proof.RecoverRefutation(e.root.Name(), e.policy, s); err != nil {
+				return err
+			}
+		}
+	}
 	return e.absorbObstructions()
 }
 

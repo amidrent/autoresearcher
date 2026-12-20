@@ -60,26 +60,30 @@ func cmdSublemmaFalsify(ctx context.Context, args []string, cfg runConfig) (int,
 	fs.SetOutput(cfg.stderr)
 	input := fs.String("input", "-", "ar.sublemma_check.v1 file or - for stdin")
 	branch := fs.String("branch-id", "fast_pass", "controller-assigned branch")
-	timeout := fs.Duration("timeout", 15*time.Second, "wall time, at most 15s")
+	timeout := fs.Duration("timeout", 30*time.Second, "wall time, at most 30s")
+	diagnostics := fs.Bool("include-diagnostics", false, "include warnings and unsigned kernel replay sources")
 	if err := validateFlagArgs(fs, args); err != nil {
 		return 2, err
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2, err
 	}
-	if fs.NArg() != 0 || *timeout <= 0 || *timeout > 15*time.Second {
-		return 2, errors.New("sublemma-falsify takes no positional arguments; timeout must be in (0,15s]")
+	if fs.NArg() != 0 || *timeout <= 0 || *timeout > 30*time.Second {
+		return 2, errors.New("sublemma-falsify takes no positional arguments; timeout must be in (0,30s]")
 	}
 	spec, err := readSubLemmaCheck(*input)
 	if err != nil {
 		return 2, err
 	}
 	f := proof.Falsifier{Runtime: proof.ToolRuntime{RepoRoot: cfg.repoRoot}, Timeout: *timeout}
-	result, err := f.Check(ctx, *branch, spec)
+	result, err := f.CheckDiagnostics(ctx, *branch, spec)
 	if err != nil {
 		return 2, err
 	}
-	return proofToolJSON(cfg.stdout, result)
+	if *diagnostics {
+		return proofToolJSON(cfg.stdout, result)
+	}
+	return proofToolJSON(cfg.stdout, result.Screen)
 }
 
 func cmdLoogleLocal(ctx context.Context, args []string, cfg runConfig) (int, error) {

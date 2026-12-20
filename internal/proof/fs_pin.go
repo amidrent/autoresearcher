@@ -290,7 +290,7 @@ func (d *PinnedDir) WriteAtomic(rel string, data []byte) error {
 	// Permanent locks and append-only logs must not be replaceable through
 	// this convenience API, even when called on the run's parent directory.
 	base := filepath.Base(rel)
-	if oneOf(base, ledgerName, obstructionsName, falsifyName) || strings.HasSuffix(base, ".lock") {
+	if oneOf(base, ledgerName, obstructionsName, falsifyName, warningsName) || strings.HasSuffix(base, ".lock") {
 		return ErrUnsafePath
 	}
 	return d.publish(rel, data, 0600, false)

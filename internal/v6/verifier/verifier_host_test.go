@@ -13,6 +13,28 @@ import (
 	"time"
 )
 
+func TestRefutationKernel(t *testing.T) {
+	for _, tc := range []struct {
+		statement, proof string
+		pass             bool
+	}{
+		{"∀ n : ℕ, n = 0", "by intro h; exact (by decide : ¬ ((1 : Nat) = 0)) (h 1)", true},
+		{"∀ n : ℕ, n < 0 → n = 0", "by intro h; exact (by decide : ¬ ((1 : Nat) = 0)) (h 1 (by decide))", false},
+		{"True", "by sorry", false}, {"True", "by exact fake\naxiom fake : False", false},
+	} {
+		sha := sha256Hex([]byte(tc.statement))
+		slug := "ar_refute_" + sha[:8]
+		decl := "Solution.Vault." + slug + ".refutation"
+		prefix := "import Mathlib.Data.Nat.Notation\n\n"
+		ty := "¬ (" + tc.statement + ")"
+		o := RefutationOptions{Slug: slug, Decl: decl, StatementSHA256: sha, LeanRoot: os.Getenv("AR_V6_TEST_LEAN_ROOT"), Timeout: 30 * time.Second, MaxCPUSeconds: 30, MaxASBytes: 32 << 30, ExpectedType: []byte(prefix + "def V6Expected : Prop := " + ty + "\n"), Source: []byte(prefix + "theorem " + decl + " : " + ty + " := " + tc.proof + "\n")}
+		r, err := VerifyRefutation(t.Context(), o)
+		if (err == nil) != tc.pass || tc.pass && (!r.LeancheckerPass || !r.ComparatorPass || !r.SandboxEnforced || r.ExpectedTypeSHA256 != sha256Hex(o.ExpectedType) || r.ChallengeSHA256 != sha256Hex([]byte(RefutationChallenge))) {
+			t.Fatalf("%+v %v", r, err)
+		}
+	}
+}
+
 func TestZeroDriftControls(t *testing.T) {
 	leanRoot, err := FindLeanRoot("")
 	if err != nil {

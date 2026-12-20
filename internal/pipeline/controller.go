@@ -148,6 +148,8 @@ func runEngine(ctx context.Context, opts ProofOptions, services engineServices, 
 		}
 		defer e.tools.budget.Close()
 	}
+	e.falsifier.Budget = e.tools.budget
+	e.falsifier.Authority = e.auth
 	return e.executeProof(ctx)
 }
 

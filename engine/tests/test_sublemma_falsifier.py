@@ -70,7 +70,7 @@ def test_closed_typed_ir_go_parity():
         "¬" * 70 + "True",
         "∀ (x : ℝ) (y : ℤ), x + y = 0",
         "∀ x : ℕ, x ≥ 2 → x",
-        "∃ x : ℤ, x = 0",
+        "∃ x : Type, x = x",
     ],
 )
 def test_unsupported_never_calls_solver(statement):
@@ -144,18 +144,21 @@ def test_wire_goldens(name, statement, sha, wire):
 
 
 @pytest.mark.parametrize("kind", ["auto", "smt2_structured", "sympy", "finite_grid"])
-def test_ir_v2_activation_guard(kind):
+def test_ir_v2_activated(kind):
     statement = "∀ i : Fin 2, i = 0 ∨ i = 1"
     ir = lean.translate_lean_statement(statement)
     assert ir["schema_version"] == lean.IR_SCHEMA_V2 and ir.IsDiscrete() and ir.IsHardPrunable()
-    with (
-        patch.object(solver, "_z3", side_effect=AssertionError),
-        patch.object(solver, "_sympy", side_effect=AssertionError),
-        patch.object(solver, "_grid", side_effect=AssertionError),
-    ):
-        result = solver.falsify(spec(statement, kind))
-    assert result["verdict"] == "inconclusive_unsupported"
-    assert not result["solver_backend"] and not result["witness_replayed"] and not result["witness"]
+    if kind == "finite_grid":
+        result = solver.falsify(
+            spec(statement, kind, variables=[{"name": "i", "sort": "Fin", "grid": ["0", "1"]}])
+        )
+    else:
+        with patch.object(
+            solver, "_sympy" if kind == "sympy" else "_z3", return_value=("survived", {}, 0)
+        ):
+            result = solver.falsify(spec(statement, kind))
+    assert result["verdict"] == "survived"
+    assert result["solver_backend"] and not result["witness_replayed"] and not result["witness"]
     assert result["ir_sha256"] == lean.canonical_hash(ir)
 
 
@@ -380,11 +383,50 @@ def test_independent_replay_exhaustive_small_domain():
     assert solver._root_bound(Fraction(1, 9), True) == Fraction(1, 3)
 
 
+def test_existential_is_recognized_but_not_exactly_lowered():
+    result = solver.falsify(spec("∃ x : ℤ, x = 0"))
+    assert result["verdict"] == "inconclusive_unknown"
+    assert not result["witness_replayed"]
+
+
+def test_exact_composites_and_all_principal_minors():
+    for n in (2, 3, 4):
+        a = [[solver._num(int(i == j)) for j in range(n)] for i in range(n)]
+        assert len(list(solver.principal_minors(a, False))) == 2**n - 1
+        assert len(list(solver.principal_minors(a, True))) == n
+        ir = lean.translate_lean_statement(
+            f"∀ A : Matrix (Fin {n}) (Fin {n}) ℝ, A.PosSemidef → False"
+        )
+        m = [[str(int(i == j)) for j in range(n)] for i in range(n)]
+
+        def valid(m, ir=ir):
+            return solver.replay_witness(ir, {"A": json.dumps(m, separators=(",", ":"))})
+
+        assert valid(m)
+        m[0][1] = "1"
+        assert not valid(m)
+        m[0][1] = m[0][0] = "0"
+        m[-1][-1] = "-1"
+        assert not valid(m)  # all leading determinants zero, non-leading minor negative
+    for typ, expected in [("Fin 2 → ℝ", True), ("EuclideanSpace ℝ (Fin 2)", False)]:
+        ir = lean.translate_lean_statement(f"∀ x : {typ}, ‖x‖ ≤ 1 → False")
+        assert solver.replay_witness(ir, {"x": '["1","1"]'}) == expected
+
+
+def test_cpu_limit_never_raised():
+    with (
+        patch.object(solver.resource, "getrlimit", return_value=(3, 3)),
+        patch.object(solver.resource, "setrlimit") as limits,
+    ):
+        solver.clamp_limits(5)
+        limits.assert_any_call(solver.resource.RLIMIT_CPU, (3, 3))
+
+
 def test_bad_hash_and_time_limit():
     check = spec("False")
     with pytest.raises(ValueError):
         solver.falsify({**check, "lean_statement": "True"})
-    for seconds in (0, -1, 16, float("nan")):
+    for seconds in (0, -1, 5.01, 16, float("nan")):
         with pytest.raises(ValueError):
             solver.falsify(check, timeout=seconds)
     with patch.object(solver, "_z3", side_effect=TimeoutError):

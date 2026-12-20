@@ -50,6 +50,7 @@ func proxyFixture(t *testing.T, role string) (*ToolProxy, string) {
 	must(t, err)
 	t.Cleanup(func() { must(t, p.Close()) })
 	p.gate.static = fixtureScanner(t)
+	p.gate.opts.Falsifier.Authority = testAuthority(t)
 	p.launch = func(context.Context, ToolProxyOptions, ScreenedSolution, string) (mcpSession, error) {
 		t.Fatal("unexpected Lean invocation")
 		return nil, ErrInvalid
@@ -59,10 +60,10 @@ func proxyFixture(t *testing.T, role string) (*ToolProxy, string) {
 func diagnostic(path string) ToolRequest {
 	return ToolRequest{"lean_diagnostic_messages", map[string]any{"file_path": path}}
 }
-func fixtureCheck(_ context.Context, branch string, s SubLemmaCheckSpec) (SubLemmaScreenRecord, error) {
+func fixtureCheck(ctx context.Context, branch string, s SubLemmaCheckSpec) (FalsifyDiagnostics, error) {
 	ir, err := TranslateSubLemma(s)
 	if err != nil {
-		return SubLemmaScreenRecord{}, err
+		return FalsifyDiagnostics{}, err
 	}
 	r := SubLemmaScreenRecord{SchemaVersion: SubLemmaScreenSchema, StatementRef: s.StatementRef, BranchID: branch, SolverBackend: "finite_grid", Verdict: "survived", SandboxEnforced: true, IRSHA256: ir.SHA256(), EvaluatedFeasiblePoints: 1, TimestampUTC: time.Now().UTC().Format(time.RFC3339Nano)}
 	if strings.HasSuffix(s.LeanStatement, "x < 0") {
@@ -70,7 +71,117 @@ func fixtureCheck(_ context.Context, branch string, s SubLemmaCheckSpec) (SubLem
 		r.Witness = map[string]string{"x": "1"}
 		r.WitnessReplayed = true
 	}
-	return r, nil
+	return fixtureDiagnostics(ctx, s, r)
+}
+func fixtureDiagnostics(ctx context.Context, s SubLemmaCheckSpec, r SubLemmaScreenRecord) (FalsifyDiagnostics, error) {
+	d := FalsifyDiagnostics{Screen: r}
+	if r.WitnessReplayed {
+		ir, err := TranslateSubLemma(s)
+		if err != nil {
+			return d, err
+		}
+		d.Replay, err = fakeReplay(ctx, s, ir, r.Witness)
+		if err != nil {
+			return d, err
+		}
+		d.Screen.KernelReplaySHA256 = d.Replay.SHA256()
+	}
+	return d, nil
+}
+
+func TestKernelReplayCrashRecovery(t *testing.T) {
+	root := t.TempDir()
+	must(t, InitProofLogs(root))
+	a := testAuthority(t)
+	g := newHelperGate(HelperScreenOptions{RunRoot: root, BranchID: "b01", Falsifier: Falsifier{Authority: a}})
+	d, err := openStage(root, false)
+	must(t, err)
+	defer d.Close()
+	header := helperHeader{File: "Solution/Test.lean", Name: "refuted", Statement: "∀ x : ℤ, x < 0"}
+	h, err := loadScreens(d, "b01")
+	must(t, err)
+	s := checkSpec(header.Statement)
+	s.StatementRef, err = g.binding(header, h)
+	must(t, err)
+	result, err := fixtureCheck(t.Context(), "b01", s)
+	must(t, err)
+	legacy := result.Screen
+	legacy.SchemaVersion = SubLemmaScreenSchemaV1
+	legacy.KernelReplaySHA256 = ""
+	must(t, AppendFalsify(root, legacy))
+	h, err = loadScreens(d, "b01")
+	must(t, err)
+	s.StatementRef, err = g.binding(header, h)
+	must(t, err)
+	if s.NodeRevision != 2 {
+		t.Fatal(s)
+	}
+	result, err = fixtureCheck(t.Context(), "b01", s)
+	must(t, err)
+	r := result.Screen
+	must(t, publishReplay(d, a, *result.Replay, r))
+	must(t, AppendFalsify(root, r)) // crash after (3)
+	raw, err := d.ReadFile(replayPath(r), toolLimit)
+	must(t, err)
+	for _, bad := range []string{"unsigned", "statement", "witness"} {
+		var e KernelReplayEnvelope
+		must(t, novelty.Decode(raw, &e))
+		switch bad {
+		case "unsigned":
+			e.Signature = nil
+		case "statement":
+			e.Receipt.NodeRevision++
+		case "witness":
+			e.Receipt.Witness["x"] = "2"
+		}
+		if bad != "unsigned" {
+			must(t, e.Receipt.Validate())
+			e.Signature, err = novelty.SignV3(a.TrustDir, a.Policy, novelty.V4KernelReplay, e.Receipt)
+			must(t, err)
+		}
+		must(t, d.WriteAtomic(replayPath(r), canonical(t, e)))
+		if RecoverRefutation(root, a.Policy, r) == nil {
+			t.Fatal(bad)
+		}
+	}
+	must(t, d.WriteAtomic(replayPath(r), raw))
+	for range 2 {
+		must(t, RecoverRefutation(root, a.Policy, r))
+	}
+	obs, err := readEvidence[ObstructionEvent](d, obstructionsName)
+	must(t, err)
+	if len(obs) != 1 || obs[0].StatementRef != r.StatementRef {
+		t.Fatal(obs)
+	}
+}
+func TestFalsifyWarningDedupAfterCrash(t *testing.T) {
+	root := t.TempDir()
+	must(t, InitProofLogs(root))
+	d, err := openStage(root, false)
+	must(t, err)
+	defer d.Close()
+	s := checkSpec("∀ x : ℝ, 0 ≤ x → x ≤ -1 / 1000000 → False")
+	ir, err := TranslateSubLemma(s)
+	must(t, err)
+	r := SubLemmaScreenRecord{SchemaVersion: SubLemmaScreenSchema, StatementRef: s.StatementRef, BranchID: "b01", TimestampUTC: testTime, Verdict: "inconclusive_empty_domain", SolverBackend: "z3", IRSHA256: ir.SHA256(), SandboxEnforced: true}
+	warnings, err := (solverResult{Infeasible: true}).warnings(r)
+	must(t, err)
+	must(t, appendWarnings(d, warnings)) // crash after (2)
+	gate := newHelperGate(HelperScreenOptions{RunRoot: root, BranchID: "b01"})
+	gate.check = func(context.Context, string, SubLemmaCheckSpec) (FalsifyDiagnostics, error) {
+		return FalsifyDiagnostics{Screen: r, Warnings: warnings}, nil
+	}
+	for range 2 {
+		h, err := loadScreens(d, "b01")
+		must(t, err)
+		_, err = gate.screenOne(t.Context(), d, h, s)
+		must(t, err)
+	}
+	rows, err := readEvidence[FalsifyWarning](d, warningsName)
+	must(t, err)
+	if len(rows) != 1 || len(readTest(t, filepath.Join(root, proofDir, obstructionsName))) != 0 {
+		t.Fatal(rows)
+	}
 }
 
 func TestScreenStatementEditWithoutMCP(t *testing.T) {
@@ -178,15 +289,16 @@ func TestFalseArithmeticHeadersBlockElaboration(t *testing.T) {
 	} {
 		p, path := proxyFixture(t, "formalizer")
 		writeTest(t, path, []byte(tc.source))
-		p.gate.check = func(ctx context.Context, branch string, s SubLemmaCheckSpec) (SubLemmaScreenRecord, error) {
+		p.gate.check = func(ctx context.Context, branch string, s SubLemmaCheckSpec) (FalsifyDiagnostics, error) {
 			if s.LeanStatement != tc.statement {
 				t.Fatalf("got %q, want %q", s.LeanStatement, tc.statement)
 			}
 			if lean := os.Getenv("AR_V6_TEST_LEAN_ROOT"); lean != "" {
 				f := Falsifier{Runtime: ToolRuntime{RuntimeRoot: filepath.Dir(filepath.Dir(lean))}}
-				return f.Check(ctx, branch, s)
+				return f.CheckDiagnostics(ctx, branch, s)
 			}
-			r, err := fixtureCheck(ctx, branch, s)
+			d, err := fixtureCheck(ctx, branch, s)
+			r := d.Screen
 			if err == nil {
 				r.Verdict, r.WitnessReplayed = "falsified", true
 				r.Witness = map[string]string{"x": "1"}
@@ -194,7 +306,10 @@ func TestFalseArithmeticHeadersBlockElaboration(t *testing.T) {
 					r.Witness["y"] = "1"
 				}
 			}
-			return r, err
+			if err != nil {
+				return d, err
+			}
+			return fixtureDiagnostics(ctx, s, r)
 		}
 		if _, err := p.Dispatch(t.Context(), diagnostic("Solution/Main.lean")); !errors.Is(err, ErrHelperFalsified) {
 			t.Fatalf("%s: %v", tc.source, err)
@@ -212,9 +327,9 @@ func TestPlannedAndImportedHelpersBeforeDiagnostics(t *testing.T) {
 	prior.NodeRevision = 3
 	r, err := fixtureCheck(t.Context(), "b01", prior)
 	must(t, err)
-	must(t, AppendFalsify(p.opts.Screen.RunRoot, r))
+	must(t, AppendFalsify(p.opts.Screen.RunRoot, r.Screen))
 	p.gate.opts.Planned = map[string]StatementRef{"Solution.Vault.base.fact": prior.StatementRef}
-	p.gate.check = func(context.Context, string, SubLemmaCheckSpec) (SubLemmaScreenRecord, error) {
+	p.gate.check = func(context.Context, string, SubLemmaCheckSpec) (FalsifyDiagnostics, error) {
 		t.Fatal("exact prior check ignored")
 		return r, nil
 	}
@@ -393,6 +508,25 @@ func (f *fixtureMCP) close() error { f.closed.Add(1); return nil }
 func (f *fixtureMCP) launch(context.Context, ToolProxyOptions, ScreenedSolution, string) (mcpSession, error) {
 	return f, nil
 }
+func TestKernelReplayStopsLSPBeforeScreen(t *testing.T) {
+	p, path := proxyFixture(t, "formalizer")
+	m := &fixtureMCP{}
+	p.launch = m.launch
+	_, err := p.Dispatch(t.Context(), diagnostic("Solution/Main.lean"))
+	must(t, err)
+	writeTest(t, path, []byte("theorem newhelper : ∀ x : ℤ, x < 0 := by sorry\n"))
+	p.gate.check = func(ctx context.Context, branch string, s SubLemmaCheckSpec) (FalsifyDiagnostics, error) {
+		if p.session != nil || m.closed.Load() != 1 {
+			t.Fatal("live Lean session during screening")
+		}
+		return fixtureCheck(ctx, branch, s)
+	}
+	_, err = p.Dispatch(t.Context(), diagnostic("Solution/Main.lean"))
+	if !errors.Is(err, ErrHelperFalsified) || m.closed.Load() != 1 {
+		t.Fatal(err)
+	}
+}
+
 func TestSerializedSessionAndProcGuard(t *testing.T) {
 	p, path := proxyFixture(t, "formalizer")
 	writeTest(t, path, []byte("lemma helper : True := by trivial\n"))

@@ -34,6 +34,7 @@ const (
 	blueprintPath   = proofDir + "/blueprint_plan.json"
 	ledgerPath      = proofDir + "/run_ledger.jsonl"
 	falsifyPath     = proofDir + "/falsify_log.jsonl"
+	warningPath     = proofDir + "/falsify_warnings.jsonl"
 	obstructionPath = proofDir + "/obstructions.jsonl"
 	vaultPath       = proofDir + "/lemma_vault/index.json"
 	simplifyPath    = proofDir + "/simplify_receipt.json"
@@ -179,7 +180,7 @@ func (r *run) legacyProof() error {
 	if !r.archival || r.meta.Stage4Mode != "" {
 		return errors.New("missing proof provenance")
 	}
-	for _, name := range []string{graphPath, falsifyPath, obstructionPath, vaultPath, simplifyPath, proofDir + "/.branches"} {
+	for _, name := range []string{graphPath, falsifyPath, warningPath, obstructionPath, vaultPath, simplifyPath, proofDir + "/.branches"} {
 		if present(r.root, name) {
 			return errors.New("stripped v4 proof is not a historical archive")
 		}
@@ -571,15 +572,16 @@ func (r *run) checkNodeEvidence(g proof.ProofGraph, p proof.ProofProvenance) err
 	if err != nil {
 		return err
 	}
-	screens := map[screenKey]proof.SubLemmaScreenRecord{}
-	latest := map[[2]string]int{}
-	for _, s := range records {
-		id := [2]string{s.BranchID, s.NodeID}
-		if s.Validate() != nil || s.NodeRevision <= latest[id] {
-			return errors.New("conflicting screen revision")
+	screens, err := indexScreens(records)
+	if err != nil {
+		return err
+	}
+	for _, s := range screens {
+		if s.Verdict == "falsified" && s.SchemaVersion == proof.SubLemmaScreenSchema {
+			if err := proof.VerifyScreenReplay(r.root.Name(), r.policy, s); err != nil {
+				return err
+			}
 		}
-		latest[id] = s.NodeRevision
-		screens[screenKey{s.BranchID, s.StatementRef}] = s
 	}
 	events := map[string]proof.ObstructionEvent{}
 	for _, e := range obs {
@@ -589,15 +591,31 @@ func (r *run) checkNodeEvidence(g proof.ProofGraph, p proof.ProofProvenance) err
 		}
 		events[e.ObstructionID] = e
 	}
+	version := strings.TrimPrefix(p.EngineVersion, "v")
+	archive := strings.HasPrefix(version, "0.4.") || strings.HasPrefix(version, "0.3.") || strings.HasPrefix(version, "0.2.")
 	for _, n := range g.Nodes {
-		if err := resolveObstructions(n, screens, events); err != nil {
+		if err := resolveObstructions(n, screens, events, archive); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func resolveObstructions(n proof.ProofNode, screens map[screenKey]proof.SubLemmaScreenRecord, events map[string]proof.ObstructionEvent) error {
+func indexScreens(records []proof.SubLemmaScreenRecord) (map[screenKey]proof.SubLemmaScreenRecord, error) {
+	screens := map[screenKey]proof.SubLemmaScreenRecord{}
+	latest := map[[2]string]int{}
+	for _, s := range records {
+		id := [2]string{s.BranchID, s.NodeID}
+		if s.Validate() != nil || s.NodeRevision <= latest[id] {
+			return nil, errors.New("conflicting screen revision")
+		}
+		latest[id] = s.NodeRevision
+		screens[screenKey{s.BranchID, s.StatementRef}] = s
+	}
+	return screens, nil
+}
+
+func resolveObstructions(n proof.ProofNode, screens map[screenKey]proof.SubLemmaScreenRecord, events map[string]proof.ObstructionEvent, archive bool) error {
 	if n.Status != "falsified" && n.Status != "pruned" && len(n.ObstructionIDs) == 0 {
 		return nil
 	}
@@ -612,6 +630,9 @@ func resolveObstructions(n proof.ProofNode, screens map[screenKey]proof.SubLemma
 			return errors.New("stale obstruction revision")
 		}
 		refuted = refuted || e.Reason == "falsified"
+	}
+	if refuted && !archive && s.SchemaVersion != proof.SubLemmaScreenSchema {
+		return errors.New("legacy refutation in active graph")
 	}
 	if n.Status == "falsified" && (!refuted || !s.WitnessReplayed || s.Verdict != "falsified") {
 		return errors.New("unreplayed refutation")

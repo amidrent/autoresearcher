@@ -25,6 +25,7 @@ const (
 	V3RoundReceipt         V3Domain = "autoresearcher/v3/round-receipt/v1\x00"
 	V3PCDecision           V3Domain = "autoresearcher/v3/pc-decision/v1\x00"
 	V3OwnerPaperOverride   V3Domain = "autoresearcher/v3/owner-paper-override/v1\x00"
+	V4KernelReplay         V3Domain = "autoresearcher/v4/kernel-replay/v1\x00"
 	V4ProofMeta            V3Domain = "autoresearcher/v4/proof-meta/v1\x00"
 	V4RunLedger            V3Domain = "autoresearcher/v4/run-ledger/v1\x00"
 	V4LegacyRunAttestation V3Domain = "autoresearcher/v4/legacy-run/v1\x00"
@@ -55,6 +56,11 @@ func v3Message(p Policy, domain V3Domain, payload any) (v3Subject, error) {
 	role, pub := "sweep", p.SweepPub
 	inline := true
 	switch domain {
+	case V4KernelReplay:
+		if head.Schema != "ar.kernel_replay_receipt.v1" {
+			return bad, errV3Auth
+		}
+		inline = false
 	case V4ProofMeta:
 		if head.Schema != "ar.proof_provenance.v1" {
 			return bad, errV3Auth

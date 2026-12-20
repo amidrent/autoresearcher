@@ -36,6 +36,7 @@ CI_PYTEST_STDLIB_TESTS = \
 	engine/tests/test_public_hygiene.py \
 	engine/tests/test_redteam_runner.py \
 	engine/tests/test_sublemma_falsifier.py \
+	engine/tests/test_falsify_num_unit.py \
 	engine/tests/test_v4_memory.py \
 	learn/tests/test_build_pack.py \
 	learn/tests/test_push_and_pull_unit.py::TestPushAndPullUnit::test_multipart_payload_contains_files_and_paths_in_order \

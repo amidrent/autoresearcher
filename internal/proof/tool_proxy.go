@@ -71,13 +71,14 @@ type helperHeader struct {
 }
 
 type helperGate struct {
-	opts   HelperScreenOptions
-	static func(context.Context, map[string]string) ([]helperHeader, error)
-	check  func(context.Context, string, SubLemmaCheckSpec) (SubLemmaScreenRecord, error)
+	opts         HelperScreenOptions
+	static       func(context.Context, map[string]string) ([]helperHeader, error)
+	check        func(context.Context, string, SubLemmaCheckSpec) (FalsifyDiagnostics, error)
+	beforeSearch func() error
 }
 
 func newHelperGate(o HelperScreenOptions) helperGate {
-	return helperGate{o, o.Falsifier.Runtime.screen, o.Falsifier.Check}
+	return helperGate{opts: o, static: o.Falsifier.Runtime.screen, check: o.Falsifier.CheckDiagnostics}
 }
 
 // ScreenFileHelpersBeforeElaboration is shared by the interactive proxy and
@@ -317,7 +318,8 @@ func (g helperGate) binding(header helperHeader, h screenHistory) (StatementRef,
 		ref = prev.StatementRef
 	}
 	hash := digest([]byte(header.Statement))
-	if ref.LeanStatementSHA256 != "" && hash != ref.LeanStatementSHA256 {
+	prev := h.latest[ref.NodeID]
+	if ref.LeanStatementSHA256 != "" && hash != ref.LeanStatementSHA256 || prev.NodeRevision == ref.NodeRevision && prev.Verdict == "falsified" && prev.SchemaVersion == SubLemmaScreenSchemaV1 {
 		ref.NodeRevision++
 	}
 	ref.LeanStatementSHA256 = hash
@@ -329,18 +331,42 @@ func (g helperGate) screenOne(ctx context.Context, d *PinnedDir, h screenHistory
 		if r.NodeRevision >= s.NodeRevision {
 			return r, ErrInvalid
 		}
-		var err error
-		r, err = g.check(ctx, g.opts.BranchID, s)
+		// Recheck under the lock even after the optimistic manifest test in Dispatch.
+		if g.beforeSearch != nil {
+			if err := g.beforeSearch(); err != nil {
+				return r, err
+			}
+		}
+		result, err := g.check(ctx, g.opts.BranchID, s)
+		r = result.Screen
 		if err != nil {
 			return r, err
 		}
-		if r.StatementRef != s.StatementRef || r.BranchID != g.opts.BranchID || r.Validate() != nil {
+		if r.SchemaVersion != SubLemmaScreenSchema || r.StatementRef != s.StatementRef || r.BranchID != g.opts.BranchID || r.Validate() != nil || (result.Replay != nil) != (r.Verdict == "falsified") {
 			return r, ErrInvalid
+		}
+		if result.Replay != nil {
+			if err = publishReplay(d, g.opts.Falsifier.Authority, *result.Replay, r); err != nil {
+				return r, err
+			}
+		}
+		for _, w := range result.Warnings {
+			if w.StatementRef != r.StatementRef || w.BranchID != r.BranchID || w.IRSHA256 != r.IRSHA256 || r.Verdict == "falsified" {
+				return r, ErrInvalid
+			}
+		}
+		if err = appendWarnings(d, result.Warnings); err != nil {
+			return r, err
 		}
 		if err = appendLine(d, falsifyName, func([]byte) (any, error) { return r, nil }); err != nil {
 			return r, err
 		}
 		h.latest[s.NodeID] = r
+	}
+	if r.Verdict == "falsified" {
+		if err := verifyReplay(d, g.opts.Falsifier.Authority.Policy, r); err != nil {
+			return r, err
+		}
 	}
 	if r.Verdict == "falsified" && !h.obstructions[r.StatementRef] {
 		id := fmt.Sprintf("%s:%s:%d:%s", r.BranchID, r.NodeID, r.NodeRevision, r.LeanStatementSHA256)
@@ -352,6 +378,33 @@ func (g helperGate) screenOne(ctx context.Context, d *PinnedDir, h screenHistory
 	}
 	return r, nil
 }
+
+// RecoverRefutation can only re-enter screenOne on an exact existing record.
+// It needs no signing key and cannot start a search or allocate a revision.
+func RecoverRefutation(root string, policy novelty.Policy, s SubLemmaScreenRecord) error {
+	d, err := openStage(root, false)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	lock, err := lockFile(d, ".helper_screen.lock", os.O_RDWR|os.O_CREATE, syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	h, err := loadScreens(d, s.BranchID)
+	if err != nil {
+		return err
+	}
+	prev := h.latest[s.NodeID]
+	if prev.StatementRef != s.StatementRef || prev.Verdict != "falsified" || prev.KernelReplaySHA256 != s.KernelReplaySHA256 {
+		return ErrInvalid
+	}
+	g := newHelperGate(HelperScreenOptions{RunRoot: root, BranchID: s.BranchID, Falsifier: Falsifier{Authority: Authority{Policy: policy}}})
+	_, err = g.screenOne(context.Background(), d, h, SubLemmaCheckSpec{StatementRef: s.StatementRef})
+	return errors.Join(err, d.checkFile(lock, ".helper_screen.lock"))
+}
+
 func (g helperGate) screenHeaders(ctx context.Context, d *PinnedDir, texts map[string]string, headers []helperHeader) ([]SubLemmaScreenRecord, error) {
 	// Stage 4.5 has a signed baseline: neither the finder nor an unsuccessful
 	// edit may invalidate its log digests. Keep those trial screens in the
@@ -362,7 +415,7 @@ func (g helperGate) screenHeaders(ctx context.Context, d *PinnedDir, texts map[s
 			return nil, err
 		}
 		defer work.Close()
-		for _, name := range []string{falsifyName, obstructionsName} {
+		for _, name := range []string{falsifyName, warningsName, obstructionsName} {
 			f, err := work.openRegular(name, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 			if err != nil {
 				return nil, err
@@ -566,6 +619,17 @@ func NewToolProxy(o ToolProxyOptions) (*ToolProxy, error) {
 		return nil, err
 	}
 	o.Screen.Planned = maps.Clone(o.Screen.Planned)
+	if o.Screen.Falsifier.Budget == nil {
+		o.Screen.Falsifier.Budget = o.Budget
+	}
+	if o.Screen.Falsifier.Authority.TrustDir == "" && o.TrustDir != "" && o.Screen.SolutionPath == ".simplify_work/Solution" {
+		policy, err := novelty.LoadPolicy(filepath.Join(o.TrustDir, "clearance-policy.json"))
+		if err != nil {
+			branch.Close()
+			return nil, err
+		}
+		o.Screen.Falsifier.Authority = Authority{o.TrustDir, policy}
+	}
 	return &ToolProxy{opts: o, gate: newHelperGate(o.Screen), branch: branch, launch: launchLSP}, nil
 }
 func (p *ToolProxy) stop() error {
@@ -623,6 +687,26 @@ func (p *ToolProxy) loogle(ctx context.Context, args map[string]any) (json.RawMe
 	return novelty.Canonical(hits)
 }
 
+// A live session is reusable only for the entire unchanged frozen inventory.
+func (g helperGate) needsScreen(target string, manifest map[string]string) bool {
+	rel, err := g.opts.solution()
+	if err != nil {
+		return true
+	}
+	stage, err := openStage(g.opts.RunRoot, false)
+	if err != nil {
+		return true
+	}
+	defer stage.Close()
+	root, err := stage.subdir(rel, false)
+	if err != nil {
+		return true
+	}
+	pins := solutionPins{files: generationFiles{}}
+	defer pins.close()
+	return pins.collect(root, "Solution/") != nil || pins.files[target] == nil || !maps.Equal(manifest, pins.files.manifest()) || pins.verify() != nil
+}
+
 // Dispatch holds the session mutex through screening, switching and the entire
 // RPC. No second file can be opened while a prior request holds a refcount.
 func (p *ToolProxy) Dispatch(ctx context.Context, req ToolRequest) (json.RawMessage, error) {
@@ -647,7 +731,14 @@ func (p *ToolProxy) Dispatch(ctx context.Context, req ToolRequest) (json.RawMess
 	if err = p.branch.Verify(); err != nil {
 		return nil, errors.Join(err, p.stop())
 	}
-	frozen, err := p.gate.screen(ctx, target)
+	if p.session != nil && p.gate.needsScreen(target, p.manifest) {
+		if err = p.stop(); err != nil {
+			return nil, err
+		}
+	}
+	gate := p.gate
+	gate.beforeSearch = p.stop
+	frozen, err := gate.screen(ctx, target)
 	if err = errors.Join(err, p.branch.Verify()); err != nil {
 		return nil, errors.Join(err, p.stop())
 	}

@@ -33,6 +33,18 @@ func verifyControl(t *testing.T, ctx context.Context, o Options) (Receipt, error
 	return Verify(ctx, o)
 }
 
+func TestRefutationLimits(t *testing.T) {
+	args := strings.Join(buildBwrapArgs(sandboxSpec{StatusFD: 3, limits: replayLimits{19, 8 << 30}}, "/opt/lean/bin/leanchecker", "Challenge"), " ")
+	for _, want := range []string{"--unshare-net", "--unshare-pid", "--new-session", "--die-with-parent", "--json-status-fd 3", "-- /usr/bin/prlimit --cpu=19:19 --as=8589934592:8589934592 -- /opt/lean/bin/leanchecker Challenge"} {
+		if !strings.Contains(args, want) {
+			t.Fatal(args)
+		}
+	}
+	if _, err := VerifyRefutation(t.Context(), RefutationOptions{}); err == nil {
+		t.Fatal("unbound refutation")
+	}
+}
+
 func TestMissingBwrapFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	workRoot := t.TempDir()

@@ -441,7 +441,9 @@ func (e *proofEngine) alignRevisions(plans []proof.BlueprintBranch) error {
 				continue
 			}
 			rev := r.NodeRevision
-			if n.FalsifySpec.LeanStatementSHA256 != r.LeanStatementSHA256 {
+			key := screenKey{b.BranchID, r.StatementRef}
+			if n.FalsifySpec.LeanStatementSHA256 != r.LeanStatementSHA256 || r.Verdict == "falsified" && proof.VerifyScreenReplay(e.root.Name(), e.policy, r) != nil {
+				delete(e.screened, key)
 				rev++
 			} else {
 				e.screened[screenKey{b.BranchID, r.StatementRef}] = r
@@ -515,9 +517,33 @@ func (e *proofEngine) absorbObstructions() error {
 	if len(events) < e.observed {
 		return errors.New("obstruction history regressed")
 	}
+	var screens map[screenKey]proof.SubLemmaScreenRecord
 	for _, event := range events[e.observed:] {
 		if err := event.Validate(); err != nil {
 			return err
+		}
+		if event.Reason == "falsified" {
+			if screens == nil {
+				rows, err := readEvidenceLog[proof.SubLemmaScreenRecord](e.root, falsifyPath, "")
+				if err != nil {
+					return err
+				}
+				screens, err = indexScreens(rows)
+				if err != nil {
+					return err
+				}
+			}
+			r, ok := screens[screenKey{event.BranchID, event.StatementRef}]
+			if !ok || r.Verdict != "falsified" {
+				return errors.New("unbound refutation")
+			}
+			if r.SchemaVersion == proof.SubLemmaScreenSchemaV1 {
+				e.observed++
+				continue
+			}
+			if err := proof.VerifyScreenReplay(e.root.Name(), e.policy, r); err != nil {
+				return err
+			}
 		}
 		n := graphNode(&e.graph, event.NodeID)
 		if n == nil {

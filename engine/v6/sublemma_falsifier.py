@@ -14,6 +14,7 @@ import re
 import resource
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
@@ -24,7 +25,7 @@ else:  # The sandbox mounts only these two files, not the repository.
     import lean_to_falsify as lean
 
 MAX_BYTES = 1 << 20
-MAX_SECONDS = 15
+MAX_SECONDS = 5
 RATIONAL = re.compile(r"-?[0-9]{1,256}(?:/[1-9][0-9]{0,255}|\.[0-9]{1,256})?")
 
 
@@ -46,6 +47,217 @@ def _point(ir: lean.Term, witness: dict[str, str]) -> dict[str, Fraction]:
     if not isinstance(witness, dict) or set(witness) != {v["name"] for v in variables}:
         raise ValueError("incomplete or extraneous witness")
     return {v["name"]: _value(witness[v["name"]], v["sort"]) for v in variables}
+
+
+def _node(op, *args, sort="Real"):
+    return {"op": op, "sort": sort, "args": args}
+
+
+def _num(n):
+    return {"op": "num", "sort": "Real", "value": str(n)}
+
+
+def _fold(op, values):
+    it = iter(values)
+    acc = next(it)
+    for x in it:
+        acc = _node(op, acc, x, sort="Prop" if op == "∧" else "Real")
+    return acc
+
+
+def _det(a):
+    if len(a) == 1:
+        return a[0][0]
+    acc = _num(0)
+    for j, x in enumerate(a[0]):
+        minor = [row[:j] + row[j + 1 :] for row in a[1:]]
+        acc = _node("-" if j % 2 else "+", acc, _node("*", x, _det(minor)))
+    return acc
+
+
+def principal_minors(a, positive):
+    # Sylvester's leading-minor criterion is NOT sufficient for PSD.
+    for k in range(1, len(a) + 1):
+        for indices in itertools.combinations(range(len(a)), k):
+            yield _det([[a[i][j] for j in indices] for i in indices])
+            if positive:
+                break
+
+
+def _matrix_predicate(op, a):
+    tests = [_node("=", a[i][j], a[j][i], sort="Prop") for i in range(len(a)) for j in range(i)]
+    if op != "is_symmetric":
+        pd = op == "pos_def"
+        tests.extend(
+            _node(">" if pd else "≥", d, _num(0), sort="Prop") for d in principal_minors(a, pd)
+        )
+    return _fold("∧", tests) if tests else {"op": "True", "sort": "Prop"}
+
+
+def _pair(a, b, fn):
+    if not isinstance(a, list) and not isinstance(b, list):
+        return fn(a, b)
+    size = len(a) if isinstance(a, list) else len(b)
+    return [
+        _pair(a[i] if isinstance(a, list) else a, b[i] if isinstance(b, list) else b, fn)
+        for i in range(size)
+    ]
+
+
+def _entries(x):
+    if isinstance(x, list):
+        for y in x:
+            yield from _entries(y)
+    else:
+        yield x
+
+
+def _dot(x, y):
+    return _fold("+", (_node("*", a, b) for a, b in zip(x, y, strict=True)))
+
+
+def _index(a, i):
+    if i["op"] == "num":
+        return a[int(i["value"])]
+    result = a[-1]
+    for j in reversed(range(len(a) - 1)):
+        result = _node("ite", _node("=", i, _num(j), sort="Prop"), a[j], result)
+    return result
+
+
+def _composite(op, a, b):
+    if op in ("pos_def", "pos_semidef", "is_symmetric"):
+        return _matrix_predicate(op, a)
+    if op == "vec_get":
+        return _index(a, b)
+    if op == "transpose":
+        return list(map(list, zip(*a, strict=True)))
+    if op == "trace":
+        return _fold("+", (r[i] for i, r in enumerate(a)))
+    if op == "dot":
+        return _dot(a, b)
+    if op == "mul_vec":
+        return [_dot(row, b) for row in a]
+    if op == "mat_mul":
+        return [[_dot(row, col) for col in zip(*b, strict=True)] for row in a]
+    if op == "pi_norm":
+        return _fold("max", (_node("abs", x) for x in a))
+    if op == "euclid_norm":
+        return _node("sqrt", _dot(a, a))
+    if op in ("v_add", "v_sub", "v_smul", "m_add", "m_sub", "m_smul"):
+        symbol = {"add": "+", "sub": "-", "smul": "*"}[op[2:]]
+        return _pair(a, b, lambda x, y: _node(symbol, x, y))
+    if op in ("=", "≠", "≤", "≥", "<", ">"):
+        # Strict Pi order means <= everywhere, not equal everywhere.
+        if op in ("<", ">"):
+            return _node(
+                "∧", _composite("≤" if op == "<" else "≥", a, b), _composite("≠", a, b), sort="Prop"
+            )
+        rel = "=" if op == "≠" else op
+        tests = _pair(a, b, lambda x, y: _node(rel, x, y, sort="Prop"))
+        pred = _fold("∧", _entries(tests))
+        return _node("¬", pred, sort="Prop") if op == "≠" else pred
+    raise Unknown
+
+
+def expand(ir, witness=None):
+    """Lower once to a scalar tree shared by SMT, SymPy, grid and interval replay."""
+    if ir["schema_version"] == lean.IR_SCHEMA:
+        return ir, {v["name"]: (v["sort"], v["name"]) for v in ir["variables"]}
+    layout, env, variables, bounds = {}, {}, [], []
+
+    def dim(d):
+        if d.isdigit():
+            return int(d)
+        if witness is None:
+            raise Unknown
+        return int(witness[d])
+
+    def scalar(sort):
+        name = f"a{len(variables)}"
+        variables.append({"name": name, "sort": sort})
+        return {"op": "var", "sort": sort, "value": name}
+
+    for v in ir["variables"]:
+        name, sort = v["name"], v["sort"]
+        m, n = dim(v.get("dim_m", "1")), dim(v.get("dim_n", "1"))
+        if sort in ("PiVec", "EuclidVec") and m <= 8:
+            val = [scalar("Real") for _ in range(m)]
+        elif sort == "Mat" and max(m, n) <= (4 if witness is not None else 3):
+            val = [[scalar("Real") for _ in range(n)] for _ in range(m)]
+        elif sort in ("Fin", "Bool"):
+            val = scalar("Nat")
+            bounds.append(_node("<", val, _num(2 if sort == "Bool" else m), sort="Prop"))
+        elif sort in ("Real", "Nat", "Int"):
+            val = scalar(sort)
+        else:
+            raise Unknown
+        env[name] = val
+
+        def names(x):
+            return [names(y) for y in x] if isinstance(x, list) else x["value"]
+
+        layout[name] = (sort, names(val))
+
+    budget = 32768
+
+    def lower(t, scope):
+        nonlocal budget
+        budget -= 1
+        if budget < 0:
+            raise Unknown
+        op = t["op"]
+        if op == "var":
+            return scope[t["value"]]
+        if op in ("true", "false"):
+            return _num(int(op == "true"))
+        if op in ("fin_forall", "fin_sum"):
+            name, _, d = t["value"].split(":")
+            return _fold(
+                "∧" if op == "fin_forall" else "+",
+                (lower(t["args"][0], {**scope, name: _num(i)}) for i in range(dim(d))),
+            )
+        if op in ("exists", "fin_exists", "convex_on", "concave_on", "is_linear_map"):
+            raise Unknown
+        args = [lower(x, scope) for x in t.get("args", ())]
+        if op == "mat_get":
+            a, i, j = args
+            return _index([_index(row, j) for row in a], i)
+        if any(isinstance(a, list) for a in args):
+            return _composite(op, args[0], args[-1])
+        return {**t, "args": args}
+
+    return {
+        "schema_version": lean.IR_SCHEMA,
+        "variables": variables,
+        "assumptions": bounds + [lower(h, env) for h in ir["assumptions"]],
+        "conclusion": lower(ir["conclusion"], env),
+    }, layout
+
+
+def flatten(layout, witness):
+    out = {}
+    for key, (sort, names) in layout.items():
+        value = witness[key]
+        if sort == "Bool":
+            value = str(int(value == "true"))
+        if isinstance(names, list):
+            value = json.loads(value)
+        out.update(zip(_entries(names), _entries(value), strict=True))
+    return out
+
+
+def pack(layout, values):
+    def get(names):
+        return [get(x) for x in names] if isinstance(names, list) else values[names]
+
+    out = {}
+    for key, (sort, names) in layout.items():
+        x = get(names)
+        if sort == "Bool":
+            x = "true" if x == "1" else "false"
+        out[key] = json.dumps(x, separators=(",", ":")) if isinstance(x, list) else x
+    return out
 
 
 def _root_bound(x: Fraction, upper: bool) -> Fraction:
@@ -113,6 +325,8 @@ def _arith(t: lean.Term, point: dict[str, Fraction]) -> Interval:
         return _exact(point[t["value"]])
     if op == "num":
         return _exact(Fraction(t["value"]))
+    if op == "ite":
+        return _arith(t["args"][1 if _holds(t["args"][0], point) else 2], point)
     a = _arith(t["args"][0], point)
     if op == "abs":
         return a.absolute()
@@ -175,6 +389,11 @@ def _holds(t: lean.Term, point: dict[str, Fraction]) -> bool:
 
 def replay_witness(ir: lean.Term, witness: dict[str, str]) -> bool:
     try:
+        if ir["schema_version"] == lean.IR_SCHEMA_V2:
+            if not lean.witness_typed_v2(ir, witness):
+                return False
+            ir, layout = expand(ir, witness)
+            witness = flatten(layout, witness)
         point = _point(ir, witness)
         return all(_holds(t, point) for t in ir["assumptions"]) and not _holds(
             ir["conclusion"], point
@@ -198,55 +417,126 @@ def build_smt2(ir: lean.Term) -> str:
 
 
 def _z3(ir: lean.Term, deadline: float) -> tuple[str, dict[str, str], int]:
+    ir, layout = expand(ir)
     import z3
 
     solver = z3.Solver()
-    solver.set(timeout=max(1, int((deadline - time.monotonic()) * 1000)))
+    symbols = {}
+    for v in ir["variables"]:
+        name = v["name"]
+        x = z3.Real(name) if v["sort"] == "Real" else z3.Int(name)
+        if v["sort"] == "Nat":
+            solver.add(x >= 0)
+        symbols[name] = x
+
+    def lower(t):
+        op = t["op"]
+        if op == "var":
+            return symbols[t["value"]]
+        if op == "num":
+            return (z3.RealVal if t["sort"] == "Real" else z3.IntVal)(t["value"])
+        if op in ("True", "False"):
+            return z3.BoolVal(op == "True")
+        args = [lower(x) for x in t["args"]]
+        a, b = args[0], args[-1]
+        if op == "sqrt":
+            root = z3.FreshReal()
+            solver.add(root >= 0, root * root == z3.If(a < 0, 0, a))
+            return root
+        if op == "-" and t["sort"] == "Nat":
+            return z3.If(a < b, 0, a - b)
+        if op == "/":
+            return z3.If(b == 0, 0, a / b)
+        if op == "^":
+            power = b.as_long()
+            if not 0 <= power <= 128:
+                raise Unknown
+            return math.prod([a] * power, start=z3.IntVal(1))
+        return {
+            "=": lambda: a == b,
+            "≠": lambda: a != b,
+            "≤": lambda: a <= b,
+            "<": lambda: a < b,
+            "≥": lambda: a >= b,
+            ">": lambda: a > b,
+            "∧": lambda: z3.And(*args),
+            "∨": lambda: z3.Or(*args),
+            "¬": lambda: z3.Not(a),
+            "ite": lambda: z3.If(*args),
+            "min": lambda: z3.If(a < b, a, b),
+            "max": lambda: z3.If(a > b, a, b),
+            "abs": lambda: z3.If(a < 0, -a, a),
+            "neg": lambda: -a,
+            "+": lambda: a + b,
+            "-": lambda: a - b,
+            "*": lambda: a * b,
+        }[op]()
+
+    def check(*constraints):
+        solver.set(timeout=max(1, int((deadline - time.monotonic()) * 1000)))
+        return solver.check(*constraints)
+
     try:
-        solver.from_string(build_smt2(ir))
-        status = solver.check()
+        for t in ir["assumptions"]:
+            solver.add(lower(t))
+        status = check(z3.Not(lower(ir["conclusion"])))
+        if status == z3.unsat:
+            if ir["assumptions"]:
+                feasible = check()
+                if feasible == z3.unsat:
+                    return "inconclusive_empty_domain", {}, 0
+                if feasible != z3.sat:
+                    return "inconclusive_unknown", {}, 0
+            return "survived", {}, 0
+        if status != z3.sat:
+            return (
+                (
+                    "inconclusive_timeout"
+                    if "timeout" in solver.reason_unknown()
+                    else "inconclusive_unknown"
+                ),
+                {},
+                0,
+            )
+        model = solver.model()
+        witness = {}
+        for name, symbol in symbols.items():
+            value = model.eval(symbol, model_completion=True)
+            if z3.is_int_value(value):
+                witness[name] = str(value.as_long())
+            elif z3.is_rational_value(value):
+                witness[name] = str(value.as_fraction())
+            else:
+                return "inconclusive_unreplayed", {}, 0
+        return "sat", pack(layout, witness), 0
     except z3.Z3Exception:
         return "inconclusive_error", {}, 0
-    if status == z3.unsat:
-        return "survived", {}, 0
-    if status != z3.sat:
-        verdict = (
-            "inconclusive_timeout"
-            if "timeout" in solver.reason_unknown()
-            else "inconclusive_unknown"
-        )
-        return verdict, {}, 0
-    model = solver.model()
-    witness = {}
-    for v in ir["variables"]:
-        make = z3.Real if v["sort"] == "Real" else z3.Int
-        value = model.eval(make(v["name"]), model_completion=True)
-        if z3.is_int_value(value):
-            witness[v["name"]] = str(value.as_long())
-        elif z3.is_rational_value(value):
-            witness[v["name"]] = str(value.as_fraction())
-        else:
-            return "inconclusive_unreplayed", {}, 0
-    return "sat", witness, 0
 
 
 def _grid(ir: lean.Term, spec: lean.Term, deadline: float) -> tuple[str, dict[str, str], int]:
     grids = []
+    composite = ir["schema_version"] == lean.IR_SCHEMA_V2
     for v, supplied in zip(ir["variables"], spec["variables"], strict=True):
-        grids.append([_value(x, v["sort"]) for x in supplied["grid"]])
+        grids.append(
+            supplied["grid"] if composite else [_value(x, v["sort"]) for x in supplied["grid"]]
+        )
     if math.prod(map(len, grids)) > 65536:
         raise ValueError("oversized grid")
     names = [v["name"] for v in ir["variables"]]
     count = 0
+    scalar, layout = expand(ir)
     for values in itertools.product(*grids):
         if time.monotonic() >= deadline:
             raise TimeoutError
-        point = dict(zip(names, values, strict=True))
-        if not all(_holds(t, point) for t in ir["assumptions"]):
+        witness = dict(zip(names, map(str, values), strict=True))
+        if not lean.witness_typed_v2(ir, witness):
+            raise ValueError("invalid grid point")
+        point = _point(scalar, flatten(layout, witness))
+        if not all(_holds(t, point) for t in scalar["assumptions"]):
             continue
         count += 1
-        if not _holds(ir["conclusion"], point):
-            return "sat", {k: str(v) for k, v in point.items()}, count
+        if not _holds(scalar["conclusion"], point):
+            return "sat", witness, count
     return ("survived" if count else "inconclusive_empty_domain"), {}, count
 
 
@@ -256,6 +546,7 @@ def _sympy(ir: lean.Term, deadline: float) -> tuple[str, dict[str, str], int]:
     SymPy's simplifier and exact substitutions are a bounded witness search,
     not a proof of an infinite universal statement by sampling.
     """
+    ir, layout = expand(ir)
     import sympy as sp
 
     symbols = {v["name"]: sp.Dummy(real=True) for v in ir["variables"]}
@@ -273,6 +564,8 @@ def _sympy(ir: lean.Term, deadline: float) -> tuple[str, dict[str, str], int]:
             return sp.true if op == "True" else sp.false
         args = [lower(x) for x in t["args"]]
         a, b = args[0], args[-1]
+        if op == "ite":
+            return sp.Piecewise((args[1], a), (b, True))
         if op == "-" and sort == "Nat":
             return sp.Max(a - b, 0)
         if op == "/":
@@ -304,8 +597,16 @@ def _sympy(ir: lean.Term, deadline: float) -> tuple[str, dict[str, str], int]:
         }[op]
         return fn(*args)
 
-    check = sp.And(*(lower(t) for t in ir["assumptions"]), sp.Not(lower(ir["conclusion"])))
-    if check == sp.false:
+    hypotheses = [lower(t) for t in ir["assumptions"]]
+    hypotheses.extend(symbols[v["name"]] >= 0 for v in ir["variables"] if v["sort"] == "Nat")
+    feasible = sp.And(*hypotheses)
+    if len(symbols) == 1 and hypotheses:
+        with suppress(NotImplementedError, ValueError):
+            feasible = sp.reduce_inequalities(hypotheses, list(symbols.values()))
+    if feasible == sp.false:
+        return "inconclusive_empty_domain", {}, 0
+    check = sp.And(feasible, sp.Not(lower(ir["conclusion"])))
+    if check == sp.false and feasible == sp.true:
         return "survived", {}, 0
     choices = []
     for v in ir["variables"]:
@@ -318,8 +619,11 @@ def _sympy(ir: lean.Term, deadline: float) -> tuple[str, dict[str, str], int]:
     for values in itertools.islice(itertools.product(*choices), 4096):
         if time.monotonic() >= deadline:
             raise TimeoutError
-        if check.subs(dict(zip(symbols.values(), values, strict=True))) == sp.true:
-            return "sat", dict(zip(symbols, map(str, values), strict=True)), 0
+        point = dict(zip(symbols.values(), values, strict=True))
+        if check == sp.false and feasible.subs(point) == sp.true:
+            return "survived", {}, 0
+        if check.subs(point) == sp.true:
+            return "sat", pack(layout, dict(zip(symbols, map(str, values), strict=True))), 0
     return "inconclusive_unknown", {}, 0
 
 
@@ -342,7 +646,14 @@ def _validate(spec: lean.Term) -> None:
         or type(spec["node_revision"]) is not int
         or spec["node_revision"] < 1
         or spec["kind"]
-        not in ("auto", "smt2_structured", "sympy", "finite_grid", "unsupported_abstract")
+        not in (
+            "auto",
+            "smt2_structured",
+            "sympy",
+            "finite_grid",
+            "unsupported_abstract",
+            "numeric",
+        )
         or not isinstance(spec["assumptions"], list)
         or not all(isinstance(a, str) for a in spec["assumptions"])
         or not isinstance(spec["variables"], list)
@@ -363,7 +674,7 @@ def _validate(spec: lean.Term) -> None:
 def falsify(spec: lean.Term, *, timeout: float = MAX_SECONDS) -> lean.Term:
     _validate(spec)
     if not 0 < timeout <= MAX_SECONDS:
-        raise ValueError("timeout outside (0,15]")
+        raise ValueError("timeout outside (0,5]")
     deadline = time.monotonic() + timeout
     statement = spec["lean_statement"]
     if hashlib.sha256(statement.encode()).hexdigest() != spec["lean_statement_sha256"]:
@@ -381,12 +692,15 @@ def falsify(spec: lean.Term, *, timeout: float = MAX_SECONDS) -> lean.Term:
     except lean.Unsupported:
         return out
     out["ir_sha256"] = lean.canonical_hash(ir)
-    # W1-R1-12: no legacy solver can authorize v2 before kernel replay.
-    if ir["schema_version"] == lean.IR_SCHEMA_V2:
-        return out
     out["verdict"] = "inconclusive_translation_mismatch"
     try:
-        if not lean.equivalent_spec(ir, spec):
+        if ir["schema_version"] == lean.IR_SCHEMA_V2 and spec["kind"] == "finite_grid":
+            axes = [(v["name"], v["sort"]) for v in spec["variables"]]
+            if axes != [(v["name"], v["sort"]) for v in ir["variables"]] or any(
+                spec[k] for k in ("conclusion", "smt2_conclusion", "assumptions")
+            ):
+                return out
+        elif not lean.equivalent_spec(ir, spec):
             return out
     except (ValueError, KeyError, TypeError):
         return out
@@ -396,6 +710,8 @@ def falsify(spec: lean.Term, *, timeout: float = MAX_SECONDS) -> lean.Term:
         "sympy": "sympy",
         "finite_grid": "finite_grid",
     }
+    if spec["kind"] not in backend:
+        return out
     out["solver_backend"] = backend[spec["kind"]]
     try:
         if spec["kind"] == "finite_grid":
@@ -414,19 +730,35 @@ def falsify(spec: lean.Term, *, timeout: float = MAX_SECONDS) -> lean.Term:
                 out.update(witness=witness, witness_replayed=True)
         if time.monotonic() >= deadline:
             raise TimeoutError
+        if verdict == "inconclusive_empty_domain" and spec["kind"] != "finite_grid":
+            out["infeasible_hypotheses"] = True
         out["verdict"] = verdict
     except (TimeoutError, MemoryError):
         out.update(verdict="inconclusive_timeout", witness={}, witness_replayed=False)
     except Unknown:
         out["verdict"] = "inconclusive_unknown"
-    except (KeyError, ValueError, TypeError, ArithmeticError):
+    except (
+        KeyError,
+        IndexError,
+        ValueError,
+        TypeError,
+        ArithmeticError,
+        ImportError,
+        RecursionError,
+    ):
         out["verdict"] = "inconclusive_error"
     return out
 
 
+def clamp_limits(timeout):
+    for which, cap in ((resource.RLIMIT_CPU, math.ceil(timeout)), (resource.RLIMIT_AS, 2 << 30)):
+        soft, hard = resource.getrlimit(which)
+        limit = min(x for x in (soft, hard, cap) if x != resource.RLIM_INFINITY)
+        resource.setrlimit(which, (limit, hard))
+
+
 def main() -> int:
-    resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
-    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+    clamp_limits(MAX_SECONDS)
     raw = sys.stdin.buffer.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         return 2

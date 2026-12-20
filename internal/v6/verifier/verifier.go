@@ -65,6 +65,24 @@ type HelperOptions struct {
 	Source, ExpectedType []byte
 }
 
+const RefutationChallenge = "-- ar-refutation-challenge\n"
+
+// RefutationOptions never accepts a challenge, clearance, or executable override.
+type RefutationOptions struct {
+	LeanRoot                    string
+	Timeout                     time.Duration
+	Slug, Decl, StatementSHA256 string
+	ExpectedType, Source        []byte
+	MaxCPUSeconds               int
+	MaxASBytes                  int64
+}
+
+type replayLimits struct {
+	cpu int
+	as  int64
+}
+type replayLimitsKey struct{}
+
 var helperSlug = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}(_[a-f0-9]{8})?$`)
 
 // FileDigest records path, SHA-256 hash, and line count of a Solution Lean file.
@@ -76,27 +94,28 @@ type FileDigest struct {
 
 // Receipt is emitted as audit-receipt.json for both verified and rejected runs.
 type Receipt struct {
-	SchemaVersion     string       `json:"schema_version"`
-	Outcome           string       `json:"outcome,omitempty"`
-	Status            string       `json:"status"`
-	FailureCode       string       `json:"failure_code"`
-	FailureDetail     string       `json:"failure_detail,omitempty"`
-	ChallengePath     string       `json:"challenge_path"`
-	ChallengeSHA256   string       `json:"challenge_sha256"`
-	SolutionFiles     []FileDigest `json:"solution_files"`
-	LeanVersion       string       `json:"lean_version"`
-	TargetDecl        string       `json:"target_decl"`
-	ChallengeDecl     string       `json:"challenge_decl,omitempty"`
-	ResolvedProofDecl string       `json:"resolved_proof_decl,omitempty"`
-	ResolvedGoalDecl  string       `json:"resolved_goal_decl,omitempty"`
-	Axioms            []string     `json:"axioms"`
-	SorryCount        int          `json:"sorry_count"`
-	ComparatorPass    bool         `json:"comparator_pass"`
-	LeancheckerPass   bool         `json:"leanchecker_pass"`
-	SandboxEnforced   bool         `json:"sandbox_enforced"`
-	SandboxBackend    string       `json:"sandbox_backend,omitempty"`
-	ElapsedMS         int64        `json:"elapsed_ms"`
-	TimestampUTC      string       `json:"timestamp_utc"`
+	SchemaVersion      string       `json:"schema_version"`
+	Outcome            string       `json:"outcome,omitempty"`
+	Status             string       `json:"status"`
+	FailureCode        string       `json:"failure_code"`
+	FailureDetail      string       `json:"failure_detail,omitempty"`
+	ChallengePath      string       `json:"challenge_path"`
+	ChallengeSHA256    string       `json:"challenge_sha256"`
+	ExpectedTypeSHA256 string       `json:"expected_type_sha256,omitempty"`
+	SolutionFiles      []FileDigest `json:"solution_files"`
+	LeanVersion        string       `json:"lean_version"`
+	TargetDecl         string       `json:"target_decl"`
+	ChallengeDecl      string       `json:"challenge_decl,omitempty"`
+	ResolvedProofDecl  string       `json:"resolved_proof_decl,omitempty"`
+	ResolvedGoalDecl   string       `json:"resolved_goal_decl,omitempty"`
+	Axioms             []string     `json:"axioms"`
+	SorryCount         int          `json:"sorry_count"`
+	ComparatorPass     bool         `json:"comparator_pass"`
+	LeancheckerPass    bool         `json:"leanchecker_pass"`
+	SandboxEnforced    bool         `json:"sandbox_enforced"`
+	SandboxBackend     string       `json:"sandbox_backend,omitempty"`
+	ElapsedMS          int64        `json:"elapsed_ms"`
+	TimestampUTC       string       `json:"timestamp_utc"`
 }
 
 type solutionEntry struct {
@@ -119,6 +138,7 @@ type sandboxSpec struct {
 	ROBind   []string
 	RWBind   []string
 	StatusFD int
+	limits   replayLimits
 }
 
 type sandboxFailureError struct {
@@ -464,6 +484,9 @@ func buildBwrapArgs(spec sandboxSpec, bin string, toolArgs ...string) []string {
 	if spec.WorkDir != "" {
 		args = append(args, "--chdir", spec.WorkDir)
 	}
+	if l := spec.limits; l.cpu > 0 {
+		args = append(args, "--setenv", "LEAN_NUM_THREADS", "1", "--setenv", "LEAN_IMPORT_WORKERS", "1", "--setenv", "MIMALLOC_ARENA_RESERVE", "65536", "--", "/usr/bin/prlimit", fmt.Sprintf("--cpu=%d:%d", l.cpu, l.cpu), fmt.Sprintf("--as=%d:%d", l.as, l.as))
+	}
 	args = append(args, "--", bin)
 	args = append(args, toolArgs...)
 	return args
@@ -563,13 +586,30 @@ func runSandboxedTool(ctx context.Context, bwrapBin string, spec sandboxSpec, bi
 	defer cmdCancel()
 
 	spec.StatusFD = 3
+	// Propagate the same ceilings to every subprocess, including prefix/version probes.
+	spec.limits, _ = ctx.Value(replayLimitsKey{}).(replayLimits)
 	bwrapArgs := buildBwrapArgs(spec, bin, toolArgs...)
 	cmd := exec.CommandContext(cmdCtx, bwrapBin, bwrapArgs...)
 	// Scrub the parent process environment passed to bwrap itself as defense-in-depth.
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
 	cmd.ExtraFiles = []*os.File{statusW}
 
-	novelty.ProcessGroup(cmd)
+	var init *os.Process
+	ready := make(chan struct{})
+	if spec.limits.cpu > 0 {
+		// Kill namespace PID 1 via the Linux pidfd retained by FindProcess. Leave
+		// the bwrap monitor alive to reap its namespace before returning the lease.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+		cmd.Cancel = func() error {
+			<-ready
+			if init != nil {
+				return init.Kill()
+			}
+			return cmd.Process.Kill()
+		}
+	} else {
+		novelty.ProcessGroup(cmd)
+	}
 	stdoutBuf := cappedOutputBuffer{limit: maxToolOutputBytes, onOverflow: cmdCancel}
 	stderrBuf := cappedOutputBuffer{limit: maxToolOutputBytes, onOverflow: cmdCancel}
 	cmd.Stdout = &stdoutBuf
@@ -592,12 +632,38 @@ func runSandboxedTool(ctx context.Context, bwrapBin string, spec sandboxSpec, bi
 	statusDone := make(chan struct{})
 	go func() {
 		defer close(statusDone)
-		statusBytes, _ = io.ReadAll(io.LimitReader(statusR, 2<<20))
+		var raw bytes.Buffer
+		stream := io.TeeReader(io.LimitReader(statusR, 2<<20), &raw)
+		if spec.limits.cpu > 0 {
+			var doc struct {
+				PID   int    `json:"child-pid"`
+				PIDNS uint64 `json:"pid-namespace"`
+				NetNS uint64 `json:"net-namespace"`
+			}
+			if json.NewDecoder(stream).Decode(&doc) == nil && doc.PID > 1 && doc.PIDNS != 0 && doc.NetNS != 0 {
+				if proc, err := os.FindProcess(doc.PID); err == nil {
+					st, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", doc.PID))
+					if bytes.Contains(st, fmt.Appendf(nil, "\nPPid:\t%d\n", cmd.Process.Pid)) {
+						init = proc
+					} else {
+						proc.Release()
+					}
+				}
+			} else {
+				raw.Reset()
+			}
+			close(ready)
+		}
+		_, _ = io.Copy(io.Discard, stream)
+		statusBytes = raw.Bytes()
 		_ = statusR.Close()
 	}()
 
 	waitErr := cmd.Wait()
 	<-statusDone
+	if init != nil {
+		init.Release()
+	}
 
 	combined := combineToolOutput(stdoutBuf.String(), stderrBuf.String())
 	err := classifyToolOutcome(ctx, toolRunOutcome{
@@ -1280,6 +1346,7 @@ type verifyPipeline struct {
 	ctx                       context.Context
 	opts                      Options
 	helper                    *HelperOptions
+	refutation                bool
 	start                     time.Time
 	receipt                   Receipt
 	receiptWritable           bool
@@ -1465,15 +1532,21 @@ func (p *verifyPipeline) prepareHelper() *verifyReject {
 	if sorry, forb := ScanStaticForbidden(string(h.ExpectedType)); sorry != 0 || len(forb) != 0 {
 		return &verifyReject{code: "FORBIDDEN_CONSTRUCT", detail: "unsafe expected obligation"}
 	}
-	if err := rejectSymlinkChain(p.opts.ChallengePath, "Challenge.lean"); err != nil {
-		return &verifyReject{code: "FORBIDDEN_CONSTRUCT", detail: err.Error(), err: err}
+	if p.refutation {
+		p.challengeBytes = []byte(RefutationChallenge)
+		p.receipt.ChallengeSHA256 = sha256Hex(p.challengeBytes)
+		p.receipt.ExpectedTypeSHA256 = sha256Hex(h.ExpectedType)
+	} else {
+		if err := rejectSymlinkChain(p.opts.ChallengePath, "Challenge.lean"); err != nil {
+			return &verifyReject{code: "FORBIDDEN_CONSTRUCT", detail: err.Error(), err: err}
+		}
+		a, err := p.opts.Preflight(p.ctx)
+		if err != nil || a.Archive() {
+			return &verifyReject{code: "BLOCKED_CLEARANCE", detail: "live challenge clearance required", err: err}
+		}
+		p.authorized, p.challengeBytes = a, a.Bytes()
+		p.receipt.ChallengeSHA256 = a.Snapshot().Digest()
 	}
-	a, err := p.opts.Preflight(p.ctx)
-	if err != nil || a.Archive() {
-		return &verifyReject{code: "BLOCKED_CLEARANCE", detail: "live challenge clearance required", err: err}
-	}
-	p.authorized, p.challengeBytes = a, a.Bytes()
-	p.receipt.ChallengeSHA256 = a.Snapshot().Digest()
 	path := "Solution/Vault/" + h.Slug + ".lean"
 	p.solEntries = []solutionEntry{{relPath: path, stageRel: path, moduleName: module,
 		content: source, sha256: sha256Hex([]byte(source)), loc: countLOC(source)}}
@@ -1613,7 +1686,12 @@ func (p *verifyPipeline) compileChallengeStage() *verifyReject {
 		return &verifyReject{code: code, detail: detail, err: err}
 	}
 	baseLeanRO := append(append([]string{}, p.toolchainRO...), mathlibDirs...)
-	stageChallengeFile, err := p.authorized.MaterializeImmutableTarget(p.dirs.challengeSrc)
+	stageChallengeFile := filepath.Join(p.dirs.challengeSrc, "Challenge.lean")
+	if p.refutation {
+		err = writeFileAtomicRoot(stageChallengeFile, p.challengeBytes, 0444, "refutation challenge")
+	} else {
+		stageChallengeFile, err = p.authorized.MaterializeImmutableTarget(p.dirs.challengeSrc)
+	}
 	if err != nil {
 		return &verifyReject{code: "COMPILE_ERROR", detail: err.Error(), err: err}
 	}
@@ -1824,6 +1902,22 @@ func (p *verifyPipeline) applyAuditOK(auditOut string) *verifyReject {
 func (p *verifyPipeline) runLeanCheckerStage(auditSpec sandboxSpec) *verifyReject {
 	// Independent kernel replay via leanchecker inside minimal-root bwrap against read-only stage_audit/olean.
 	checkMods := append([]string{"Challenge"}, p.order...)
+	if p.refutation {
+		// The fixed Challenge is an empty comment (no declarations to replay).
+		// leanchecker walks the entire Mathlib tree once per target.
+		checkMods = p.order
+		// initSearchPath appends the sysroot itself. Avoid a duplicate full scan,
+		// and resolve the largest dependency first (never before the audit root).
+		paths := filepath.SplitList(auditSpec.LeanPath)
+		paths = paths[:len(paths)-1]
+		for i, path := range paths {
+			if i > 1 && strings.Contains(path, "/packages/mathlib/") {
+				paths[1], paths[i] = paths[i], paths[1]
+				break
+			}
+		}
+		auditSpec.LeanPath = strings.Join(paths, string(os.PathListSeparator))
+	}
 	if out, lerr := runSandboxedTool(p.ctx, p.bwrapBin, auditSpec, p.checkerBin, checkMods...); lerr != nil {
 		if isOutputLimitError(lerr) {
 			return &verifyReject{code: "COMPILE_ERROR", detail: "output_limit_exceeded", err: lerr}
@@ -1889,12 +1983,32 @@ func VerifyHelper(ctx context.Context, h HelperOptions) (Receipt, error) {
 	if h.Options.Timeout <= 0 {
 		h.Options.Timeout = 4 * time.Minute
 	}
+	return verifyHelper(ctx, h, false)
+}
+
+// VerifyRefutation audits a standalone negation in a fresh, fixed challenge.
+func VerifyRefutation(ctx context.Context, o RefutationOptions) (Receipt, error) {
+	if len(o.Source) > 64<<10 || len(o.ExpectedType) > 64<<10 {
+		return Receipt{Status: "rejected", FailureCode: "COMPILE_ERROR"}, errors.New("oversized replay source")
+	}
+	o.ExpectedType = bytes.Clone(o.ExpectedType)
+	_, body, ok := strings.Cut(string(o.ExpectedType), "def V6Expected : Prop := ¬ (")
+	statement, closed := strings.CutSuffix(body, ")\n")
+	if !ok || !closed || sha256Hex([]byte(statement)) != o.StatementSHA256 || o.Slug != "ar_refute_"+o.StatementSHA256[:8] || o.Decl != "Solution.Vault."+o.Slug+".refutation" || o.Timeout <= 0 || o.MaxCPUSeconds <= 0 || o.MaxASBytes <= 0 {
+		return Receipt{Status: "rejected", FailureCode: "STATEMENT_DRIFT"}, errors.New("invalid refutation identity, size or limits")
+	}
+	ctx = context.WithValue(ctx, replayLimitsKey{}, replayLimits{o.MaxCPUSeconds, o.MaxASBytes})
+	return verifyHelper(ctx, HelperOptions{Options: Options{LeanRoot: o.LeanRoot, Timeout: o.Timeout, ChallengePath: "Challenge.lean"}, Slug: o.Slug, Decl: o.Decl, Source: o.Source, ExpectedType: o.ExpectedType}, true)
+}
+
+func verifyHelper(ctx context.Context, h HelperOptions, refutation bool) (Receipt, error) {
 	ctx, cancel := context.WithTimeout(ctx, h.Options.Timeout)
 	defer cancel()
 	h.Options.ReceiptPath, h.Options.SolutionPath = "", ""
 	p := newVerifyPipeline(ctx, h.Options, time.Now())
 	defer p.cleanupWorkspace()
 	p.helper = &h
+	p.refutation = refutation
 	p.receipt.SchemaVersion = "ar-v6.helper-audit.v1"
 	p.receipt.TargetDecl = h.Decl
 	for _, stage := range []func() *verifyReject{p.prepareHelper, p.screenStaticAndOrder,

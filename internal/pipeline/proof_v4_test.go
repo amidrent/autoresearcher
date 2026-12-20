@@ -72,7 +72,7 @@ func fixtureScreen(_ context.Context, o proof.HelperScreenOptions) (proof.Screen
 	return out, err
 }
 
-func fixtureCheck(_ context.Context, root, branch string, s proof.SubLemmaCheckSpec) (proof.SubLemmaScreenRecord, error) {
+func fixtureCheck(_ context.Context, root, branch string, s proof.SubLemmaCheckSpec, authority ...proof.Authority) (proof.SubLemmaScreenRecord, error) {
 	ir, err := proof.TranslateSubLemma(s)
 	if err != nil {
 		return proof.SubLemmaScreenRecord{}, err
@@ -81,6 +81,34 @@ func fixtureCheck(_ context.Context, root, branch string, s proof.SubLemmaCheckS
 	if s.LeanStatement == "∀ (x : ℕ), x < 0" {
 		r.Witness = map[string]string{"x": "1"}
 		r.Verdict, r.WitnessReplayed = "falsified", true
+		expected := proof.CanonicalExpectedModule(proof.CanonicalReplayImports(ir), s.LeanStatement)
+		decl := "Solution.Vault.ar_refute_" + s.LeanStatementSHA256[:8] + ".refutation"
+		source := "import Mathlib.Data.Nat.Notation\ntheorem " + decl + " : ¬ (" + s.LeanStatement + ") := by intro h; exact (by decide : ¬ ((1 : Nat) < 0)) (h 1)\n"
+		receipt := proof.KernelReplayReceipt{SchemaVersion: proof.KernelReplayReceiptSchema, StatementRef: s.StatementRef, LeanStatement: s.LeanStatement, ExpectedTypeSource: expected, ExpectedTypeSHA256: digest([]byte(expected)), ChallengeSource: verifier.RefutationChallenge, SolutionSource: source, SourceSHA256: digest([]byte(source)), Witness: r.Witness}
+		receipt.VerifierReceipt = verifier.Receipt{TargetDecl: decl, ExpectedTypeSHA256: receipt.ExpectedTypeSHA256, SolutionFiles: []verifier.FileDigest{{SHA256: receipt.SourceSHA256}}, ChallengeSHA256: digest([]byte(receipt.ChallengeSource)), Status: "verified", SandboxEnforced: true, ComparatorPass: true, LeancheckerPass: true}
+		r.KernelReplaySHA256 = receipt.SHA256()
+		env := proof.KernelReplayEnvelope{SchemaVersion: proof.KernelReplayEnvelopeSchema, Receipt: receipt}
+		name := "pending-test-envelope.json"
+		if len(authority) != 0 {
+			a := authority[0]
+			env.Signature, err = novelty.SignV3(a.TrustDir, a.Policy, novelty.V4KernelReplay, receipt)
+			if err != nil {
+				return r, err
+			}
+			name = "replay_receipts/" + r.KernelReplaySHA256 + ".json"
+		}
+		raw, err := novelty.Canonical(env)
+		if err != nil {
+			return r, err
+		}
+		pin, err := proof.PinDir(filepath.Join(root, proofDir))
+		if err != nil {
+			return r, err
+		}
+		defer pin.Close()
+		if err = pin.WriteAtomic(name, raw); err != nil {
+			return r, err
+		}
 	}
 	if err := proof.AppendFalsify(root, r); err != nil {
 		return r, err
@@ -96,7 +124,9 @@ func testServices(t *testing.T, r *runfixture.Run) engineServices {
 	budget, err := proof.NewBudgetAtDir(t.TempDir())
 	must(t, err)
 	t.Cleanup(func() { must(t, budget.Close()) })
-	return engineServices{budget: budget, screen: fixtureScreen, check: fixtureCheck,
+	return engineServices{budget: budget, screen: fixtureScreen, check: func(ctx context.Context, root, branch string, s proof.SubLemmaCheckSpec) (proof.SubLemmaScreenRecord, error) {
+		return fixtureCheck(ctx, root, branch, s, proof.Authority{TrustDir: filepath.Dir(r.K.Config.PolicyPath), Policy: r.K.P})
+	},
 		verify: func(context.Context, verifier.Options) (verifier.Receipt, error) { return verified(r), nil },
 		repair: func(context.Context, proof.BranchRepairOptions) (proof.BranchRepairResult, error) {
 			return proof.BranchRepairResult{SandboxEnforced: true}, nil
@@ -189,6 +219,91 @@ func assertACK(t *testing.T, r *runfixture.Run, id, source string) {
 	}
 	if got := artifact[[]HintEvent](t, r, hintInbox); len(got) != 0 {
 		t.Fatal("unfolded ACK", got)
+	}
+}
+
+func TestKernelReplayMigrationAndObstructionQuarantine(t *testing.T) {
+	for _, schema := range []string{proof.SubLemmaScreenSchemaV1, proof.SubLemmaScreenSchema} {
+		t.Run(schema, func(t *testing.T) {
+			dir := t.TempDir()
+			must(t, proof.InitProofLogs(dir))
+			root, err := os.OpenRoot(dir)
+			must(t, err)
+			defer root.Close()
+			e := proofEngine{controller: &controller{run: &run{root: root}}, screened: map[screenKey]proof.SubLemmaScreenRecord{}}
+			n := testNode("bad", "∀ (x : ℕ), x < 0")
+			s := plannedCheck("b01", n)
+			ir, err := proof.TranslateSubLemma(s)
+			must(t, err)
+			r := proof.SubLemmaScreenRecord{SchemaVersion: schema, StatementRef: s.StatementRef, BranchID: "b01", TimestampUTC: timestamp(), Verdict: "falsified", SolverBackend: "z3", WitnessReplayed: true, Witness: map[string]string{"x": "1"}, SandboxEnforced: true, IRSHA256: ir.SHA256()}
+			if schema == proof.SubLemmaScreenSchema {
+				r.KernelReplaySHA256 = digest(nil)
+			}
+			must(t, proof.AppendFalsify(dir, r))
+			must(t, proof.AppendObstruction(dir, proof.ObstructionEvent{SchemaVersion: proof.ObstructionSchema, StatementRef: r.StatementRef, BranchID: r.BranchID, Reason: "falsified", ObstructionID: "stale", TimestampUTC: timestamp()}))
+			plans := []proof.BlueprintBranch{testBranch("b01", n)}
+			must(t, e.alignRevisions(plans))
+			got := plans[0].Nodes[0]
+			if got.NodeRevision != 2 || got.FalsifySpec.NodeRevision != 2 || len(e.screened) != 0 {
+				t.Fatal(got, e.screened)
+			}
+			err = e.absorbObstructions()
+			if schema == proof.SubLemmaScreenSchemaV1 {
+				must(t, err)
+				if e.observed != 1 {
+					t.Fatal("obstruction not quarantined")
+				}
+			} else if err == nil {
+				t.Fatal("unauthenticated v2 accepted")
+			}
+			if len(e.graph.Nodes) != 0 {
+				t.Fatal("historical screen materialized")
+			}
+			node := plannedNode("b01", n)
+			node.Status = "falsified"
+			node.ObstructionIDs = []string{"stale"}
+			g := proof.ProofGraph{Nodes: []proof.ProofNode{node}}
+			if e.checkNodeEvidence(g, proof.ProofProvenance{EngineVersion: "0.5.0.dev1"}) == nil {
+				t.Fatal("unsigned active node")
+			}
+			if schema == proof.SubLemmaScreenSchemaV1 {
+				for _, version := range []string{"0.4.0", "0.4.1"} {
+					must(t, e.checkNodeEvidence(g, proof.ProofProvenance{EngineVersion: version}))
+				}
+			}
+		})
+	}
+}
+
+func TestFalsifyWarningRecoveryParity(t *testing.T) {
+	for _, withWarning := range []bool{false, true} {
+		dir := t.TempDir()
+		must(t, proof.InitProofLogs(dir))
+		root, err := os.OpenRoot(dir)
+		must(t, err)
+		defer root.Close()
+		e := proofEngine{controller: &controller{run: &run{root: root}}, screened: map[screenKey]proof.SubLemmaScreenRecord{}}
+		n := testNode("defect", "∀ x : ℝ, x ≤ 0 → 1 ≤ x → False")
+		s := plannedCheck("b01", n)
+		ir, err := proof.TranslateSubLemma(s)
+		must(t, err)
+		r := proof.SubLemmaScreenRecord{SchemaVersion: proof.SubLemmaScreenSchema, StatementRef: s.StatementRef, BranchID: "b01", TimestampUTC: timestamp(), Verdict: "inconclusive_empty_domain", SolverBackend: "z3", SandboxEnforced: true, IRSHA256: ir.SHA256()}
+		if withWarning {
+			w := proof.FalsifyWarning{SchemaVersion: proof.FalsifyWarningSchema, StatementRef: s.StatementRef, BranchID: "b01", TimestampUTC: timestamp(), IRSHA256: r.IRSHA256, PointScale: 1, SolverBackend: "z3", EvidenceKind: "exact_unsat", DefectClass: "infeasible_hypotheses"}
+			w.WarningID = "warn-" + digest([]byte("b01:"+s.NodeID+":1:"+s.LeanStatementSHA256+":"+w.DefectClass))
+			must(t, w.Validate())
+			raw, err := novelty.Canonical(w)
+			must(t, err)
+			must(t, os.WriteFile(filepath.Join(dir, warningPath), append(raw, '\n'), 0600))
+		}
+		must(t, proof.AppendFalsify(dir, r))
+		must(t, proof.InitProofLogs(dir))
+		plans := []proof.BlueprintBranch{testBranch("b01", n)}
+		must(t, e.alignRevisions(plans))
+		must(t, e.absorbObstructions())
+		if e.observed != 0 || len(e.graph.Nodes) != 0 || len(e.screened) != 1 || plans[0].Nodes[0].NodeRevision != 1 {
+			t.Fatal(withWarning)
+		}
 	}
 }
 
@@ -581,7 +696,7 @@ func TestV4PlannedHelperRevisions(t *testing.T) {
 						ref.NodeRevision++
 						ref.LeanStatementSHA256 = digest([]byte(statement))
 						spec := proof.SubLemmaCheckSpec{SchemaVersion: proof.SubLemmaCheckSchema, StatementRef: ref, LeanStatement: statement, Kind: "auto"}
-						record, err := fixtureCheck(ctx, o.RunRoot, o.BranchID, spec)
+						record, err := fixtureCheck(ctx, o.RunRoot, o.BranchID, spec, o.Falsifier.Authority)
 						if err != nil {
 							return proof.ScreenedSolution{}, err
 						}
@@ -640,7 +755,7 @@ func TestV4UnscreenedHelperEditCannotReachBatch(t *testing.T) {
 		ref.NodeRevision++
 		ref.LeanStatementSHA256 = digest([]byte(wrong))
 		spec := proof.SubLemmaCheckSpec{SchemaVersion: proof.SubLemmaCheckSchema, StatementRef: ref, LeanStatement: wrong, Kind: "auto"}
-		_, err = fixtureCheck(ctx, o.RunRoot, o.BranchID, spec)
+		_, err = fixtureCheck(ctx, o.RunRoot, o.BranchID, spec, o.Falsifier.Authority)
 		if err != nil {
 			return out, err
 		}
@@ -1556,6 +1671,15 @@ func TestV4RecoveryRejectsUnverifiedLedgerBeforeRetirement(t *testing.T) {
 
 func rebindProof(t testing.TB, r *runfixture.Run, modify func(*proof.ProofProvenance)) {
 	t.Helper()
+	// Archival fixture builders provide their signing authority only at rebind.
+	pending := proofDir + "/pending-test-envelope.json"
+	if _, err := os.Stat(r.Path(pending)); err == nil {
+		e := artifact[proof.KernelReplayEnvelope](t, r, pending)
+		e.Signature = v3Sign(t, r, novelty.V4KernelReplay, e.Receipt)
+		must(t, os.MkdirAll(r.Path(proofDir+"/replay_receipts"), 0700))
+		testkeys.Write(t, r.Path(proofDir+"/replay_receipts/"+e.Receipt.SHA256()+".json"), e)
+		must(t, os.Remove(r.Path(pending)))
+	}
 	env := artifact[proof.ProofEnvelope](t, r, provenancePath)
 	modify(&env.Provenance)
 	env.Signature = v3Sign(t, r, novelty.V4ProofMeta, env.Provenance)

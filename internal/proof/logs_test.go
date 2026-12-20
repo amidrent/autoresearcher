@@ -32,6 +32,8 @@ func TestAppendOnlyEvidence(t *testing.T) {
 		t.Fatal("unreplayed witness")
 	}
 	screen.WitnessReplayed = true
+	screen.Witness = map[string]string{}
+	screen.KernelReplaySHA256 = digest([]byte("replay"))
 	must(t, AppendFalsify(root, screen))
 	event := ObstructionEvent{SchemaVersion: ObstructionSchema, StatementRef: ref, ObstructionID: "o1", BranchID: "b01", Reason: "falsified", TimestampUTC: testTime}
 	must(t, AppendObstruction(root, event))

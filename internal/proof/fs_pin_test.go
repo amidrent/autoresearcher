@@ -30,7 +30,7 @@ func TestPinnedIO(t *testing.T) {
 	root, err := PinDir(tmp)
 	must(t, err)
 	defer root.Close()
-	for _, reserved := range []string{ledgerName, obstructionsName, falsifyName, mutationLock} {
+	for _, reserved := range []string{ledgerName, obstructionsName, falsifyName, warningsName, mutationLock} {
 		if root.WriteAtomic("sub/"+reserved, nil) == nil {
 			t.Fatal("replaceable authority", reserved)
 		}

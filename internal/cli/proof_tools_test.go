@@ -25,6 +25,23 @@ func writeToolFile(t *testing.T, path string, b []byte) {
 	}
 }
 
+func TestCmdSublemmaFalsifyDiagnostics(t *testing.T) {
+	var out bytes.Buffer
+	path := filepath.Join(t.TempDir(), "input.json")
+	statement := "∀ x : ℝ, x = 0"
+	s := proof.SubLemmaCheckSpec{SchemaVersion: proof.SubLemmaCheckSchema, StatementRef: proof.StatementRef{NodeID: "n", NodeRevision: 1, LeanStatementSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(statement)))}, LeanStatement: statement, Kind: "plausible"}
+	raw, err := novelty.Canonical(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeToolFile(t, path, raw)
+	code, err := cmdSublemmaFalsify(t.Context(), []string{"--include-diagnostics", "--timeout", "30s", "--input", path}, runConfig{stdout: &out, stderr: io.Discard})
+	var d proof.FalsifyDiagnostics
+	if err != nil || code != 0 || novelty.Decode(out.Bytes(), &d) != nil || d.Screen.Validate() != nil || d.Screen.Verdict != "inconclusive_unsupported" || d.Screen.SolverBackend != "" || d.Replay != nil || len(d.Warnings) > 0 {
+		t.Fatal(err, code, out.String())
+	}
+}
+
 func TestCmdSublemmaFalsifyClosedInput(t *testing.T) {
 	var out bytes.Buffer
 	cfg := runConfig{stdout: &out, stderr: io.Discard}
@@ -39,7 +56,7 @@ func TestCmdSublemmaFalsifyClosedInput(t *testing.T) {
 	if decoded, err := readSubLemmaCheck(path); err != nil || decoded.StatementRef != s.StatementRef {
 		t.Fatal(decoded, err)
 	}
-	for _, args := range [][]string{{"--timeout", "16s"}, {"--timeout", "0"}, {"--branch-id", "../bad", "--input", path}, {"--python", "python3"}, {"--out", path}, {"--input", path, "extra"}} {
+	for _, args := range [][]string{{"--timeout", "31s"}, {"--timeout", "0"}, {"--branch-id", "../bad", "--input", path}, {"--python", "python3"}, {"--out", path}, {"--input", path, "extra"}} {
 		if code, _ := cmdSublemmaFalsify(t.Context(), args, cfg); code != 2 || out.Len() != 0 {
 			t.Fatal(args, code, out.String())
 		}
@@ -74,6 +91,13 @@ func TestCmdSublemmaFalsifyClosedInput(t *testing.T) {
 			}
 			if err := os.MkdirAll(filepath.Join(cfg.repoRoot, ".venv/lib/python3.12/site-packages"), 0700); err != nil {
 				t.Fatal(err)
+			}
+			for _, name := range []string{"lean-toolchain", "lake-manifest.json"} {
+				data, err := os.ReadFile(filepath.Join(os.Getenv("AR_V6_TEST_LEAN_ROOT"), name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeToolFile(t, filepath.Join(cfg.repoRoot, "verification/lean", name), data)
 			}
 			s.Kind = "finite_grid"
 			input, err := novelty.Canonical(s)

@@ -4,10 +4,12 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"autoresearcher/internal/novelty"
 )
@@ -16,7 +18,9 @@ const (
 	ProofGraphSchema           = "ar.proof_graph.v1"
 	ObstructionSchema          = "ar.obstruction.v1"
 	SubLemmaCheckSchema        = "ar.sublemma_check.v1"
-	SubLemmaScreenSchema       = "ar.sublemma_screen.v1"
+	SubLemmaScreenSchemaV1     = "ar.sublemma_screen.v1"
+	SubLemmaScreenSchema       = "ar.sublemma_screen.v2"
+	FalsifyWarningSchema       = "ar.falsify_warning.v1"
 	BlueprintPlanSchema        = "ar.blueprint_plan.v1"
 	SimplifyStateSchema        = "ar.simplify_state.v1"
 	SimplifyFindingsSchema     = "ar.simplify_findings.v1"
@@ -162,7 +166,7 @@ type SubLemmaCheckSpec struct {
 
 func (s SubLemmaCheckSpec) Validate() error {
 	if s.SchemaVersion != SubLemmaCheckSchema || !s.valid() || !nonempty(s.LeanStatement) || digest([]byte(s.LeanStatement)) != s.LeanStatementSHA256 ||
-		!oneOf(s.Kind, "smt2_structured", "sympy", "finite_grid", "unsupported_abstract", "auto") {
+		!oneOf(s.Kind, "smt2_structured", "sympy", "finite_grid", "unsupported_abstract", "auto", "numeric", "plausible") {
 		return ErrInvalid
 	}
 	return nil
@@ -178,25 +182,87 @@ type SubLemmaScreenRecord struct {
 	IRSHA256                string            `json:"ir_sha256"`
 	Witness                 map[string]string `json:"witness"`
 	WitnessReplayed         bool              `json:"witness_replayed"`
+	KernelReplaySHA256      string            `json:"kernel_replay_sha256,omitzero"`
 	EvaluatedFeasiblePoints int               `json:"evaluated_feasible_points"`
 	ElapsedMS               int64             `json:"elapsed_ms"`
 	TimestampUTC            string            `json:"timestamp_utc"`
 }
 
 func (r SubLemmaScreenRecord) Validate() error {
-	if r.SchemaVersion != SubLemmaScreenSchema || !r.valid() || !branchPattern.MatchString(r.BranchID) || !validTime(r.TimestampUTC) || r.ElapsedMS < 0 || r.EvaluatedFeasiblePoints < 0 {
+	if !oneOf(r.SchemaVersion, SubLemmaScreenSchema, SubLemmaScreenSchemaV1) || !r.valid() || !branchPattern.MatchString(r.BranchID) || !validTime(r.TimestampUTC) || r.ElapsedMS < 0 || r.EvaluatedFeasiblePoints < 0 {
 		return ErrInvalid
 	}
 	if !oneOf(r.Verdict, "falsified", "survived", "inconclusive_unsupported", "inconclusive_translation_mismatch", "inconclusive_empty_domain", "inconclusive_timeout", "inconclusive_error", "inconclusive_unknown", "inconclusive_unreplayed") {
 		return ErrInvalid
 	}
-	if r.WitnessReplayed != (r.Verdict == "falsified") {
+	b := r.SolverBackend
+	if b != "" && (!oneOf(b, "plausible", "numeric", "z3", "sympy", "finite_grid") || oneOf(r.Verdict, "inconclusive_unsupported", "inconclusive_translation_mismatch")) {
 		return ErrInvalid
 	}
-	if oneOf(r.Verdict, "falsified", "survived") && (!r.SandboxEnforced || !hashes(r.IRSHA256) || !oneOf(r.SolverBackend, "z3", "sympy", "finite_grid") || r.SolverBackend == "finite_grid" && r.EvaluatedFeasiblePoints == 0) {
+	if oneOf(r.Verdict, "falsified", "survived") && (!r.SandboxEnforced || !hashes(r.IRSHA256) || b == "" || b == "finite_grid" && r.EvaluatedFeasiblePoints == 0 || r.Verdict == "survived" && !oneOf(b, "z3", "sympy", "finite_grid")) {
+		return ErrInvalid
+	}
+	if r.Verdict == "falsified" {
+		if !r.WitnessReplayed || r.SchemaVersion == SubLemmaScreenSchema && (!hashes(r.KernelReplaySHA256) || r.Witness == nil) || r.SchemaVersion == SubLemmaScreenSchemaV1 && r.KernelReplaySHA256 != "" {
+			return ErrInvalid
+		}
+	} else if r.WitnessReplayed || r.KernelReplaySHA256 != "" || len(r.Witness) != 0 {
 		return ErrInvalid
 	}
 	return nil
+}
+
+type FalsifyWarning struct {
+	SchemaVersion string `json:"schema_version"`
+	StatementRef
+	BranchID                     string            `json:"branch_id"`
+	WarningID                    string            `json:"warning_id"`
+	DefectClass                  string            `json:"defect_class"`
+	EvidenceKind                 string            `json:"evidence_kind"`
+	SolverBackend                string            `json:"solver_backend"`
+	IRSHA256                     string            `json:"ir_sha256"`
+	NormalizedMargin             float64           `json:"normalized_margin"`
+	NormalizedHypothesisResidual float64           `json:"normalized_hypothesis_residual"`
+	PointScale                   float64           `json:"point_scale"`
+	CandidatePoint               map[string]string `json:"candidate_point,omitzero"`
+	Detail                       string            `json:"detail"`
+	TimestampUTC                 string            `json:"timestamp_utc"`
+}
+
+func (w FalsifyWarning) id() string {
+	return "warn-" + digest(fmt.Appendf(nil, "%s:%s:%d:%s:%s", w.BranchID, w.NodeID, w.NodeRevision, w.LeanStatementSHA256, w.DefectClass))
+}
+
+var functionPoint = regexp.MustCompile(`^fn:[a-z0-9_.,:=()+*/^ -]{1,96}$`)
+
+func (w FalsifyWarning) Validate() error {
+	if w.SchemaVersion != FalsifyWarningSchema || !w.valid() || !branchPattern.MatchString(w.BranchID) || w.WarningID != w.id() || !hashes(w.IRSHA256) || !validTime(w.TimestampUTC) || len(w.Detail) > 512 || !utf8.ValidString(w.Detail) {
+		return ErrInvalid
+	}
+	for _, v := range w.CandidatePoint {
+		if strings.HasPrefix(v, "fn:") && !functionPoint.MatchString(v) {
+			return ErrInvalid
+		}
+	}
+	m, r, p := w.NormalizedMargin, w.NormalizedHypothesisResidual, w.PointScale
+	if math.IsNaN(m+r+p) || math.IsInf(m, 0) || math.IsInf(r, 0) || math.IsInf(p, 0) || p < 1 {
+		return ErrInvalid
+	}
+	switch w.EvidenceKind {
+	case "exact_unsat":
+		if w.DefectClass == "infeasible_hypotheses" && oneOf(w.SolverBackend, "z3", "sympy") && m == 0 && r == 0 && p == 1 {
+			return nil
+		}
+	case "numerical_phase1":
+		if w.DefectClass == "infeasible_hypotheses" && w.SolverBackend == "numeric" && m == 0 && r > 1e-3 {
+			return nil
+		}
+	case "numerical_violation":
+		if oneOf(w.DefectClass, "boundary_only_failure", "direction_inverted", "general_numeric_violation") && w.SolverBackend == "numeric" && m > 1e-3 && r >= 0 && r < 1e-9 {
+			return nil
+		}
+	}
+	return ErrInvalid
 }
 
 type BlueprintNode struct {

@@ -53,6 +53,66 @@ func TestHostV4ProofTools(t *testing.T) {
 	t.Run("zero-drift", hostZeroDriftRollback)
 }
 
+func TestHostPiVecEuclidVecParity(t *testing.T) {
+	f := hostFalsifier(t)
+	f.Budget = hostBudget(t)
+	lease, err := f.Budget.AcquireBatch(t.Context())
+	must(t, err)
+	defer lease.Close()
+	lr, err := loadLeanRuntime(f.Runtime)
+	must(t, err)
+	defer lr.close()
+	project, err := PinDir(t.TempDir())
+	must(t, err)
+	defer project.Close()
+	// Same vector: the Pi sup norm is at most one; its L2 norm is not.
+	for _, tc := range []struct{ typ, goal, w string }{{"Fin 2 → ℝ", "‖x‖ ≤ 1 → False", `["1","1"]`}, {"EuclideanSpace ℝ (Fin 2)", "‖x‖ ≤ 1", `["1","1"]`}} {
+		s := checkSpec("∀ x : " + tc.typ + ", " + tc.goal)
+		ir, err := TranslateSubLemma(s)
+		must(t, err)
+		o := replaySources(s, ir, map[string]string{"x": tc.w})
+		var binds domainBinds
+		defer binds.close()
+		args, err := (&lakeStage{project: project}).args(lr, &binds)
+		must(t, err)
+		args = append(args, "--", "/usr/bin/prlimit", "--cpu=30:30", "--as=34359738368:34359738368", "--", "/opt/lean/bin/lean", "--stdin")
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		out, err := runDomain(ctx, &binds, args, o.Source)
+		cancel()
+		if err != nil {
+			t.Fatalf("%s: %s %v", tc.typ, out, err)
+		}
+	}
+}
+func TestHostNumericWarning(t *testing.T) {
+	f := hostFalsifier(t)
+	for _, tc := range []struct{ statement, kind, warning string }{
+		{"∀ x : ℝ, 0 ≤ x → x ≤ -1 / 1000000 → False", "smt2_structured", "exact_unsat"},
+		{"∀ u : Fin 2 → ℝ, (∀ i, -1 ≤ u i ∧ u i ≤ 1) → ∃ y : ℝ, 0 ≤ y ∧ y ≤ 1 ∧ y + u 0 ≤ 1 / 2 ∧ y - u 0 ≥ 1 / 2", "auto", "numerical_violation"},
+		{"∀ u : ℝ, ∃ y : ℝ, y = u", "numeric", ""},
+	} {
+		s := checkSpec(tc.statement)
+		s.Kind = tc.kind
+		d, err := f.CheckDiagnostics(t.Context(), "b01", s)
+		must(t, err)
+		if d.Screen.WitnessReplayed || tc.warning == "" && (len(d.Warnings) > 0 || d.Screen.Verdict != "inconclusive_unknown") || tc.warning != "" && (len(d.Warnings) != 1 || d.Warnings[0].EvidenceKind != tc.warning) {
+			t.Fatal(d)
+		}
+	}
+}
+
+func TestHostPlausibleRefutation(t *testing.T) {
+	f := hostFalsifier(t)
+	f.Budget = hostBudget(t)
+	s := checkSpec("∀ n : ℕ, n > 2 → n * n < 2 * n + 3")
+	d, err := f.CheckDiagnostics(t.Context(), "b01", s)
+	must(t, err)
+	if d.Screen.Verdict != "falsified" || d.Screen.SolverBackend != "plausible" || d.Replay == nil || d.Replay.Validate() != nil {
+		t.Fatalf("%+v", d)
+	}
+	t.Logf("Plausible + kernel %d ms", d.Screen.ElapsedMS)
+}
+
 func hostSolverChecks(t *testing.T) {
 	f := hostFalsifier(t)
 	for _, tc := range []struct{ kind, backend string }{{"smt2_structured", "z3"}, {"sympy", "sympy"}} {
@@ -79,7 +139,7 @@ func hostSolverChecks(t *testing.T) {
 		s := checkSpec("∀ (x y : ℤ), " + strings.Repeat("x * y + ", 96) + "x ≥ 0")
 		s.Kind = "finite_grid"
 		s.Variables = []SolverVariable{{"x", "Int", axis}, {"y", "Int", axis}}
-		if maxSolverTime != 15*time.Second {
+		if maxSolverTime != 30*time.Second {
 			t.Fatal("unexpected solver cap", maxSolverTime)
 		}
 		// Observe the real bwrap deadline receipt before Check maps it to
@@ -93,7 +153,7 @@ func hostSolverChecks(t *testing.T) {
 			return out, err
 		})
 		must(t, err)
-		if got.Verdict != "inconclusive_timeout" || !got.SandboxEnforced || got.WitnessReplayed || got.ElapsedMS < 15000 || got.ElapsedMS > 25000 {
+		if got.Verdict != "inconclusive_timeout" || !got.SandboxEnforced || got.WitnessReplayed || got.ElapsedMS < 4900 || got.ElapsedMS > 7500 {
 			t.Fatal("wrong hard cap receipt", got)
 		}
 		t.Logf("Domain B wall timeout: %dms", got.ElapsedMS)

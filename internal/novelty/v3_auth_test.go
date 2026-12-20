@@ -139,6 +139,7 @@ func TestV4Authorities(t *testing.T) {
 		domain             n.V3Domain
 		name, schema, role string
 	}{
+		{n.V4KernelReplay, "kernel-replay", "ar.kernel_replay_receipt.v1", "sweep"},
 		{n.V4ProofMeta, "proof-meta", "ar.proof_provenance.v1", "sweep"},
 		{n.V4RunLedger, "run-ledger", "ar.run_ledger.v1", "sweep"},
 		{n.V4RunLedger, "run-ledger", "ar.import_event.v1", "sweep"},
@@ -154,7 +155,7 @@ func TestV4Authorities(t *testing.T) {
 			if err != nil || !slices.Equal(sig, want) || !n.VerifyV3(k.P, tc.domain, payload, sig) {
 				t.Fatal("incorrect v4 authority or domain", err)
 			}
-			for _, other := range []n.V3Domain{n.V3OwnerPaperOverride, n.V4LegacyRunAttestation, n.V4ProofMeta, n.V4RunLedger} {
+			for _, other := range []n.V3Domain{n.V3OwnerPaperOverride, n.V4LegacyRunAttestation, n.V4ProofMeta, n.V4RunLedger, n.V4KernelReplay} {
 				if tc.domain != other {
 					if _, err := n.SignV3(dir, k.P, other, payload); err == nil || n.VerifyV3(k.P, other, payload, sig) {
 						t.Fatal("schema replay", other)

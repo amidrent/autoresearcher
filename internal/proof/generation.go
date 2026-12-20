@@ -222,6 +222,14 @@ func (files generationFiles) checkGeneration(p ProofProvenance) error {
 }
 
 func (m *RunMutation) bindArtifacts(p *ProofProvenance, files generationFiles) error {
+	// Advisory only; do not change the signed provenance wire schema.
+	if raw, err := m.stage.ReadFile(warningsName, maxArtifact); err == nil {
+		if err := checkEvidence(warningsName, raw); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	p.RunMetaSHA256 = digest(files[metaName])
 	p.GuardStateSHA256 = digest(files[guardName])
 	p.ProofGraphSHA256 = digest(files[graphName])
