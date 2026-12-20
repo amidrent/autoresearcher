@@ -224,6 +224,39 @@ func (m CandidateManifest) Validate() error {
 	return errors.New("invalid execution binding")
 }
 
+// PriorPolicy carries only the historical configuration. A snapshot cannot
+// introduce keys: all five must come from the active trust root.
+type PriorPolicy struct {
+	SchemaVersion          int               `json:"schema_version"`
+	ArchiveManifestSHA256  string            `json:"archive_manifest_sha256,omitempty"`
+	Families               []string          `json:"families"`
+	ModelFamilyMap         map[string]string `json:"model_family_map"`
+	RequireAlphaXiv        bool              `json:"require_alphaxiv"`
+	RequireSemanticScholar bool              `json:"require_semantic_scholar,omitzero"`
+	RequireOpenAlexKey     bool              `json:"require_openalex_key,omitzero"`
+	RequireCrossref        bool              `json:"require_crossref,omitzero"`
+	AllowedRedTeamFamilies []string          `json:"allowed_redteam_families,omitzero"`
+	AlphaXivToolNames      []string          `json:"alphaxiv_tool_names"`
+	AllowPrivate           bool              `json:"allow_private_statement_to_redteam"`
+	MaxTTLHours            int               `json:"max_ttl_hours"`
+	Skew                   int               `json:"max_clock_skew_sec"`
+}
+
+func (pp PriorPolicy) reconstructV2(p Policy) Policy {
+	keys := make(map[string][]byte, len(pp.Families))
+	for _, f := range pp.Families {
+		keys[f] = p.RedTeamPubs[f]
+	}
+	return Policy{
+		SchemaVersion: pp.SchemaVersion, OwnerPub: p.OwnerPub, SweepPub: p.SweepPub, RedTeamPubs: keys,
+		ArchiveManifestSHA256: pp.ArchiveManifestSHA256, ModelFamilyMap: pp.ModelFamilyMap,
+		RequireAlphaXiv: pp.RequireAlphaXiv, RequireSemanticScholar: pp.RequireSemanticScholar,
+		RequireOpenAlexKey: pp.RequireOpenAlexKey, RequireCrossref: pp.RequireCrossref,
+		AllowedRedTeamFamilies: pp.AllowedRedTeamFamilies, AlphaXivToolNames: pp.AlphaXivToolNames,
+		AllowPrivate: pp.AllowPrivate, MaxTTLHours: pp.MaxTTLHours, Skew: pp.Skew,
+	}
+}
+
 type Policy struct {
 	SchemaVersion          int               `json:"schema_version"`
 	SweepPub               []byte            `json:"sweep_pub"`
@@ -240,18 +273,52 @@ type Policy struct {
 	AllowPrivate           bool              `json:"allow_private_statement_to_redteam"`
 	MaxTTLHours            int               `json:"max_ttl_hours"`
 	Skew                   int               `json:"max_clock_skew_sec"`
+	PriorPolicies          []PriorPolicy     `json:"prior_policies,omitempty"`
+	AuxModelFamilyMap      map[string]string `json:"aux_model_family_map,omitempty"`
 }
 
-func (p Policy) Digest() string                    { return digest(policyDomain, p) }
-func (p Policy) ModelToFamily(model string) string { return p.ModelFamilyMap[model] }
+func (p Policy) Digest() string { return digest(policyDomain, p) }
+
+// ModelToFamily is for scientific roles only. Never fall back to the aux map.
+func (p Policy) ModelToFamily(model string) string {
+	if strings.Contains(strings.ToLower(model), "gemini-helium") {
+		return ""
+	}
+	return p.ModelFamilyMap[model]
+}
+
+// AllowsAuxModel checks an exact, auxiliary-only model identity.
+func (p Policy) AllowsAuxModel(model string) (string, bool) {
+	family, ok := p.AuxModelFamilyMap[model]
+	_, scientific := p.ModelFamilyMap[model]
+	if p.SchemaVersion != 3 || !ok || scientific || strings.TrimSpace(model) == "" || p.RedTeamPubs[family] == nil {
+		return "", false
+	}
+	return family, true
+}
+
 func (p Policy) allowsRedTeam(family string) bool {
 	return p.AllowedRedTeamFamilies == nil || slices.Contains(p.AllowedRedTeamFamilies, family)
 }
+
 func (p Policy) validate() error {
-	keys := p.RedTeamPubs
-	if p.SchemaVersion != 2 || len(keys) != 3 || p.Skew != 300 || p.MaxTTLHours < 1 || p.MaxTTLHours > 24 || p.ArchiveManifestSHA256 != "" && !hashPattern.MatchString(p.ArchiveManifestSHA256) || p.Digest() == "" {
+	if len(p.PriorPolicies) > 8 || p.SchemaVersion != 3 && (len(p.PriorPolicies) != 0 || len(p.AuxModelFamilyMap) != 0) {
+		return errors.New("invalid policy extensions")
+	}
+	if p.Skew != 300 || p.MaxTTLHours < 1 || p.MaxTTLHours > 24 || p.ArchiveManifestSHA256 != "" && !hashPattern.MatchString(p.ArchiveManifestSHA256) || p.Digest() == "" {
 		return errors.New("invalid policy")
 	}
+	if err := validatePolicyKeys(p); err != nil {
+		return err
+	}
+	if err := p.validateRoles(); err != nil {
+		return err
+	}
+	return p.validateHistory()
+}
+
+func (p Policy) validateRoles() error {
+	keys := p.RedTeamPubs
 	if p.AllowedRedTeamFamilies != nil && len(p.AllowedRedTeamFamilies) == 0 {
 		return errors.New("empty red-team family allowlist")
 	}
@@ -261,12 +328,37 @@ func (p Policy) validate() error {
 		}
 	}
 	for model, f := range p.ModelFamilyMap {
-		if strings.TrimSpace(model) == "" || keys[f] == nil {
+		if strings.TrimSpace(model) == "" || keys[f] == nil || p.ModelToFamily(model) != f {
 			return errors.New("invalid model family")
 		}
 	}
-	return validatePolicyKeys(p)
+	for model := range p.AuxModelFamilyMap {
+		if _, ok := p.AllowsAuxModel(model); !ok {
+			return errors.New("invalid auxiliary model family")
+		}
+	}
+	return nil
 }
+
+func (p Policy) validateHistory() error {
+	seen := make(map[string]bool, len(p.PriorPolicies))
+	for _, pp := range p.PriorPolicies {
+		if pp.SchemaVersion != 2 || !slices.Equal(pp.Families, policyFamilies(2)) {
+			return errors.New("invalid prior policy inventory")
+		}
+		prior := pp.reconstructV2(p)
+		if err := prior.validate(); err != nil {
+			return fmt.Errorf("invalid prior policy: %w", err)
+		}
+		hash := prior.Digest()
+		if seen[hash] {
+			return errors.New("duplicate prior policy")
+		}
+		seen[hash] = true
+	}
+	return nil
+}
+
 func LoadPolicy(path string) (Policy, error) {
 	var p Policy
 	if !external(path) {
@@ -383,10 +475,35 @@ func VerifyClearance(b ClearanceBundle, p Policy, prover string, now time.Time) 
 	return verifyClearance(b, p, prover, clearanceClock{now: now})
 }
 
+// ResolveArchivalPolicy selects a single validated policy for read-only replay.
+// Matching the two digest fields alone does not authenticate the bundle.
+func (p Policy) ResolveArchivalPolicy(b ClearanceBundle) (Policy, error) {
+	if err := p.validate(); err != nil {
+		return Policy{}, err
+	}
+	if hash := b.Sweep.PolicySHA256; hash == b.Vote.PolicySHA256 {
+		if hash == p.Digest() {
+			return p, nil
+		}
+		// validate has already established v3 membership and uniqueness.
+		for _, pp := range p.PriorPolicies {
+			prior := pp.reconstructV2(p)
+			if hash == prior.Digest() {
+				return prior, nil
+			}
+		}
+	}
+	return Policy{}, errors.New("clearance digest mismatch")
+}
+
 // VerifyClearanceArchival is for read-only replay AFTER the caller has verified
 // owner-signed ArchiveManifest v3 membership. It never authorizes new work.
 func VerifyClearanceArchival(b ClearanceBundle, p Policy, proverFamily string) error {
-	return verifyClearance(b, p, proverFamily, clearanceClock{now: time.Now(), archival: true})
+	eff, err := p.ResolveArchivalPolicy(b)
+	if err != nil {
+		return err
+	}
+	return verifyClearance(b, eff, proverFamily, clearanceClock{now: time.Now(), archival: true})
 }
 
 func verifyClearance(b ClearanceBundle, p Policy, prover string, clock clearanceClock) error {
@@ -406,7 +523,8 @@ func verifyClearance(b ClearanceBundle, p Policy, prover string, clock clearance
 	if !p.allowsRedTeam(v.Family) || p.RedTeamPubs[prover] == nil || prover == v.Family || p.ModelToFamily(v.ServedModel) != v.Family {
 		return errors.New("untrusted or non-independent transport")
 	}
-	if s.SchemaVersion != 2 || v.SchemaVersion != 2 || s.PolicySHA256 != p.Digest() || v.PolicySHA256 != p.Digest() || s.ManifestSHA256 != b.Manifest.Digest() || v.ManifestSHA256 != s.ManifestSHA256 || v.SweepSHA256 != digest("", s) || v.EvidenceSHA256 != s.EvidenceSHA256 || s.EvidenceSHA256 != digest("", s.Sources) || !hashPattern.MatchString(v.RequestSHA256) || !hashPattern.MatchString(v.ResponseSHA256) {
+	policyHash := p.Digest()
+	if s.SchemaVersion != 2 || v.SchemaVersion != 2 || s.PolicySHA256 != policyHash || v.PolicySHA256 != policyHash || s.ManifestSHA256 != b.Manifest.Digest() || v.ManifestSHA256 != s.ManifestSHA256 || v.SweepSHA256 != digest("", s) || v.EvidenceSHA256 != s.EvidenceSHA256 || s.EvidenceSHA256 != digest("", s.Sources) || !hashPattern.MatchString(v.RequestSHA256) || !hashPattern.MatchString(v.ResponseSHA256) {
 		return errors.New("clearance digest mismatch")
 	}
 	if !clock.valid(s, v, p) {

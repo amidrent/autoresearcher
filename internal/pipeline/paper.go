@@ -336,7 +336,7 @@ func (r *run) loadSealed(prefix string, meta []byte) (*sealedPaper, error) {
 		return nil, err
 	}
 	c := env.Receipt
-	if c.SchemaVersion != paper.Contour0ReceiptSchema || !novelty.VerifyV3(r.policy, novelty.V3Contour0Receipt, c, env.Signature) {
+	if c.SchemaVersion != paper.Contour0ReceiptSchema || !novelty.VerifyV3(r.evidencePolicy(), novelty.V3Contour0Receipt, c, env.Signature) {
 		return nil, errors.New("invalid contour0_receipt Ed25519 signature")
 	}
 	if c.RunID != r.problem.RunID || c.Round < 1 || c.Round > 3 || c.BuildMetaSHA256 != digest(meta) ||
@@ -503,14 +503,15 @@ func (r *run) checkRouting(s *sealedPaper, prefix string) error {
 		return err
 	}
 	var env paper.ModeDecisionEnvelope
-	if novelty.Decode(raw, &env) != nil || !novelty.VerifyV3(r.policy, novelty.V3ModeDecision, env.Decision, env.Signature) {
+	policy := r.evidencePolicy()
+	if novelty.Decode(raw, &env) != nil || !novelty.VerifyV3(policy, novelty.V3ModeDecision, env.Decision, env.Signature) {
 		return errors.New("invalid mode_decision Ed25519 signature")
 	}
 	d := env.Decision
 	if err := paper.ValidateModeDecision(d); err != nil {
 		return err
 	}
-	if slices.Contains(r.contributingFamilies(), d.Family) || r.policy.ModelToFamily(d.Model) != d.Family {
+	if slices.Contains(r.contributingFamilies(), d.Family) || policy.ModelToFamily(d.Model) != d.Family {
 		return errors.New("router family independence violation")
 	}
 	if d.VenueProfile != s.meta.VenueProfile || d.ProofProfileSHA256 != s.meta.ProofProfileSHA256 || d.DowngradeCount >= s.receipt.Round {
@@ -779,7 +780,7 @@ func (r *run) stage3Oracle(hash string) bool {
 	sig := rec.Signature
 	rec.Signature = nil
 	b, err := novelty.Canonical(rec)
-	return err == nil && ed25519.Verify(r.policy.SweepPub, append([]byte("autoresearcher/v6/falsify/v1\x00"), b...), sig)
+	return err == nil && ed25519.Verify(r.evidencePolicy().SweepPub, append([]byte("autoresearcher/v6/falsify/v1\x00"), b...), sig)
 }
 
 func (r *run) checkOracles(s *sealedPaper, prefix string, tables map[string]bool) error {

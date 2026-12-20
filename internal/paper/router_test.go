@@ -50,7 +50,13 @@ func TestModeDecision(t *testing.T) {
 	if err := ValidateModeDecision(d); err != nil {
 		t.Fatal(err)
 	}
+	deepseek := d
+	deepseek.Family, deepseek.Model = "deepseek", "deepseek-v4.1-flash"
+	if err := ValidateModeDecision(deepseek); err != nil {
+		t.Fatal(err)
+	}
 	for _, change := range []func(*ModeDecision){
+		func(x *ModeDecision) { x.Model = "google-ai-ultra/Gemini-Helium" },
 		func(x *ModeDecision) { x.SchemaVersion = "" }, func(x *ModeDecision) { x.ProofProfileSHA256 = "bad" },
 		func(x *ModeDecision) { x.VenueProfile = "other" }, func(x *ModeDecision) { x.Family = "untrusted" },
 		func(x *ModeDecision) { x.SessionID = " s" }, func(x *ModeDecision) { x.Rationale = "  " },

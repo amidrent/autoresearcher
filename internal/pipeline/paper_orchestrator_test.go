@@ -42,6 +42,11 @@ func newOfflinePaper(t *testing.T, cases ...roundCase) *offlinePaper {
 	// Start with Stage 5 only, not even a precomputed proof profile.
 	must(t, os.Remove(f.Path(v3Profile)))
 	must(t, os.Remove(f.Path("06_paper")))
+	return offlinePaperFor(t, f, cases...)
+}
+
+func offlinePaperFor(t *testing.T, f *paperFixture, cases ...roundCase) *offlinePaper {
+	t.Helper()
 	var b bytes.Buffer
 	must(t, png.Encode(&b, image.NewRGBA(image.Rect(0, 0, 2, 2))))
 	h := &offlinePaper{paperFixture: f, cases: cases, page: b.Bytes(), opts: PaperOptions{RunDir: f.Dir, PolicyPath: f.K.Config.PolicyPath, VenueProfile: "formal-math", MaxRounds: 3}}
@@ -237,7 +242,7 @@ func (h *offlinePaper) actor(_ context.Context, role, family string, req paperRe
 	}
 	report := fmt.Sprintf("Independent review round %d.\nVerdict: %s\n", b.Round, verdict)
 	structured := v3Bytes(h.t, body)
-	model := map[string]string{"openai": v3OpenAI, "anthropic": v3Anthropic, "google": "gemini-4-neon"}[family]
+	model := map[string]string{"openai": v3OpenAI, "anthropic": v3Anthropic, "google": "gemini-4-neon", "deepseek": deepSeekModel}[family]
 	e := paper.PCReviewEnvelope{SchemaVersion: paper.PCReviewSchema, Role: role, Round: b.Round, Family: family, Model: model, SessionID: fmt.Sprintf("r%dc%d", b.Round, c), Bindings: b, Verdict: verdict, ReportSHA256: digest([]byte(report)), StructuredOutputSHA256: digest(structured), StructuredOutputSchema: contours[c].schema}
 	e.Signature = h.sign(novelty.V3PCReview, e)
 	out := paperResponse{v3Bytes(h.t, e), report, string(structured)}
@@ -286,6 +291,73 @@ func requireMissing(t *testing.T, h *offlinePaper, names ...string) {
 		if _, err := os.Lstat(h.Path(name)); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("unexpected %s: %v", name, err)
 		}
+	}
+}
+
+func TestPaperTwoContributorMoonshot(t *testing.T) {
+	h := offlinePaperFor(t, moonshotPaperV3(t, "google"))
+	var routes []string
+	h.services.actor = func(ctx context.Context, role, family string, req paperRequest) ([]byte, error) {
+		routes = append(routes, role+"/"+family)
+		return h.actor(ctx, role, family, req)
+	}
+	// Exercise PaperRun's actual dispatch and signing path with only the
+	// external tools, registry and model transports replaced. Then restart
+	// through the public entry point with no transport overrides at all.
+	result := h.run(t, paper.ReadyForArXiv, 0)
+	h.expectTrace(t, "router draft 0 1 2 3")
+	if got := strings.Join(routes, " "); got != "router/deepseek drafter/deepseek formalist/deepseek a_star/anthropic editor/deepseek" {
+		t.Fatal("unexpected PC routes:", got)
+	}
+	if got, err := PaperRun(t.Context(), h.opts); err != nil || got != result {
+		t.Fatalf("public PaperRun restart: %+v, %v", got, err)
+	}
+	runCheck(t, h.Run, 7, 0, "")
+	runCheck(t, h.Run, 7, 0, archive(t, h.Run, h.P.TargetDecl))
+}
+
+func TestPaperRejectsSubstitutedRouterFamily(t *testing.T) {
+	h := offlinePaperFor(t, moonshotPaperV3(t, "google"))
+	h.services.actor = func(ctx context.Context, role, family string, req paperRequest) ([]byte, error) {
+		if role != "router" || family != "deepseek" {
+			t.Fatalf("unexpected dispatch: %s/%s", role, family)
+		}
+		// A genuine enrolled non-contributor signs an otherwise valid reply.
+		h.mode.Model = v3Anthropic
+		return h.actor(ctx, role, "anthropic", req)
+	}
+	if _, err := paperRunForTest(t.Context(), h); err == nil || !strings.Contains(err.Error(), "unbound initial router decision") {
+		t.Fatal("substituted router family accepted", err)
+	}
+	h.expectTrace(t, "router")
+	requireMissing(t, h, modePath, texPath, decisionPath)
+}
+
+func TestPaperRejectsAuxiliaryIdentities(t *testing.T) {
+	for _, role := range []string{"router", "formalist"} {
+		t.Run(role, func(t *testing.T) {
+			h := offlinePaperFor(t, moonshotPaperV3(t, ""))
+			want := "unbound initial router decision"
+			if role == "router" {
+				h.mode.Model = heliumModel
+			} else {
+				want = "PC family independence violation"
+				h.mutate = func(got string, out *paperResponse) {
+					if got != role {
+						return
+					}
+					var e paper.PCReviewEnvelope
+					must(t, novelty.Decode(out.Envelope, &e))
+					e.Model = heliumModel
+					e.Signature = h.sign(novelty.V3PCReview, e)
+					out.Envelope = v3Bytes(t, e)
+				}
+			}
+			if _, err := paperRunForTest(t.Context(), h); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatal("auxiliary model was not rejected at its role boundary", err)
+			}
+			requireMissing(t, h, v3Prefix+"c1_review.json", decisionPath)
+		})
 	}
 }
 
@@ -957,6 +1029,11 @@ func TestPaperShimConfinement(t *testing.T) {
 		t.Fatal("accepted bin-only shim")
 	}
 	name := install("runners")
+	deepseek := filepath.Join(trust, "runners", "pc-router-deepseek")
+	must(t, os.WriteFile(deepseek, []byte("not executed"), 0700))
+	if path, err := paperShim(trust, "router", "deepseek"); err != nil || path != deepseek {
+		t.Fatal(path, err)
+	}
 	if path, err := paperShim(trust, "a_star", "anthropic"); err != nil || path != name {
 		t.Fatal(path, err)
 	}

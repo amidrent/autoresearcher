@@ -382,6 +382,43 @@ func TestScorecardReplayAndArchival(t *testing.T) {
 	}
 }
 
+func TestLegacyWorkerTemplateReplay(t *testing.T) {
+	for _, tc := range []struct{ prover, model, reviewer, template string }{
+		{"google", "gemini-4-neon", "openai", "pi-neon-persist"},
+		{"openai", "gpt-6.3-astra-persistent", "google", "pi-astra-persist"},
+	} {
+		t.Run(tc.prover, func(t *testing.T) {
+			r := runfixture.New(t)
+			r.P.ProverFamily, r.P.ProverModel, r.P.ReviewerFamily = tc.prover, tc.model, tc.reviewer
+			r.Rebind(t)
+			card, err := a.Admit(r.Dir, r.K.Config.PolicyPath)
+			if err != nil || !card.Admitted() || card.WorkerTemplate != tc.template {
+				t.Fatal(card, err)
+			}
+			raw, err := os.ReadFile(r.Path(a.ScorecardPath))
+			if err != nil || !bytes.Contains(raw, []byte(`"worker_template":"`+tc.template+`"`)) {
+				t.Fatal("missing legacy worker_template wire value", err)
+			}
+			expireClearance(t, r)
+			archived, err := a.EvaluateArchivalWithPolicy(r.Dir, r.K.P)
+			if err != nil || archived != card || a.CheckScorecard(r.Dir, archived) != nil {
+				t.Fatal("legacy scorecard replay failed", err)
+			}
+			want, err := novelty.Canonical(archived)
+			if err != nil || !bytes.Equal(want, raw) {
+				t.Fatal("legacy worker template bytes changed", err)
+			}
+			for _, replacement := range []string{"", "other-worker"} {
+				card.WorkerTemplate = replacement
+				testkeys.Write(t, r.Path(a.ScorecardPath), card)
+				if a.CheckScorecard(r.Dir, archived) == nil {
+					t.Fatal("mutated worker_template accepted")
+				}
+			}
+		})
+	}
+}
+
 func TestInvalidPolicyNeverPublishes(t *testing.T) {
 	t.Parallel()
 	r := runfixture.New(t)

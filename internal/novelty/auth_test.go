@@ -2,9 +2,11 @@ package novelty_test
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,6 +51,15 @@ func TestFrozenV010(t *testing.T) {
 		}
 		if got, err := n.Canonical(tc.dst); err != nil || string(got) != tc.raw {
 			t.Fatalf("v0.1.0 canonical %T changed: %v", tc.dst, err)
+		}
+	}
+	for _, priors := range [][]n.PriorPolicy{nil, {}} {
+		for _, aux := range []map[string]string{nil, {}} {
+			p.PriorPolicies, p.AuxModelFamilyMap = priors, aux
+			got, err := n.Canonical(p)
+			if err != nil || string(got) != policy || p.Digest() != s.PolicySHA256 {
+				t.Fatal("empty v3 fields changed the frozen v2 signing input", err)
+			}
 		}
 	}
 	if p.Digest() != s.PolicySHA256 || fmt.Sprintf("%x", sha256.Sum256([]byte(receipt))) != "11e84475804d3cdafe65ada063dddcc4c09c979448ccd82ef858025c59e6a41b" {
@@ -234,6 +245,168 @@ func TestPolicyMatrixAndSignedFamily(t *testing.T) {
 		if _, err := n.LoadPolicy(r.Config.PolicyPath); err == nil {
 			t.Fatal("invalid allowlist accepted")
 		}
+	}
+}
+
+func enrollDeepSeek(t *testing.T, k *testkeys.Keys) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.Priv["deepseek"] = priv
+	k.P.SchemaVersion = 3
+	k.P.RedTeamPubs = maps.Clone(k.P.RedTeamPubs)
+	k.P.RedTeamPubs["deepseek"] = pub
+	k.P.ModelFamilyMap = maps.Clone(k.P.ModelFamilyMap)
+	k.P.ModelFamilyMap["deepseek-v4.1-flash"] = "deepseek"
+}
+
+func TestPriorPolicyReconstructionAndLiveBoundary(t *testing.T) {
+	t.Parallel()
+	k, req, _ := control(t)
+	k.P.ArchiveManifestSHA256 = strings.Repeat("a", 64)
+	k.P.RequireAlphaXiv, k.P.RequireSemanticScholar = true, true
+	k.P.RequireOpenAlexKey, k.P.RequireCrossref = true, true
+	k.P.AllowPrivate, k.P.MaxTTLHours = true, 18
+	k.P.AlphaXivToolNames = []string{"search"}
+	k.P.AllowedRedTeamFamilies = []string{"openai", "anthropic"}
+	old := k.P
+	b := k.Issue(t, req)
+	if err := n.VerifyClearance(b, old, "google", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	enrollDeepSeek(t, k)
+	k.P.AllowedRedTeamFamilies = []string{"google", "openai", "deepseek"}
+	k.P.PriorPolicies = []n.PriorPolicy{{
+		SchemaVersion: 2, Families: []string{"anthropic", "google", "openai"}, ModelFamilyMap: old.ModelFamilyMap,
+		ArchiveManifestSHA256: old.ArchiveManifestSHA256, AllowedRedTeamFamilies: old.AllowedRedTeamFamilies,
+		RequireAlphaXiv: true, RequireSemanticScholar: true, RequireOpenAlexKey: true, RequireCrossref: true,
+		AlphaXivToolNames: old.AlphaXivToolNames, AllowPrivate: true, MaxTTLHours: 18, Skew: 300,
+	}}
+	testkeys.Write(t, req.Config.PolicyPath, k.P)
+	p, err := n.LoadPolicy(req.Config.PolicyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff, err := p.ResolveArchivalPolicy(b)
+	if err != nil || eff.Digest() != old.Digest() || eff.RedTeamPubs["deepseek"] != nil {
+		t.Fatal("did not reconstruct the exact v2 root", err)
+	}
+	if err := n.VerifyClearanceArchival(b, p, "google"); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.VerifyClearance(b, p, "google", time.Now()); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+		t.Fatal("fresh historical bundle escaped digest isolation", err)
+	}
+	if _, err := n.RequireClearance(t.Context(), req); err == nil {
+		t.Fatal("prior policy authorized live compute")
+	}
+	mixed := b
+	mixed.Vote.PolicySHA256 = p.Digest()
+	if _, err := p.ResolveArchivalPolicy(mixed); err == nil {
+		t.Fatal("accepted split sweep and vote policies")
+	}
+	b.Vote.Family, b.Vote.ServedModel = "deepseek", "deepseek-v4.1-flash"
+	k.Sign(&b)
+	if err := n.VerifyClearanceArchival(b, p, "google"); err == nil {
+		t.Fatal("new family backdated a vote under the v2 digest")
+	}
+	b.Sweep.PolicySHA256, b.Vote.PolicySHA256 = p.Digest(), p.Digest()
+	k.Sign(&b)
+	if err := n.VerifyClearance(b, p, "google", time.Now()); err != nil {
+		t.Fatal("valid v3 vote rejected", err)
+	}
+	if eff, err := p.ResolveArchivalPolicy(b); err != nil || eff.Digest() != p.Digest() {
+		t.Fatal("current root failed archival selection", err)
+	}
+}
+
+func TestPolicyV3Validation(t *testing.T) {
+	t.Parallel()
+	k := testkeys.New(t)
+	v2 := k.P
+	enrollDeepSeek(t, k)
+	pp := n.PriorPolicy{SchemaVersion: 2, Families: []string{"anthropic", "google", "openai"}, ModelFamilyMap: v2.ModelFamilyMap, MaxTTLHours: 24, Skew: 300}
+	k.P.PriorPolicies = []n.PriorPolicy{pp}
+	for name, change := range map[string]func(*n.Policy){
+		"unknown version": func(p *n.Policy) { p.SchemaVersion = 4 },
+		"v2 fourth key":   func(p *n.Policy) { p.SchemaVersion, p.PriorPolicies = 2, nil },
+		"v2 with history": func(p *n.Policy) { *p = v2; p.PriorPolicies = []n.PriorPolicy{pp} },
+		"v2 with aux":     func(p *n.Policy) { *p = v2; p.AuxModelFamilyMap = map[string]string{"aux": "google"} },
+		"missing family":  func(p *n.Policy) { delete(p.RedTeamPubs, "deepseek") },
+		"wrong family": func(p *n.Policy) {
+			p.RedTeamPubs["other"] = p.RedTeamPubs["deepseek"]
+			delete(p.RedTeamPubs, "deepseek")
+			delete(p.ModelFamilyMap, "deepseek-v4.1-flash")
+		},
+		"reused owner":        func(p *n.Policy) { p.RedTeamPubs["deepseek"] = p.OwnerPub },
+		"reused family":       func(p *n.Policy) { p.RedTeamPubs["deepseek"] = p.RedTeamPubs["google"] },
+		"duplicate digest":    func(p *n.Policy) { p.PriorPolicies = append(p.PriorPolicies, pp) },
+		"wrong schema":        func(p *n.Policy) { p.PriorPolicies[0].SchemaVersion = 3 },
+		"unsorted":            func(p *n.Policy) { p.PriorPolicies[0].Families = []string{"google", "anthropic", "openai"} },
+		"duplicate family":    func(p *n.Policy) { p.PriorPolicies[0].Families = append(slices.Clone(pp.Families), "openai") },
+		"new family in prior": func(p *n.Policy) { p.PriorPolicies[0].Families = []string{"deepseek", "google", "openai"} },
+		"prior allowlist":     func(p *n.Policy) { p.PriorPolicies[0].AllowedRedTeamFamilies = []string{"deepseek"} },
+		"prior model":         func(p *n.Policy) { p.PriorPolicies[0].ModelFamilyMap = p.ModelFamilyMap },
+		"prior expiry":        func(p *n.Policy) { p.PriorPolicies[0].MaxTTLHours = 25 },
+		"prior skew":          func(p *n.Policy) { p.PriorPolicies[0].Skew = 0 },
+		"prior pin":           func(p *n.Policy) { p.PriorPolicies[0].ArchiveManifestSHA256 = "bad" },
+		"aux unknown":         func(p *n.Policy) { p.AuxModelFamilyMap = map[string]string{"aux": "other"} },
+		"aux overlap":         func(p *n.Policy) { p.AuxModelFamilyMap = map[string]string{"served": "google"} },
+		"helium alias":        func(p *n.Policy) { p.ModelFamilyMap["provider/GEMINI-Helium-preview"] = "google" },
+		"prior helium":        func(p *n.Policy) { p.PriorPolicies[0].ModelFamilyMap = map[string]string{"gemini-helium": "google"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := k.P
+			p.RedTeamPubs, p.ModelFamilyMap = maps.Clone(p.RedTeamPubs), maps.Clone(p.ModelFamilyMap)
+			p.PriorPolicies = slices.Clone(p.PriorPolicies)
+			change(&p)
+			testkeys.Write(t, k.Config.PolicyPath, p)
+			if _, err := n.LoadPolicy(k.Config.PolicyPath); err == nil {
+				t.Fatal("invalid trust root accepted")
+			}
+		})
+	}
+	for size := 2; size <= 9; size++ {
+		pp.MaxTTLHours = size
+		k.P.PriorPolicies = append(k.P.PriorPolicies, pp)
+		testkeys.Write(t, k.Config.PolicyPath, k.P)
+		if _, err := n.LoadPolicy(k.Config.PolicyPath); (err == nil) != (size <= 8) {
+			t.Fatalf("unexpected validation for %d distinct policies: %v", size, err)
+		}
+	}
+}
+
+func TestAuxModelsAreNotScientific(t *testing.T) {
+	t.Parallel()
+	k, req, _ := control(t)
+	const helium = "google-ai-ultra/gemini-helium"
+	k.P.AuxModelFamilyMap = map[string]string{"gemini-helium": "google", helium: "google"}
+	if _, ok := k.P.AllowsAuxModel(helium); ok {
+		t.Fatal("v2 granted auxiliary access")
+	}
+	enrollDeepSeek(t, k)
+	testkeys.Write(t, k.Config.PolicyPath, k.P)
+	p, err := n.LoadPolicy(k.Config.PolicyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range []string{helium, "gemini-helium"} {
+		if f, ok := p.AllowsAuxModel(model); !ok || f != "google" || p.ModelToFamily(model) != "" {
+			t.Fatal("auxiliary role isolation failed", model)
+		}
+	}
+	for _, model := range []string{"served", "unknown", strings.ToUpper(helium)} {
+		if f, ok := p.AllowsAuxModel(model); ok || f != "" {
+			t.Fatal("unlisted model granted auxiliary access", model)
+		}
+	}
+	b := k.Issue(t, req)
+	b.Vote.Family, b.Vote.ServedModel = "google", helium
+	k.Sign(&b)
+	if n.VerifyClearance(b, p, "openai", time.Now()) == nil || n.VerifyClearanceArchival(b, p, "openai") == nil {
+		t.Fatal("auxiliary model cleared a red-team vote")
 	}
 }
 

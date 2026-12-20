@@ -140,7 +140,12 @@ func outside(dir, path string) bool {
 	return err == nil && !filepath.IsLocal(rel)
 }
 
-func loadExternalPolicy(runRoot, policyPath string) (novelty.Policy, error) {
+// LoadExternalPolicy pins a trusted policy outside both the run and checkout.
+func LoadExternalPolicy(runDir, policyPath string) (novelty.Policy, error) {
+	runRoot, err := cleanPath(runDir)
+	if err != nil {
+		return novelty.Policy{}, err
+	}
 	path, err := cleanPath(policyPath)
 	if err != nil || !outside(runRoot, path) {
 		return novelty.Policy{}, errors.New("--clearance-policy must name an external, non-symlinked file")
@@ -153,10 +158,14 @@ func loadExternalPolicy(runRoot, policyPath string) (novelty.Policy, error) {
 }
 
 func readIntake(root *os.Root, policyPath string) (intake, error) {
-	policy, err := loadExternalPolicy(root.Name(), policyPath)
+	policy, err := LoadExternalPolicy(root.Name(), policyPath)
 	if err != nil {
 		return intake{}, err
 	}
+	return readIntakeWithPolicy(root, policy)
+}
+
+func readIntakeWithPolicy(root *os.Root, policy novelty.Policy) (intake, error) {
 	p, err := loadProblem(root)
 	if err != nil {
 		return intake{}, err
@@ -184,12 +193,22 @@ func (i intake) cleared(root *os.Root, verify clearanceCheck) bool {
 
 // ValidateIntake checks Stage 1 without reading any novelty or proof artifacts.
 func ValidateIntake(runDir, policyPath string) (Problem, error) {
+	policy, err := LoadExternalPolicy(runDir, policyPath)
+	if err != nil {
+		return Problem{}, err
+	}
+	return ValidateIntakeWithPolicy(runDir, policy)
+}
+
+// ValidateIntakeWithPolicy checks Stage 1 against a policy already authenticated
+// by LoadExternalPolicy or selected for read-only replay by ResolveArchivalPolicy.
+func ValidateIntakeWithPolicy(runDir string, policy novelty.Policy) (Problem, error) {
 	root, err := openDir(runDir)
 	if err != nil {
 		return Problem{}, err
 	}
 	defer root.Close()
-	i, err := readIntake(root, policyPath)
+	i, err := readIntakeWithPolicy(root, policy)
 	if err != nil || !i.validSpec(root) || !i.problem.BudgetCap.Valid(i.problem.Mode) {
 		return Problem{}, errors.New("invalid intake")
 	}
@@ -221,22 +240,62 @@ func Evaluate(runDir, policyPath string) (Scorecard, error) {
 	return evaluateDir(runDir, policyPath, live)
 }
 
+// EvaluateWithPolicy recomputes live admission using the active policy pinned
+// at intake. Like Evaluate, this never resolves a historical clearance.
+func EvaluateWithPolicy(runDir string, policy novelty.Policy) (Scorecard, error) {
+	return evaluateWithPolicy(runDir, policy, live)
+}
+
 // EvaluateArchival is exclusively for historical pipeline-check AFTER verifying
 // owner-signed ArchiveManifest v3 membership. It never writes or launches work.
 func EvaluateArchival(runDir, policyPath string) (Scorecard, error) {
-	return evaluateDir(runDir, policyPath, novelty.VerifyClearanceArchival)
+	policy, err := LoadExternalPolicy(runDir, policyPath)
+	if err != nil {
+		return Scorecard{}, err
+	}
+	if len(policy.PriorPolicies) != 0 {
+		root, err := openDir(runDir)
+		if err != nil {
+			return Scorecard{}, err
+		}
+		defer root.Close()
+		var b novelty.ClearanceBundle
+		if err := decode(root, ClearancePath, 32<<20, &b); err != nil {
+			return Scorecard{SchemaVersion: ScorecardSchema, Verdict: Reject, HardFail: true}, nil
+		}
+		policy, err = policy.ResolveArchivalPolicy(b)
+		if err != nil {
+			return Scorecard{SchemaVersion: ScorecardSchema, Verdict: Reject, HardFail: true}, nil
+		}
+	}
+	return EvaluateArchivalWithPolicy(runDir, policy)
+}
+
+// EvaluateArchivalWithPolicy replays Stage 3 under the exact policy established
+// at Stage 2. A swapped bundle cannot select another snapshot during replay.
+func EvaluateArchivalWithPolicy(runDir string, policy novelty.Policy) (Scorecard, error) {
+	return evaluateWithPolicy(runDir, policy, func(b novelty.ClearanceBundle, p novelty.Policy, family string) error {
+		if b.Sweep.PolicySHA256 != p.Digest() {
+			return errors.New("archival policy changed during admission")
+		}
+		return novelty.VerifyClearanceArchival(b, p, family)
+	})
 }
 
 func evaluateDir(runDir, policyPath string, verify clearanceCheck) (Scorecard, error) {
+	policy, err := LoadExternalPolicy(runDir, policyPath)
+	if err != nil {
+		return Scorecard{}, err
+	}
+	return evaluateWithPolicy(runDir, policy, verify)
+}
+
+func evaluateWithPolicy(runDir string, policy novelty.Policy, verify clearanceCheck) (Scorecard, error) {
 	root, err := openDir(runDir)
 	if err != nil {
 		return Scorecard{}, err
 	}
 	defer root.Close()
-	policy, err := loadExternalPolicy(root.Name(), policyPath)
-	if err != nil {
-		return Scorecard{}, err
-	}
 	p, err := loadProblem(root)
 	if err != nil {
 		return Scorecard{SchemaVersion: ScorecardSchema, Verdict: Reject, HardFail: true}, nil
@@ -251,7 +310,7 @@ func Admit(runDir, policyPath string) (Scorecard, error) {
 		return Scorecard{}, err
 	}
 	defer root.Close()
-	policy, err := loadExternalPolicy(root.Name(), policyPath)
+	policy, err := LoadExternalPolicy(root.Name(), policyPath)
 	if err != nil {
 		return Scorecard{}, err
 	}

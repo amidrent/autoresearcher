@@ -97,6 +97,39 @@ func TestV3Authorities(t *testing.T) {
 	}
 }
 
+func TestDeepSeekSigningDomains(t *testing.T) {
+	dir, k := v3Keys(t)
+	v2 := k.P
+	enrollDeepSeek(t, k)
+	key := base64.StdEncoding.EncodeToString(k.Priv["deepseek"])
+	if err := os.WriteFile(filepath.Join(dir, "keys", "redteam-deepseek.ed25519"), []byte(key+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		domain n.V3Domain
+		role   string
+		value  any
+	}{
+		{n.V3ModeDecision, "deepseek", paper.ModeDecision{SchemaVersion: paper.ModeDecisionSchema, Family: "deepseek"}},
+		{n.V3ModeDecision, "sweep", paper.ModeDecision{SchemaVersion: paper.ModeDecisionSchema, Family: "deepseek", DowngradeCount: 1}},
+		{n.V3PCReview, "deepseek", paper.PCReviewEnvelope{SchemaVersion: paper.PCReviewSchema, Family: "deepseek"}},
+	} {
+		sig, err := n.SignV3(dir, k.P, tc.domain, tc.value)
+		if err != nil || !n.VerifyV3(k.P, tc.domain, tc.value, sig) || n.VerifyV3(v2, tc.domain, tc.value, sig) {
+			t.Fatal("wrong policy version for DeepSeek authority", tc.role, err)
+		}
+		wrong := k.P
+		if tc.role == "sweep" {
+			wrong.SweepPub = k.P.RedTeamPubs["deepseek"]
+		} else {
+			wrong.RedTeamPubs = map[string][]byte{"deepseek": k.P.SweepPub}
+		}
+		if n.VerifyV3(wrong, tc.domain, tc.value, sig) {
+			t.Fatal("wrong signing principal", tc.role)
+		}
+	}
+}
+
 func TestV4Authorities(t *testing.T) {
 	dir, k := v3Keys(t)
 	if len(k.Priv) != 5 {

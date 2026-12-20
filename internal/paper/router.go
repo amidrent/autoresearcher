@@ -73,11 +73,11 @@ func ValidateModeDecision(d ModeDecision) error {
 		return err
 	}
 	switch d.Family {
-	case "google", "openai", "anthropic":
+	case "google", "openai", "anthropic", "deepseek":
 	default:
 		return errors.New("unknown router family")
 	}
-	if strings.TrimSpace(d.Rationale) == "" || !validLabel(d.Model) || !validLabel(d.SessionID) {
+	if strings.TrimSpace(d.Rationale) == "" || !validLabel(d.Model) || strings.Contains(strings.ToLower(d.Model), "gemini-helium") || !validLabel(d.SessionID) {
 		return errors.New("invalid router rationale, model or session")
 	}
 	if d.DowngradeCount == 0 {

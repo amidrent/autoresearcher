@@ -36,13 +36,25 @@ func ed25519KeyID(key []byte) (string, error) {
 	return string(le), nil
 }
 
+// The sorted inventory is also the only valid family projection for a prior policy.
+func policyFamilies(version int) []string {
+	switch version {
+	case 2:
+		return []string{"anthropic", "google", "openai"}
+	case 3:
+		return []string{"anthropic", "deepseek", "google", "openai"}
+	}
+	return nil
+}
+
 func validatePolicyKeys(p Policy) error {
-	keys := [][]byte{
-		p.SweepPub,
-		p.OwnerPub,
-		p.RedTeamPubs["google"],
-		p.RedTeamPubs["openai"],
-		p.RedTeamPubs["anthropic"],
+	families := policyFamilies(p.SchemaVersion)
+	if families == nil || len(p.RedTeamPubs) != len(families) {
+		return errors.New("invalid policy family inventory")
+	}
+	keys := [][]byte{p.SweepPub, p.OwnerPub}
+	for _, family := range families {
+		keys = append(keys, p.RedTeamPubs[family])
 	}
 	used := make(map[string]bool, len(keys))
 	for _, key := range keys {

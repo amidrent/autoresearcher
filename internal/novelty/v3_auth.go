@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 )
 
@@ -76,9 +77,7 @@ func v3Message(p Policy, domain V3Domain, payload any) (v3Subject, error) {
 		}
 		inline = head.Schema == "ar.contour0_attempt.v1"
 	case V3ModeDecision, V3PCReview:
-		switch head.Family {
-		case "google", "openai", "anthropic":
-		default:
+		if !slices.Contains(policyFamilies(p.SchemaVersion), head.Family) || p.RedTeamPubs[head.Family] == nil {
 			return bad, errV3Auth
 		}
 		if domain == V3PCReview {

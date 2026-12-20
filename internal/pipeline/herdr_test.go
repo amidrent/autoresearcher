@@ -103,7 +103,9 @@ func herdrWorker(ctx context.Context, r *run, o verifier.Options) (worker, error
 func (h *journalHerdr) launch(ctx context.Context, space string, r *run, goal string) error {
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, space, "Autoresearcher", "--bg", "--name", h.name, "--cwd", r.root.Name(), r.problem.WorkerTemplate())
+	// This journal fixture never needs a global Herdr template. Its fake
+	// hc-space records the raw argv; the placeholder cannot launch a model.
+	cmd := exec.CommandContext(ctx, space, "Autoresearcher", "--bg", "--name", h.name, "--cwd", r.root.Name(), "--raw", "--", "/bin/false")
 	if err := cmd.Run(); err != nil {
 		return err
 	}
@@ -210,10 +212,11 @@ func checkDelivery(t *testing.T, r *runfixture.Run, bin, leanRoot string) {
 	if len(name) > 32 || !regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`).MatchString(name) {
 		t.Fatal(name)
 	}
-	want := []string{"Autoresearcher", "--bg", "--name", name, "--cwd", r.Dir, r.P.WorkerTemplate()}
+	want := []string{"Autoresearcher", "--bg", "--name", name, "--cwd", r.Dir, "--raw", "--", "/bin/false"}
 	if !slices.Equal(start, want) {
-		t.Fatal("template launch must be task-free", start)
+		t.Fatal("raw launch must be template- and task-free", start)
 	}
+	assertAbsent(t, filepath.Join(os.Getenv("HOME"), ".config/herdr-core/templates"))
 	if trace := string(load(t, filepath.Join(bin, "commands"))); trace != "start\nwait\nget\nsend\nget\nkeep\nkill\n" {
 		t.Fatal(trace)
 	}
@@ -269,7 +272,7 @@ func TestHerdrLaunchAfterTurnZeroDone(t *testing.T) {
 	seconds, err := strconv.Atoi(string(load(t, filepath.Join(bin, "wait-timeout"))))
 	must(t, err)
 	if seconds < 120 {
-		t.Fatalf("hc wait timeout = %ds, want at least 120s for the template intro", seconds)
+		t.Fatalf("hc wait timeout = %ds, want at least 120s for startup", seconds)
 	}
 	if h.baseline != 0 || string(load(t, filepath.Join(bin, "goal"))) != goal {
 		t.Fatal("expected standalone goal delivery after turn 0 settled")
@@ -344,9 +347,55 @@ func TestHerdrTabName(t *testing.T) {
 	}
 }
 
+func TestHerdrRawProofLaunchWithoutTemplates(t *testing.T) {
+	// Inspect the repository runner at the last boundary before hc-space.
+	// No binary, provider credential or real Herdr session is involved.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	cmd := exec.CommandContext(t.Context(), "python3", "-I", "-B", "-c", `
+import runpy, sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+home = Path.home()
+def audit(event, args):
+    if event == 'open' and '/herdr-core/templates' in str(args[0]):
+        raise AssertionError('global template access')
+sys.addaudithook(audit)
+runner = runpy.run_path('../../scripts/ar-proof-runner.py')
+turn = runner['run_turn']
+class Captured(Exception): pass
+def capture(args, req, launch, nonce):
+    assert launch[:4] == ['hc-space', 'Autoresearcher', '--bg', '--raw']
+    assert not any('template' in arg or arg.endswith('-persist') for arg in launch)
+    assert launch.index('--') < launch.index('bwrap') < launch.index('--model')
+    assert launch[launch.index('--model') + 1] == args.model
+    assert any('exec_pinned' in arg for arg in launch)
+    raise Captured
+turn.__globals__['interact'] = capture
+for family, model in runner['MODELS'].items():
+    args = SimpleNamespace(family=family, model=model, role='strategist', hc_space_bin='hc-space',
+                           bwrap_bin='bwrap', trust_dir=str(home / 'trust'))
+    req = dict(role=args.role, task='test', run_id='run', controller_tab_id='test',
+               tool_socket='', rw_dir='', evidence_files={})
+    with tempfile.TemporaryDirectory() as root:
+        try: turn(args, req, home, Path(root))
+        except Captured: continue
+        raise AssertionError('missing raw launch')`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("proof runner launch: %v %s", err, out)
+	}
+	assertAbsent(t, filepath.Join(home, ".config/herdr-core/templates"))
+}
+
 func TestV4InstalledRunnerIPC(t *testing.T) {
 	for _, family := range []string{"openai", "google"} {
 		t.Run(family, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+			templates := filepath.Join(home, ".config/herdr-core/templates")
+			assertAbsent(t, templates)
 			r := sample(t)
 			if family == "openai" {
 				r.P.ProverFamily, r.P.ProverModel, r.P.ReviewerFamily = family, "gpt-6.3-astra-persistent", "google"
@@ -363,6 +412,8 @@ func TestV4InstalledRunnerIPC(t *testing.T) {
 import base64,json,os,sys
 req=json.load(sys.stdin)
 assert req['schema_version']=='ar.proof_runner_req.v1'
+assert not any('template' in key for key in req)
+assert not os.path.exists(os.path.expanduser('~/.config/herdr-core/templates'))
 assert req['model']=={'google':'gemini-4-neon','openai':'gpt-6.3-astra'}[req['family']]
 assert req['role']==ROLE and req['timeout_sec'] > 0
 assert len(req['controller_tab_id'])<=32
@@ -393,6 +444,7 @@ print(json.dumps(reply))
 			}
 			assertEpochs(t, r, 1, 2)
 			runCheck(t, r, 4, 0, "")
+			assertAbsent(t, templates)
 		})
 	}
 }

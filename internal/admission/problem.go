@@ -73,6 +73,7 @@ func (b BudgetCap) Valid(mode string) bool {
 	return false
 }
 
+// WorkerTemplate is a frozen scorecard label, not a template path or launch argument.
 func (p Problem) WorkerTemplate() string {
 	switch p.ProverFamily {
 	case "openai":

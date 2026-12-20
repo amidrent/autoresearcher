@@ -50,7 +50,7 @@ type paperActor func(context.Context, string, string, paperRequest) ([]byte, err
 
 func paperShim(trust, role, family string) (string, error) {
 	if !slices.Contains([]string{"router", "drafter", "formalist", "a_star", "editor"}, role) ||
-		!slices.Contains([]string{"google", "openai", "anthropic"}, family) {
+		!slices.Contains([]string{"google", "openai", "anthropic", "deepseek"}, family) {
 		return "", errors.New("invalid PC route")
 	}
 	dir := filepath.Join(trust, "runners")
@@ -125,29 +125,53 @@ func installedPaperActor(trust string) paperActor {
 	}
 }
 
-func (p *paperFactory) actor(c int) (string, string) {
+func (p *paperFactory) primaryPCFamily() string {
 	excluded := p.contributingFamilies()
-	family := p.problem.ReviewerFamily
-	if slices.Contains(excluded, family) || p.policy.RedTeamPubs[family] == nil {
-		family = ""
+	eligible := func(f string) bool {
+		return f != "" && p.policy.RedTeamPubs[f] != nil && !slices.Contains(excluded, f)
 	}
+	available := 0
+	for family := range p.policy.RedTeamPubs {
+		if eligible(family) {
+			available++
+		}
+	}
+	if available < 2 {
+		return ""
+	}
+	if eligible(p.problem.ReviewerFamily) {
+		return p.problem.ReviewerFamily
+	}
+	// Reserve the requested referee for C2 when replacing a contributor.
+	for _, reserve := range []bool{true, false} {
+		for _, f := range []string{"deepseek", "google", "openai", "anthropic"} {
+			if eligible(f) && (!reserve || f != p.problem.RefereeFamily) {
+				return f
+			}
+		}
+	}
+	return ""
+}
+
+func (p *paperFactory) actor(c int) (string, string) {
 	switch c {
 	case routerRole:
-		return "router", family
+		return "router", p.primaryPCFamily()
 	case drafterRole:
-		return "drafter", family
+		return "drafter", p.primaryPCFamily()
 	case 2:
 		if p.q == nil || p.q.reviews[1] == nil || p.q.reviews[1].env.Family == "" {
 			return contours[c].role, ""
 		}
-		for _, candidate := range []string{p.problem.RefereeFamily, "google", "openai", "anthropic"} {
-			if !slices.Contains(excluded, candidate) && candidate != p.q.reviews[1].env.Family && p.policy.RedTeamPubs[candidate] != nil {
+		excluded := append(p.contributingFamilies(), p.q.reviews[1].env.Family)
+		for _, candidate := range []string{p.problem.RefereeFamily, "anthropic", "deepseek", "google", "openai"} {
+			if !slices.Contains(excluded, candidate) && p.policy.RedTeamPubs[candidate] != nil {
 				return contours[c].role, candidate
 			}
 		}
 		return contours[c].role, ""
 	}
-	return contours[c].role, family
+	return contours[c].role, p.primaryPCFamily()
 }
 
 type priorAssessment struct{ path, hash string }
@@ -292,8 +316,9 @@ func (p *paperFactory) routeInitial() error {
 		return errors.New("malformed router output")
 	}
 	d := env.Decision
+	_, wantFamily := p.actor(routerRole)
 	structured, err := novelty.Canonical(d)
-	if err != nil || response.Structured != string(structured) || response.Report != d.Rationale || d.Family != p.problem.ReviewerFamily || slices.Contains(p.contributingFamilies(), d.Family) ||
+	if err != nil || response.Structured != string(structured) || response.Report != d.Rationale || wantFamily == "" || d.Family != wantFamily ||
 		d.DowngradeCount != 0 || d.ProofProfileSHA256 != p.profileHash || d.VenueProfile != p.opts.VenueProfile ||
 		p.policy.ModelToFamily(d.Model) != d.Family || !novelty.VerifyV3(p.policy, novelty.V3ModeDecision, d, env.Signature) {
 		return errors.New("unauthenticated or unbound initial router decision")

@@ -1,8 +1,11 @@
 package pipeline
 
 import (
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,7 @@ import (
 	"autoresearcher/internal/admission/testdata/runfixture"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/novelty/testdata/testkeys"
+	"autoresearcher/internal/paper"
 	"autoresearcher/internal/proof"
 	"autoresearcher/internal/tablecheck"
 	"autoresearcher/internal/v6/verifier"
@@ -79,6 +83,59 @@ func sample(t testing.TB) *runfixture.Run {
 	r.Rebind(t)
 	fixtureAuthority(t, r)
 	return r
+}
+
+const (
+	deepSeekModel = "deepseek-v4.1-flash"
+	heliumModel   = "google-ai-ultra/gemini-helium"
+)
+
+// Upgrade only this run's ephemeral trust root. Do not reissue any evidence:
+// historical runs must still validate with their original five keys and bytes.
+func upgradeFixtureV3(t testing.TB, r *runfixture.Run) {
+	t.Helper()
+	old := r.K.P
+	pub, priv, err := ed25519.GenerateKey(nil)
+	must(t, err)
+	r.K.Priv["deepseek"] = priv
+	p := &r.K.P
+	p.SchemaVersion, p.MaxTTLHours = 3, 24
+	p.RedTeamPubs = maps.Clone(old.RedTeamPubs)
+	p.RedTeamPubs["deepseek"] = pub
+	p.ModelFamilyMap = map[string]string{
+		"gemini-4-neon": "google", v3OpenAI: "openai", v3Anthropic: "anthropic", deepSeekModel: "deepseek",
+	}
+	p.AuxModelFamilyMap = map[string]string{heliumModel: "google", "gemini-helium": "google"}
+	p.AllowedRedTeamFamilies = []string{"google", "openai", "deepseek"}
+	p.PriorPolicies = []novelty.PriorPolicy{{
+		SchemaVersion: old.SchemaVersion, Families: []string{"anthropic", "google", "openai"},
+		ModelFamilyMap: old.ModelFamilyMap, AllowedRedTeamFamilies: old.AllowedRedTeamFamilies,
+		MaxTTLHours: old.MaxTTLHours, Skew: old.Skew,
+	}}
+	testkeys.Write(t, r.K.Config.PolicyPath, *p)
+	fixtureAuthority(t, r)
+}
+
+func moonshotPaperV3(t *testing.T, strategist string) *paperFixture {
+	t.Helper()
+	r := sample(t)
+	upgradeFixtureV3(t, r)
+	r.P.ProverFamily, r.P.ProverModel, r.P.ReviewerFamily = "openai", v3OpenAI, "google"
+	extracts := fmt.Sprintf("canonical_id: doi:10.1234/one\nsource_pdf_sha256: %s\nverified_pages: [3, 4]\n%s\n\n- DOI `10.1234/two`. Physical pp. 8–10, SHA-256 `%s`. Other evidence.\n", digest([]byte("one")), v3Quote, digest([]byte("two")))
+	r.Put(t, admission.ExtractsPath, []byte(extracts))
+	r.Rebind(t)
+	moonshot(t, r)
+	sealFixture(t, r, verified(r), map[string][]byte{"Solution/Main.lean": []byte(solution)}, strategist, true)
+	stage := checkedProof(t, r)
+	must(t, stage.checkAudit())
+	must(t, stage.inventoryProof())
+	mode := paper.ModeDecision{SchemaVersion: paper.ModeDecisionSchema, VenueProfile: "formal-math", ProofProfileSHA256: digest(v3Bytes(t, stage.profile)),
+		Family: "google", Model: "gemini-4-neon", SessionID: "router", Mode: paper.FullProof, Rationale: "The proof is short.",
+		ProofAllocation: paper.ProofAllocation{MainText: []string{stage.profile.ResolvedProofDecl}}}
+	if strategist == "google" {
+		mode.Family, mode.Model = "deepseek", deepSeekModel
+	}
+	return &paperFixture{Run: r, t: t, profile: stage.profile, mode: mode}
 }
 
 func moonshot(t testing.TB, r *runfixture.Run) {

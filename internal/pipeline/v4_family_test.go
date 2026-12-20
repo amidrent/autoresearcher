@@ -158,6 +158,93 @@ func TestV4PCAllRoutesAndV1DistinctFamilies(t *testing.T) {
 	}
 }
 
+func TestPolicyV3ReplaysWholeHistoricalRun(t *testing.T) {
+	h := newOfflinePaper(t)
+	// Each of intake, routing and C2 needs a distinct retired model. The L3
+	// model is still enrolled for PC in v3, but no longer allowed to vote.
+	h.K.P.MaxTTLHours = 18
+	h.K.P.AllowedRedTeamFamilies = []string{"anthropic"}
+	h.K.P.ModelFamilyMap["legacy-prover"] = "google"
+	h.K.P.ModelFamilyMap["legacy-router"] = "openai"
+	h.K.P.ModelFamilyMap["legacy-referee"] = "anthropic"
+	h.P.ProverModel, h.mode.Model = "legacy-prover", "legacy-router"
+	testkeys.Write(t, h.K.Config.PolicyPath, h.K.P)
+	h.Rebind(t)
+	h.B.Vote.Family, h.B.Vote.ServedModel = "anthropic", v3Anthropic
+	h.K.Sign(&h.B)
+	testkeys.Write(t, h.K.Config.ClearancePath, h.B)
+	admit(t, h.Run)
+	h.mutate = func(role string, out *paperResponse) {
+		if role == "a_star" {
+			var e paper.PCReviewEnvelope
+			must(t, novelty.Decode(out.Envelope, &e))
+			e.Model = "legacy-referee"
+			e.Signature = h.sign(novelty.V3PCReview, e)
+			out.Envelope = v3Bytes(t, e)
+		}
+	}
+	h.run(t, paper.ReadyForArXiv, 0)
+	manifest := archive(t, h.Run, h.P.TargetDecl)
+	runCheck(t, h.Run, 7, 0, manifest)
+	card := load(t, h.Path(admission.ScorecardPath))
+	upgradeFixtureV3(t, h.Run)
+	for stage := 1; stage <= 7; stage++ {
+		runCheck(t, h.Run, stage, 0, manifest)
+	}
+	if !bytes.Equal(card, load(t, h.Path(admission.ScorecardPath))) {
+		t.Fatal("archival replay rewrote admission")
+	}
+	runCheck(t, h.Run, 7, 1, "")
+	if _, err := PaperRun(t.Context(), h.opts); err == nil {
+		t.Fatal("archived intake authorized live paper work")
+	}
+	if s, err := admission.EvaluateArchival(h.Dir, h.K.Config.PolicyPath); err != nil || !s.Admitted() {
+		t.Fatal("historical intake and clearance must use the same policy", s, err)
+	}
+	if s, err := admission.Evaluate(h.Dir, h.K.Config.PolicyPath); err != nil || s.SpecIntegrity || s.NoveltyClearance {
+		t.Fatal("live admission inherited historical privileges", s, err)
+	}
+	// Losing the owner gate must prevent even Stage 1 alias resolution.
+	runCheck(t, h.Run, 1, 2, archive(t, h.Run, "other"))
+	h.B.Vote.Family, h.B.Vote.ServedModel = "deepseek", deepSeekModel
+	h.K.Sign(&h.B)
+	testkeys.Write(t, h.K.Config.ClearancePath, h.B)
+	runCheck(t, h.Run, 7, 2, manifest)
+}
+
+func TestPrimaryPCFamilyOrder(t *testing.T) {
+	f := sample(t)
+	upgradeFixtureV3(t, f)
+	p := &paperFactory{pcHistory: &pcHistory{run: &run{policy: f.K.P, problem: f.P}}}
+	p.meta.ContributingFamilies = []string{"google", "openai"}
+	for _, tc := range []struct{ reviewer, referee, want string }{
+		{"anthropic", "deepseek", "anthropic"},
+		{"anthropic", "anthropic", "anthropic"},
+		{"google", "deepseek", "anthropic"},
+		{"google", "anthropic", "deepseek"},
+		{"", "google", "deepseek"},
+	} {
+		p.problem.ReviewerFamily, p.problem.RefereeFamily = tc.reviewer, tc.referee
+		for _, role := range []int{routerRole, drafterRole, 1, 3} {
+			if _, got := p.actor(role); got != tc.want {
+				t.Fatalf("%+v: role %d got %q", tc, role, got)
+			}
+		}
+	}
+	p.q = &roundReplay{}
+	p.q.reviews[1] = &pcReview{env: paper.PCReviewEnvelope{Family: "anthropic"}}
+	p.problem.RefereeFamily = "anthropic"
+	if _, got := p.actor(2); got != "deepseek" {
+		t.Fatal("C2 did not avoid C1 and both contributors", got)
+	}
+	// Even an eligible preferred reviewer cannot form a one-family PC.
+	p.meta.ContributingFamilies = []string{"google", "openai", "deepseek"}
+	p.problem.ReviewerFamily = "anthropic"
+	if got := p.primaryPCFamily(); got != "" {
+		t.Fatal("single-family PC accepted", got)
+	}
+}
+
 func TestV4PaperSharedGenerationLease(t *testing.T) {
 	f := familyFixture(t, admission.Standard, "google", "")
 	opts := PaperOptions{RunDir: f.Dir, PolicyPath: f.K.Config.PolicyPath}

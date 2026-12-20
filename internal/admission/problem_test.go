@@ -1,11 +1,34 @@
 package admission_test
 
 import (
+	"crypto/ed25519"
 	"testing"
 
 	a "autoresearcher/internal/admission"
 	"autoresearcher/internal/admission/testdata/runfixture"
+	"autoresearcher/internal/novelty/testdata/testkeys"
 )
+
+func TestIntakeRejectsAuxiliaryProver(t *testing.T) {
+	r := runfixture.New(t)
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const model = "google-ai-ultra/gemini-helium"
+	r.K.P.SchemaVersion = 3
+	r.K.P.RedTeamPubs["deepseek"] = pub
+	r.K.P.AuxModelFamilyMap = map[string]string{model: "google"}
+	testkeys.Write(t, r.K.Config.PolicyPath, r.K.P)
+	if _, err := a.ValidateIntake(r.Dir, r.K.Config.PolicyPath); err != nil {
+		t.Fatal("valid scientific model rejected", err)
+	}
+	r.P.ProverModel = model
+	r.WriteProblem(t)
+	if _, err := a.ValidateIntake(r.Dir, r.K.Config.PolicyPath); err == nil {
+		t.Fatal("auxiliary model admitted as prover")
+	}
+}
 
 func TestExplicitChallengeGoal(t *testing.T) {
 	t.Parallel()

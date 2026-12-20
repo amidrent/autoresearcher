@@ -29,11 +29,17 @@ type Report struct {
 	FailedStage  int    `json:"failed_stage,omitzero"`
 }
 
+func (out Report) failed(stage int, err error) (Report, error) {
+	out.FailedStage = stage
+	return out, fmt.Errorf("stage %d: %w", stage, err)
+}
+
 type run struct {
 	root              *os.Root
 	policyPath        string
-	policy            novelty.Policy
-	archival          bool // set only by successful owner-authorized Stage 2 replay
+	policy            novelty.Policy // active root, never replaced by historical evidence
+	archival          bool           // set only by successful owner-authorized Stage 2 replay
+	archivalPolicy    novelty.Policy
 	legacyAttestation string
 	lease             *proof.RunMutation
 	boundAuditHash    string
@@ -72,25 +78,46 @@ func Check(ctx context.Context, opts CheckOptions) (Report, error) {
 			r.lease.Close()
 		}
 	}()
-	checks := []func() error{
-		r.intake,
-		func() error { return r.clearance(ctx, opts.ArchiveManifest) },
-		func() error { return r.scorecard(opts.ThroughStage >= 4) },
-		func() error {
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	if err := r.loadInputs(); err != nil {
+		return out.failed(1, err)
+	}
+	// Historical model names can be checked only after owner membership and
+	// the signed Stage 2 bundle have identified the exact policy for this run.
+	if opts.ArchiveManifest != "" {
+		if err := r.clearance(ctx, opts.ArchiveManifest); err != nil {
+			return out.failed(2, err)
+		}
+	}
+	if err := r.validateIntake(); err != nil {
+		return out.failed(1, err)
+	}
+	if opts.ArchiveManifest == "" && opts.ThroughStage >= 2 {
+		if err := r.clearance(ctx, ""); err != nil {
+			return out.failed(2, err)
+		}
+	}
+	checks := [...]func() error{
+		3: func() error { return r.scorecard(opts.ThroughStage >= 4) },
+		4: func() error {
 			r.lease, err = proof.AcquireRunMutationShared(root.Name())
 			if err != nil {
 				return err
 			}
 			return r.proof()
-		}, r.checkAudit, r.paper, r.referee,
+		},
+		5: r.checkAudit,
+		6: r.paper,
+		7: r.referee,
 	}
-	for i, check := range checks[:opts.ThroughStage] {
+	for stage := 3; stage <= opts.ThroughStage; stage++ {
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		if err := check(); err != nil {
-			out.FailedStage = i + 1
-			return out, fmt.Errorf("stage %d: %w", i+1, err)
+		if err := checks[stage](); err != nil {
+			return out.failed(stage, err)
 		}
 	}
 	out.Status = "PASS"
@@ -108,24 +135,48 @@ func readJSON[T any](root *os.Root, name string) (T, string, error) {
 	return v, digest(raw), nil
 }
 
+// Only evidence checks may consult this policy. Live launch paths always use
+// r.policy, including freshClearance on a previously inspected archive.
+func (r *run) evidencePolicy() novelty.Policy {
+	if r.archival {
+		return r.archivalPolicy
+	}
+	return r.policy
+}
+
 func (r *run) intake() error {
-	p, err := admission.ValidateIntake(r.root.Name(), r.policyPath)
-	if err != nil {
+	if err := r.loadInputs(); err != nil {
 		return err
 	}
+	return r.validateIntake()
+}
+
+func (r *run) loadInputs() error {
 	st, err := os.Lstat(r.policyPath)
 	if err != nil || !regular(st) {
 		return errors.New("unsafe clearance policy")
 	}
-	r.policy, err = novelty.LoadPolicy(r.policyPath)
+	policy, err := admission.LoadExternalPolicy(r.root.Name(), r.policyPath)
 	if err != nil {
 		return err
 	}
-	r.challenge, err = document(r.root, admission.ChallengePath, maxSource)
-	if err != nil || digest(r.challenge) != p.ChallengeSHA256 {
+	p, err := admission.LoadProblem(r.root.Name())
+	if err != nil {
+		return err
+	}
+	challenge, err := document(r.root, admission.ChallengePath, maxSource)
+	if err != nil || digest(challenge) != p.ChallengeSHA256 {
 		return errors.New("challenge changed during intake")
 	}
-	r.problem = p
+	r.policy, r.problem, r.challenge, r.archival = policy, p, challenge, false
+	return nil
+}
+
+func (r *run) validateIntake() error {
+	p, err := admission.ValidateIntakeWithPolicy(r.root.Name(), r.evidencePolicy())
+	if err != nil || !reflect.DeepEqual(p, r.problem) {
+		return errors.New("invalid or changed intake")
+	}
 	return nil
 }
 
@@ -150,9 +201,19 @@ func (r *run) archive(ctx context.Context, path string) error {
 		if err := os.WriteFile(challenge, r.challenge, 0600); err != nil {
 			return err
 		}
+		// RequireClearance takes a path. Use the pinned active owner, not a
+		// second read of a possibly rotated external policy.
+		policy := filepath.Join(dir, "policy.json")
+		raw, err := novelty.Canonical(r.policy)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(policy, raw, 0600); err != nil {
+			return err
+		}
 		p := r.problem
 		auth, err := novelty.RequireClearance(ctx, novelty.Request{
-			Config: novelty.Config{PolicyPath: r.policyPath, Domain: p.DomainProfile, ReplayArchive: true, ArchiveManifest: manifest},
+			Config: novelty.Config{PolicyPath: policy, Domain: p.DomainProfile, ReplayArchive: true, ArchiveManifest: manifest},
 			Path:   challenge, Track: p.Track, Kind: novelty.Lean, TargetDecl: p.TargetDecl, VerifyOnly: true,
 		})
 		if err != nil || !auth.Archive() || auth.Snapshot().Digest() != p.ChallengeSHA256 {
@@ -176,17 +237,24 @@ func (r *run) boundBundle() (novelty.ClearanceBundle, error) {
 }
 
 func (r *run) clearance(ctx context.Context, archive string) error {
+	if archive != "" {
+		if err := r.archive(ctx, archive); err != nil {
+			return err
+		}
+	}
 	b, err := r.boundBundle()
 	if err != nil {
 		return err
 	}
+	var effPolicy novelty.Policy
 	if archive == "" {
 		err = novelty.VerifyClearance(b, r.policy, r.problem.ProverFamily, time.Now())
 	} else {
-		if err = r.archive(ctx, archive); err != nil {
+		effPolicy, err = r.policy.ResolveArchivalPolicy(b)
+		if err != nil {
 			return err
 		}
-		err = novelty.VerifyClearanceArchival(b, r.policy, r.problem.ProverFamily)
+		err = novelty.VerifyClearanceArchival(b, effPolicy, r.problem.ProverFamily)
 	}
 	if err != nil {
 		return err
@@ -194,16 +262,16 @@ func (r *run) clearance(ctx context.Context, archive string) error {
 	if v, err := novelty.Layer1Challenge(b.Manifest, "", r.challenge); err != nil || v.Verdict != novelty.Pass {
 		return errors.New("challenge blocked by local Layer 1")
 	}
-	r.archival = archive != ""
+	r.archival, r.archivalPolicy = archive != "", effPolicy
 	return nil
 }
 
 func (r *run) scorecard(requireAdmission bool) error {
-	evaluate := admission.Evaluate
+	evaluate := admission.EvaluateWithPolicy
 	if r.archival {
-		evaluate = admission.EvaluateArchival
+		evaluate = admission.EvaluateArchivalWithPolicy
 	}
-	card, err := evaluate(r.root.Name(), r.policyPath)
+	card, err := evaluate(r.root.Name(), r.evidencePolicy())
 	if err != nil {
 		return err
 	}

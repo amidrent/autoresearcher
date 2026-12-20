@@ -50,7 +50,7 @@ type RefereeAudit struct {
 }
 
 func (r *run) independentV1(v Review, family string, report []byte) bool {
-	return family != "" && !slices.Contains(r.contributingFamilies(), family) && r.policy.ModelToFamily(v.Model) == family &&
+	return family != "" && !slices.Contains(r.contributingFamilies(), family) && r.evidencePolicy().ModelToFamily(v.Model) == family &&
 		strings.TrimSpace(v.SessionID) != "" && v.SessionID == strings.TrimSpace(v.SessionID) &&
 		v.Bindings == r.bindings && v.ReportSHA256 == digest(report)
 }
@@ -132,7 +132,7 @@ type pcReview struct {
 
 func (r *run) independent(env paper.PCReviewEnvelope, family string, excludeFamilies []string, seenSessions map[string]bool, report, structured []byte) bool {
 	if r.reviewBindingError(env, family, excludeFamilies, seenSessions, report, structured) != nil ||
-		!novelty.VerifyV3(r.policy, novelty.V3PCReview, env, env.Signature) {
+		!novelty.VerifyV3(r.evidencePolicy(), novelty.V3PCReview, env, env.Signature) {
 		return false
 	}
 	seenSessions[env.SessionID] = true
@@ -140,7 +140,7 @@ func (r *run) independent(env paper.PCReviewEnvelope, family string, excludeFami
 }
 
 func (r *run) reviewBindingError(env paper.PCReviewEnvelope, family string, excludeFamilies []string, seenSessions map[string]bool, report, structured []byte) error {
-	if family == "" || env.Family != family || slices.Contains(excludeFamilies, family) || r.policy.ModelToFamily(env.Model) != family {
+	if family == "" || env.Family != family || slices.Contains(excludeFamilies, family) || r.evidencePolicy().ModelToFamily(env.Model) != family {
 		return errors.New("PC family independence violation")
 	}
 	id := strings.TrimSpace(env.SessionID)
