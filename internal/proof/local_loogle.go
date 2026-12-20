@@ -47,7 +47,7 @@ var (
 	gitRevision  = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	ftsWord      = regexp.MustCompile(`[\pL\pN]+`)
 	leanCharLit  = regexp.MustCompile(`^'(?:\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|.)|[^'\\\n])'`)
-	leanModifier = regexp.MustCompile(`^(?:(?:private|protected|noncomputable|scoped|local|unsafe|partial)\s*)+$`)
+	leanModifier = regexp.MustCompile(`^(?:(?:private|protected|noncomputable|public|nonrec|scoped|local|unsafe|partial)\s*)+$`)
 )
 
 // ErrLoogleSyntaxIneligible marks a pattern that parseType cannot interpret as
@@ -294,43 +294,78 @@ func cleanDocstring(text string) string {
 	return s[:cut]
 }
 
-func bracketBalance(line string) int {
-	depth := 0
-	for i := 0; i < len(line); i++ {
-		switch line[i] {
+// scanLeadingAttribute scans one leading `@[...]` attribute token starting at
+// s[start:] and returns the index just past its matching `]`. Bracket tracking
+// stops at that matching `]` and never inspects declaration text after it.
+// It returns end == -1 and the reached bracket depth when the attribute is
+// still open at the end of s.
+func scanLeadingAttribute(s string, start int) (end, depth int) {
+	if !strings.HasPrefix(s[start:], "@[") {
+		return -1, 0
+	}
+	depth = 1
+	for i := start + 2; i < len(s); i++ {
+		switch s[i] {
 		case '[':
 			depth++
 		case ']':
 			depth--
+			if depth == 0 {
+				return i + 1, 0
+			}
 		}
 	}
-	return depth
+	return -1, depth
+}
+
+// stripLeadingAttributesPrefixFrom skips whitespace and fully closed leading
+// `@[...]` attribute tokens starting at pos. If a leading attribute remains
+// open at the end of s it reports open with the reached bracket depth.
+func stripLeadingAttributesPrefixFrom(s string, pos int) (next, depth int, open bool) {
+	for {
+		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+		if !strings.HasPrefix(s[pos:], "@[") {
+			return pos, 0, false
+		}
+		end, d := scanLeadingAttribute(s, pos)
+		if end < 0 {
+			return pos, d, true
+		}
+		pos = end
+	}
+}
+
+func stripLeadingAttributesPrefix(s string) (next, depth int, open bool) {
+	return stripLeadingAttributesPrefixFrom(s, 0)
+}
+
+// closeTrackedAttribute advances an already-open multiline leading attribute
+// over s until its matching closing `]`, stopping at that bracket and never
+// counting brackets in any declaration text after it.
+func closeTrackedAttribute(s string, depth int) (after, remaining int, closed bool) {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i + 1, 0, true
+			}
+		}
+	}
+	return len(s), depth, false
 }
 
 func stripLeadingAttributes(line string) (string, bool) {
 	rest := strings.TrimSpace(line)
-	for strings.HasPrefix(rest, "@[") {
-		depth, end := 0, -1
-		for i := 1; i < len(rest); i++ {
-			switch rest[i] {
-			case '[':
-				depth++
-			case ']':
-				depth--
-				if depth == 0 {
-					end = i
-				}
-			}
-			if end >= 0 {
-				break
-			}
-		}
-		if end < 0 {
-			return "", false
-		}
-		rest = strings.TrimSpace(rest[end+1:])
+	pos, _, open := stripLeadingAttributesPrefix(rest)
+	if open {
+		return "", false
 	}
-	return rest, true
+	return strings.TrimSpace(rest[pos:]), true
 }
 
 func leanModifierOnly(line string) bool {
@@ -364,15 +399,24 @@ func declarationsWithDocs(module string, src []byte) ([]LoogleHit, []string) {
 			pendingDoc = docEvents[i].text
 		}
 		line := strings.TrimSpace(rawLine)
+		offset := 0
 		if attrDepth > 0 {
-			attrDepth = max(0, attrDepth+bracketBalance(line))
-			continue
-		}
-		if strings.HasPrefix(line, "@[") {
-			if balance := bracketBalance(line); balance > 0 {
-				attrDepth = balance
+			after, depth, closed := closeTrackedAttribute(line, attrDepth)
+			if !closed {
+				attrDepth = depth
 				continue
 			}
+			attrDepth = 0
+			pos, depth, open := stripLeadingAttributesPrefixFrom(line, after)
+			if open {
+				attrDepth = depth
+				continue
+			}
+			offset = pos
+			line = line[pos:]
+		} else if _, depth, open := stripLeadingAttributesPrefix(line); open {
+			attrDepth = depth
+			continue
 		}
 		if scope := leanScope.FindStringSubmatch(line); scope != nil {
 			switch scope[1] {
@@ -389,7 +433,7 @@ func declarationsWithDocs(module string, src []byte) ([]LoogleHit, []string) {
 			continue
 		}
 		if match := declHeader.FindStringSubmatch(line); match != nil {
-			sig := readHeader(lines, i, len(match[0]))
+			sig := readHeader(lines, i, offset+len(match[0]))
 			if sig != "" {
 				name, global := strings.CutPrefix(match[1], "_root_.")
 				if !global {
@@ -414,7 +458,42 @@ func declarationsWithDocs(module string, src []byte) ([]LoogleHit, []string) {
 }
 
 func declarations(module string, src []byte) []LoogleHit {
-	out, _ := declarationsWithDocs(module, src)
+	lines := strings.Split(verifier.StripLeanCommentsAndStrings(string(src)), "\n")
+	var scopes []string
+	var out []LoogleHit
+	for i, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if scope := leanScope.FindStringSubmatch(line); scope != nil {
+			switch scope[1] {
+			case "namespace":
+				scopes = append(scopes, scope[2])
+			case "section":
+				scopes = append(scopes, "")
+			case "end":
+				if len(scopes) > 0 {
+					scopes = scopes[:len(scopes)-1]
+				}
+			}
+			continue
+		}
+		match := declHeader.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		sig := readHeader(lines, i, len(match[0]))
+		if sig == "" {
+			continue
+		}
+		name, global := strings.CutPrefix(match[1], "_root_.")
+		if !global {
+			for j := len(scopes) - 1; j >= 0; j-- {
+				if scopes[j] != "" {
+					name = scopes[j] + "." + name
+				}
+			}
+		}
+		out = append(out, LoogleHit{Name: name, Module: module, Signature: sig, Line: i + 1})
+	}
 	return out
 }
 

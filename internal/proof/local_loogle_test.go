@@ -474,24 +474,138 @@ theorem afterLineComment (n : Nat) : n = n := rfl
 	}
 }
 
+func TestDeclarationsWithDocsInlineAttributeBodyBrackets(t *testing.T) {
+	source := `/-- Construct a list. -/
+@[inline] def xs : List Nat := [
+  1, 2]
+theorem unrelated : True := trivial
+`
+	hits, docs := declarationsWithDocs("Mathlib.Test", []byte(source))
+	if len(hits) != 2 || len(docs) != 2 {
+		t.Fatalf("hits=%+v docs=%v", hits, docs)
+	}
+	wantHits := []LoogleHit{
+		{Name: "xs", Module: "Mathlib.Test", Signature: "List Nat", Line: 2},
+		{Name: "unrelated", Module: "Mathlib.Test", Signature: "True", Line: 4},
+	}
+	wantDocs := []string{"Construct a list.", ""}
+	for i := range wantHits {
+		if hits[i] != wantHits[i] || docs[i] != wantDocs[i] {
+			t.Fatalf("hit[%d]=%+v doc=%q, want %+v doc=%q", i, hits[i], docs[i], wantHits[i], wantDocs[i])
+		}
+	}
+	oldHits := declarations("Mathlib.Test", []byte(source))
+	if len(oldHits) != len(wantHits) {
+		t.Fatalf("declarations=%+v, want %+v", oldHits, wantHits)
+	}
+	for i := range wantHits {
+		if oldHits[i] != wantHits[i] {
+			t.Fatalf("declarations[%d]=%+v, want %+v", i, oldHits[i], wantHits[i])
+		}
+	}
+}
+
+func TestDeclarationsWithDocsMultilineAttributeClosingIntoDeclaration(t *testing.T) {
+	source := `/-- Documentation for first. -/
+@[inline,
+  specialize] def first (n : Nat) : Nat := n
+theorem second : True := trivial
+`
+	hits, docs := declarationsWithDocs("Mathlib.Test", []byte(source))
+	if len(hits) != 2 || len(docs) != 2 {
+		t.Fatalf("hits=%+v docs=%v", hits, docs)
+	}
+	wantHits := []LoogleHit{
+		{Name: "first", Module: "Mathlib.Test", Signature: "( n : Nat ) → Nat", Line: 3},
+		{Name: "second", Module: "Mathlib.Test", Signature: "True", Line: 4},
+	}
+	wantDocs := []string{"Documentation for first.", ""}
+	for i := range wantHits {
+		if hits[i] != wantHits[i] || docs[i] != wantDocs[i] {
+			t.Fatalf("hit[%d]=%+v doc=%q, want %+v doc=%q", i, hits[i], docs[i], wantHits[i], wantDocs[i])
+		}
+	}
+}
+
+func TestDeclarationsWithDocsBridgesStandaloneModifiers(t *testing.T) {
+	for _, line := range []string{"public", "nonrec", "public nonrec", "@[simp] public", "@[simp] nonrec"} {
+		if !leanBridgeLine(line) {
+			t.Fatalf("standalone modifier %q did not bridge", line)
+		}
+	}
+	source := `/-- Public theorem docs -/
+@[simp]
+public
+theorem publicTheorem (n : Nat) : n = n := rfl
+
+/-- Nonrec definition docs -/
+nonrec
+def nonrecDef (n : Nat) : Nat := n
+
+/-- Combined modifier docs -/
+@[simp] nonrec
+def combinedDef (n : Nat) : Nat := n
+`
+	hits, docs := declarationsWithDocs("Mathlib.Test", []byte(source))
+	want := map[string]string{
+		"publicTheorem": "Public theorem docs",
+		"nonrecDef":     "Nonrec definition docs",
+		"combinedDef":   "Combined modifier docs",
+	}
+	if len(hits) != len(want) || len(docs) != len(hits) {
+		t.Fatalf("hits=%+v docs=%v", hits, docs)
+	}
+	got := map[string]string{}
+	for i, hit := range hits {
+		got[hit.Name] = docs[i]
+	}
+	for name, doc := range want {
+		if got[name] != doc {
+			t.Fatalf("docstring %q = %q, want %q (all=%v)", name, got[name], doc, got)
+		}
+	}
+}
+
 func TestDeclarationsWithDocsClearsOnUnrelatedCommand(t *testing.T) {
 	source := `/-- Doc before namespace -/
 namespace N
+theorem undocumentedNamespace (n : Nat) : n = n := rfl
 /-- Doc before end -/
 end N
-/-- Doc before open -/
-open Nat
+theorem undocumentedAfterEnd (n : Nat) : n = n := rfl
+/-- Doc before section -/
+section
+theorem undocumentedSection (n : Nat) : n = n := rfl
+end
 /-- Doc before variable -/
 variable (n : Nat)
+theorem undocumentedVariable (n : Nat) : n = n := rfl
+/-- Doc before open -/
+open Nat
+theorem undocumentedOpen (n : Nat) : n = n := rfl
 /-- Doc for theorem after clear -/
 theorem afterClear (n : Nat) : n = n := rfl
 `
 	hits, docs := declarationsWithDocs("Mathlib.Test", []byte(source))
-	if len(hits) != 1 || len(docs) != 1 {
+	want := map[string]string{
+		"N.undocumentedNamespace": "",
+		"undocumentedAfterEnd":    "",
+		"undocumentedSection":     "",
+		"undocumentedVariable":    "",
+		"undocumentedOpen":        "",
+		"afterClear":              "Doc for theorem after clear",
+	}
+	if len(hits) != len(want) || len(docs) != len(hits) {
 		t.Fatalf("hits=%+v docs=%v", hits, docs)
 	}
-	if hits[0].Name != "afterClear" || docs[0] != "Doc for theorem after clear" {
-		t.Fatalf("unexpected extraction: hits=%+v docs=%v", hits, docs)
+	got := map[string]string{}
+	for i, hit := range hits {
+		got[hit.Name] = docs[i]
+	}
+	for name, doc := range want {
+		if got[name] != doc {
+			t.Fatalf("docstring %q = %q, want %q (all=%v)", name, got[name], doc, got)
+		}
 	}
 }
 
@@ -506,6 +620,35 @@ func TestDeclarationsWithDocsTruncatesUTF8Safely(t *testing.T) {
 	}
 	if !strings.HasPrefix(docs[0], "U界") || strings.Contains(docs[0], "\uFFFD") {
 		t.Fatalf("unexpected truncated docstring %q", docs[0])
+	}
+}
+
+func TestSortCanonicalDeclarationsKeepsDocstringsPaired(t *testing.T) {
+	hits := []LoogleHit{
+		{Name: "delta", Module: "M.B", Signature: "D", Line: 9},
+		{Name: "beta", Module: "M.A", Signature: "B", Line: 20},
+		{Name: "alpha", Module: "M.A", Signature: "A", Line: 5},
+		{Name: "gamma", Module: "M.A", Signature: "G", Line: 7},
+	}
+	docs := []string{"doc-delta", "doc-beta", "doc-alpha", "doc-gamma"}
+	want := []LoogleHit{
+		{Name: "alpha", Module: "M.A", Signature: "A", Line: 5},
+		{Name: "gamma", Module: "M.A", Signature: "G", Line: 7},
+		{Name: "beta", Module: "M.A", Signature: "B", Line: 20},
+		{Name: "delta", Module: "M.B", Signature: "D", Line: 9},
+	}
+	firstBefore := hits[0].Name
+	sortCanonicalDeclarations(hits, docs)
+	if hits[0].Name == firstBefore {
+		t.Fatalf("expected non-identity sorting permutation, got %+v", hits)
+	}
+	for i := range want {
+		if hits[i] != want[i] {
+			t.Fatalf("hit[%d]=%+v, want %+v", i, hits[i], want[i])
+		}
+		if docs[i] != "doc-"+want[i].Name {
+			t.Fatalf("doc[%d]=%q paired with %+v, want %q", i, docs[i], hits[i], "doc-"+want[i].Name)
+		}
 	}
 }
 
