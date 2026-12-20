@@ -735,7 +735,7 @@ func runSemanticBuildDomain(ctx context.Context, rt ToolRuntime, out *os.File, m
 		"--setenv", "PYTHONPATH", "/opt/venv-site", "--setenv", "OPENBLAS_NUM_THREADS", "1",
 		"--setenv", "OMP_NUM_THREADS", "1", "--setenv", "MKL_NUM_THREADS", "1",
 		"--setenv", "TOKENIZERS_PARALLELISM", "false", "--chdir", "/opt", "--",
-		"/usr/bin/prlimit", "--cpu=3600:3600", "--as=4294967296:4294967296", "--",
+		"/usr/bin/prlimit", "--cpu=7200:7200", "--as=4294967296:4294967296", "--",
 		"/usr/bin/python3", "-B", "-s", "/opt/semantic_mathlib.py", "build", "/opt/index.sqlite", "/opt/model")
 	return runDomain(ctx, &binds, args, input)
 }

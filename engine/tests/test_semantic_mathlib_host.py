@@ -104,7 +104,18 @@ def site_packages_dir() -> str:
     return str(Path(ort.__file__).resolve().parent.parent)
 
 
-def run_bwrap(work: Path, script_args: list[str], payload: dict) -> subprocess.CompletedProcess:
+def run_bwrap(
+    work: Path,
+    script_args: list[str],
+    payload: dict,
+    *,
+    script: str = "/opt/work/semantic_mathlib.py",
+    model_source: Path | None = None,
+    hide_shm: bool = False,
+    cpu: int = 10,
+    address_space: int = 2147483648,
+    timeout: int = 90,
+) -> subprocess.CompletedProcess:
     cmd = [
         "/usr/bin/bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent",
         "--unshare-ipc", "--unshare-uts", "--new-session", "--tmpfs", "/",
@@ -113,9 +124,26 @@ def run_bwrap(work: Path, script_args: list[str], payload: dict) -> subprocess.C
     for path in ("/bin", "/lib", "/lib64"):
         target = os.readlink(path)
         cmd += ["--symlink", target, path]
+    cmd += ["--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache", "--proc", "/proc"]
+    if hide_shm:
+        cmd += [
+            "--tmpfs", "/dev",
+            "--dev-bind", "/dev/null", "/dev/null",
+            "--dev-bind", "/dev/zero", "/dev/zero",
+            "--dev-bind", "/dev/urandom", "/dev/urandom",
+            "--dev-bind", "/dev/random", "/dev/random",
+            "--dev-bind", "/dev/full", "/dev/full",
+            "--symlink", "/proc/self/fd", "/dev/fd",
+            "--symlink", "/proc/self/fd/0", "/dev/stdin",
+            "--symlink", "/proc/self/fd/1", "/dev/stdout",
+            "--symlink", "/proc/self/fd/2", "/dev/stderr",
+        ]
+    else:
+        cmd += ["--dev", "/dev"]
+    cmd += ["--tmpfs", "/tmp"]
+    if model_source is not None:
+        cmd += ["--ro-bind", str(model_source), "/opt/model"]
     cmd += [
-        "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
-        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
         "--clearenv", "--setenv", "LANG", "C.UTF-8", "--setenv", "HOME", "/tmp",
         "--setenv", "PATH", "/usr/bin:/bin",
         "--ro-bind", site_packages_dir(), "/opt/site",
@@ -124,12 +152,12 @@ def run_bwrap(work: Path, script_args: list[str], payload: dict) -> subprocess.C
         "--setenv", "OPENBLAS_NUM_THREADS", "1", "--setenv", "OMP_NUM_THREADS", "1",
         "--setenv", "MKL_NUM_THREADS", "1", "--setenv", "TOKENIZERS_PARALLELISM", "false",
         "--chdir", "/opt", "--",
-        "/usr/bin/prlimit", "--cpu=10:10", "--as=2147483648:2147483648", "--",
-        "/usr/bin/python3", "-B", "-s", "/opt/work/semantic_mathlib.py", *script_args,
+        "/usr/bin/prlimit", f"--cpu={cpu}:{cpu}", f"--as={address_space}:{address_space}", "--",
+        "/usr/bin/python3", "-B", "-s", script, *script_args,
     ]
     return subprocess.run(
         cmd, input=sm.canonical_json(payload), stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, timeout=90, check=False,
+        stderr=subprocess.PIPE, timeout=timeout, check=False,
     )
 
 
@@ -235,3 +263,108 @@ def test_real_embedder_pinned_mode_rejects_missing_dims(tmp_path: Path) -> None:
             pass
         else:
             raise AssertionError("non-finite embedding accepted")
+
+
+def _pinned_model_dir() -> Path | None:
+    candidates: list[Path] = []
+    configured = os.environ.get("AR_SEMANTIC_MODEL_DIR")
+    if configured:
+        candidates.append(Path(configured))
+    candidates.extend([
+        Path("/tmp/bge_model"),
+        Path("/tmp/bge_work/model"),
+        Path.home() / ".local/state/autoresearcher/trust/mathlib-index/models" / sm.PINNED_EMBED_MODEL_SHA256,
+    ])
+    for candidate in candidates:
+        ok = True
+        for entry in sm.PINNED_EMBED_MODEL["files"]:
+            path = candidate / entry["name"]
+            try:
+                if not path.is_file() or path.stat().st_size != entry["size"]:
+                    ok = False
+                    break
+                if hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
+                    ok = False
+                    break
+            except OSError:
+                ok = False
+                break
+        if ok:
+            return candidate
+    return None
+
+
+def test_real_pinned_model_parallel_matches_serial_without_dev_shm(tmp_path: Path) -> None:
+    model_dir = _pinned_model_dir()
+    assert model_dir is not None, "pinned embedding model is not provisioned"
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    shutil.copyfile(REPO_ROOT / "engine/v6/semantic_mathlib.py", work / "semantic_mathlib.py")
+    declarations = []
+    for i in range(256):
+        module = f"Mathlib.Perf.M{i % 23}.S{i % 7}"
+        if i % 8 == 0:
+            signature = (
+                "(A : Matrix (Fin 8) (Fin 8) ℝ) → "
+                + " → ".join(f"(h{j} : P{j} α{j} β{j})" for j in range(18))
+                + " → ℝ"
+            )
+        else:
+            signature = "(x : Nat) → Nat" + " " + " ".join(f"(h{j} : P{j})" for j in range(i % 11))
+        declarations.append({
+            "name": f"Perf.decl_{255 - i:03d}",
+            "module": module,
+            "signature": signature,
+            "line": 1 + ((i * 37) % 997),
+        })
+    declarations = list(reversed(declarations))
+    payload = {
+        "schema_version": sm.SEMANTIC_SCHEMA,
+        "manifest_sha256": "a" * 64,
+        "mathlib_rev": "b" * 40,
+        "prelude_sha256": "c" * 64,
+        "declarations_sha256": sm.canonical_declarations_sha256(declarations),
+        "embed_model_id": sm.EMBED_MODEL_ID,
+        "embed_model_rev": sm.EMBED_MODEL_REV,
+        "embed_model_sha256": "d" * 64,
+        "dims": sm.EMBED_MODEL_DIMS,
+        "quantization": sm.EMBED_MODEL_QUANTIZATION,
+        "declarations": declarations,
+    }
+    driver = work / "parallel_driver.py"
+    driver.write_text(
+        "import json, os, sys\n"
+        "import semantic_mathlib as sm\n"
+        "if os.path.exists('/dev/shm'):\n"
+        "    raise SystemExit('unexpected /dev/shm inside sandbox')\n"
+        "payload = json.loads(sys.stdin.buffer.read().decode('utf-8'))\n"
+        "one = sm.build_index_from_model(payload, '/opt/work/index-w1.sqlite', '/opt/model', workers=1)\n"
+        "four = sm.build_index_from_model(payload, '/opt/work/index-w4.sqlite', '/opt/model', workers=4)\n"
+        "sys.stdout.buffer.write(sm.canonical_json({'workers_1': one, 'workers_4': four}) + b'\\n')\n",
+        encoding="utf-8",
+    )
+    result = run_bwrap(
+        work, [], payload, script="/opt/work/parallel_driver.py", model_source=model_dir,
+        hide_shm=True, cpu=300, address_space=4294967296, timeout=300,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    summaries = json.loads(result.stdout)
+    serial, parallel = summaries["workers_1"], summaries["workers_4"]
+    assert serial["row_count"] == len(declarations) == 256
+    assert parallel["row_count"] == len(declarations)
+    assert len(serial["vectors_sha256"]) == 64
+    assert serial["vectors_sha256"] == parallel["vectors_sha256"]
+    for name in ("index-w1.sqlite", "index-w4.sqlite"):
+        db_path = work / name
+        assert db_path.is_file()
+        assert not (work / (name + "-wal")).exists()
+        assert not (work / (name + "-journal")).exists()
+        connection = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
+        try:
+            assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert connection.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == len(declarations)
+            assert connection.execute("SELECT COUNT(*) FROM declarations").fetchone()[0] == len(declarations)
+            assert connection.execute("SELECT vectors_sha256 FROM metadata").fetchone()[0] == serial["vectors_sha256"]
+        finally:
+            connection.close()
+

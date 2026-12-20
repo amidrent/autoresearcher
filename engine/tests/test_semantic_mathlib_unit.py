@@ -147,6 +147,93 @@ class SemanticMathlibUnitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sm._quantize_many(bad)
 
+    def test_document_text_preserves_declaration_name_and_module_prefix(self):
+        self.assertEqual(
+            sm.document_text("List.map", "Mathlib.Data.List.Basic", "(f : α → β) → List α → List β"),
+            "List.map Mathlib Data List Basic (f : α → β) → List α → List β",
+        )
+        self.assertEqual(sm.BUILD_BATCH_SIZE, 16)
+
+    def test_length_bucketed_batches_preserve_canonical_order_and_digest(self):
+        declarations = []
+        for i in range(48):
+            signature = "(x : Nat) → Nat" + (" " + " ".join(f"(h{j} : P{j})" for j in range(i % 13)))
+            declarations.append({
+                "name": f"Perf.decl_{47 - i:02d}",
+                "module": f"Mathlib.Perf.M{i % 11}.S{i % 5}",
+                "signature": signature + " " * (i % 4),
+                "line": 100 + ((i * 17) % 43),
+            })
+        declarations = list(reversed(declarations))
+        canonical = sorted(declarations, key=lambda d: (d["module"], d["line"], d["name"], d["signature"]))
+        payload = {
+            "schema_version": sm.SEMANTIC_SCHEMA,
+            "manifest_sha256": "a" * 64,
+            "mathlib_rev": "b" * 40,
+            "prelude_sha256": "c" * 64,
+            "declarations_sha256": sm.canonical_declarations_sha256(declarations),
+            "embed_model_id": sm.EMBED_MODEL_ID,
+            "embed_model_rev": sm.EMBED_MODEL_REV,
+            "embed_model_sha256": "d" * 64,
+            "dims": 4,
+            "quantization": sm.EMBED_MODEL_QUANTIZATION,
+            "declarations": declarations,
+        }
+        expected_vectors = {}
+        for d in canonical:
+            text = sm.document_text(d["name"], d["module"], d["signature"])
+            expected_vectors[(d["module"], d["line"], d["name"], d["signature"])] = (
+                sm.quantize_unit_vector(fake_embed([text])[0])
+            )
+        expected_sha = sm.vectors_sha256([
+            (d, expected_vectors[(d["module"], d["line"], d["name"], d["signature"])]) for d in canonical
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            db1 = os.path.join(tmp, "a.sqlite")
+            db2 = os.path.join(tmp, "b.sqlite")
+            first = sm.build_index(payload, db1, fake_embed)
+            second = sm.build_index(payload, db2, fake_embed)
+            self.assertEqual(first, second)
+            self.assertEqual(first["row_count"], len(canonical))
+            self.assertEqual(first["vectors_sha256"], expected_sha)
+            self.assertEqual(second["vectors_sha256"], expected_sha)
+            for db in (db1, db2):
+                connection = sqlite3.connect(db)
+                try:
+                    entries = connection.execute(
+                        "SELECT name,module,signature,line,vector FROM entries ORDER BY rowid"
+                    ).fetchall()
+                    self.assertEqual(len(entries), len(canonical))
+                    declarations_rows = connection.execute(
+                        "SELECT name,module,signature,line FROM declarations ORDER BY rowid"
+                    ).fetchall()
+                    self.assertEqual(len(declarations_rows), len(canonical))
+                    for offset, (d, row, fts_row) in enumerate(zip(canonical, entries, declarations_rows)):
+                        expected_row = (d["name"], d["module"], d["signature"], d["line"])
+                        self.assertEqual(row[:4], expected_row, offset)
+                        self.assertEqual(bytes(row[4]), expected_vectors[
+                            (d["module"], d["line"], d["name"], d["signature"])
+                        ])
+                        self.assertEqual(fts_row, expected_row, offset)
+                finally:
+                    connection.close()
+
+    def test_default_build_worker_resolution(self):
+        self.assertEqual(sm._resolve_build_workers(15, None), 1)
+        with mock.patch.object(sm.os, "cpu_count", return_value=8):
+            self.assertEqual(sm._resolve_build_workers(16, None), 4)
+            self.assertEqual(sm._resolve_build_workers(100, None), 4)
+        with mock.patch.object(sm.os, "cpu_count", return_value=2):
+            self.assertEqual(sm._resolve_build_workers(100, None), 1)
+        with mock.patch.object(sm.os, "cpu_count", return_value=64):
+            self.assertEqual(sm._resolve_build_workers(16, None), 4)
+        self.assertEqual(sm._resolve_build_workers(16, 1), 1)
+        self.assertEqual(sm._resolve_build_workers(16, 4), 4)
+        self.assertEqual(sm._resolve_build_workers(2, 4), 2)
+        for bad in (0, -1, True, 65, "4"):
+            with self.assertRaises(ValueError):
+                sm._resolve_build_workers(16, bad)
+
     def test_build_and_query_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = os.path.join(tmp, "index.sqlite")

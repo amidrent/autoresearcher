@@ -14,7 +14,10 @@ import hashlib
 import json
 import math
 import os
+import selectors
+import signal
 import sqlite3
+import struct
 import sys
 from typing import Any, Callable, Iterable
 
@@ -37,6 +40,10 @@ PINNED_EMBED_MODEL = {
 PINNED_EMBED_MODEL_SHA256 = "f0d8f6eeb64205f9a9172d817e85e86239838408047ea640a8650bf52e0fbb73"
 MAX_INPUT_BYTES = 512 << 20
 MAX_QUERY_BYTES = 1024
+MAX_EMBED_DIMS = 4096
+BUILD_BATCH_SIZE = 16
+_MAX_BUILD_FRAME_BYTES = BUILD_BATCH_SIZE * MAX_EMBED_DIMS
+_FRAME_HEADER = struct.Struct(">II")
 
 
 def canonical_json(value: Any) -> bytes:
@@ -109,7 +116,7 @@ def vectors_sha256(entries: Iterable[tuple[dict[str, Any], bytes]]) -> str:
 
 
 def document_text(name: str, module: str, signature: str) -> str:
-    return f"{name} {signature} {module.replace('.', ' ')}"
+    return f"{name} {module.replace('.', ' ')} {signature}"
 
 
 def load_embedder(model_dir: str) -> Callable[[list[str]], list[list[float]]]:
@@ -125,8 +132,7 @@ def load_embedder(model_dir: str) -> Callable[[list[str]], list[list[float]]]:
         if not os.path.isfile(path):
             raise ValueError("missing embedding model file")
     tokenizer = Tokenizer.from_file(tokenizer_path)
-    if tokenizer.truncation is None:
-        tokenizer.enable_truncation(max_length=512)
+    tokenizer.enable_truncation(max_length=96)
     pad_id = tokenizer.token_to_id("[PAD]")
     if pad_id is None:
         pad_id = 0
@@ -135,6 +141,7 @@ def load_embedder(model_dir: str) -> Callable[[list[str]], list[list[float]]]:
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     options.log_severity_level = 3
     session = ort.InferenceSession(model_path, sess_options=options, providers=["CPUExecutionProvider"])
     input_names = [i.name for i in session.get_inputs()]
@@ -202,7 +209,270 @@ def _quantize_many(vectors: list[list[float]]) -> list[bytes]:
     return [rounded[i].tobytes() for i in range(rounded.shape[0])]
 
 
-def build_index(payload: dict[str, Any], db_path: str, embed_fn: Callable[[list[str]], list[list[float]]]) -> dict[str, Any]:
+def _build_batches(texts: list[str]) -> list[list[tuple[int, str]]]:
+    length_order = sorted(range(len(texts)), key=lambda i: (len(texts[i]), i))
+    return [
+        [(i, texts[i]) for i in length_order[start:start + BUILD_BATCH_SIZE]]
+        for start in range(0, len(length_order), BUILD_BATCH_SIZE)
+    ]
+
+
+def _resolve_build_workers(batch_count: int, workers: int | None) -> int:
+    if workers is None:
+        if batch_count < 16:
+            return 1
+        return min(4, max(1, (os.cpu_count() or 1) // 2))
+    if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1 or workers > 64:
+        raise ValueError("invalid worker count")
+    if batch_count > 0 and workers > batch_count:
+        return batch_count
+    return workers
+
+
+def _waitpid_no_intr(pid: int) -> int:
+    while True:
+        try:
+            return os.waitpid(pid, 0)[1]
+        except InterruptedError:
+            continue
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise OSError("short pipe write")
+        view = view[written:]
+
+
+def _embed_batches_sequential(
+    batches: list[list[tuple[int, str]]],
+    embed_fn: Callable[[list[str]], list[list[float]]],
+) -> list[bytes]:
+    if not batches:
+        return []
+    max_idx = max(index for batch in batches for index, _ in batch)
+    vectors: list[bytes | None] = [None] * (max_idx + 1)
+    for batch in batches:
+        embedded = embed_fn([text for _, text in batch])
+        if len(embedded) != len(batch):
+            raise ValueError("embedding count mismatch")
+        quantized = _quantize_many(embedded)
+        for (orig_idx, _), vec in zip(batch, quantized):
+            if vectors[orig_idx] is not None:
+                raise ValueError("duplicate embedding batch index")
+            vectors[orig_idx] = bytes(vec)
+    if any(vec is None for vec in vectors):
+        raise ValueError("incomplete embedding batches")
+    return [bytes(vec) for vec in vectors if vec is not None]
+
+
+def _embed_batches_parallel(
+    model_dir: str,
+    batches: list[list[tuple[int, str]]],
+    workers: int,
+) -> list[bytes]:
+    """Embed fixed length-sorted batches using fork+pipe only (no /dev/shm)."""
+    if not isinstance(model_dir, str) or not model_dir:
+        raise ValueError("invalid model directory")
+    if not batches:
+        return []
+    if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
+        raise ValueError("invalid worker count")
+    max_idx = -1
+    for batch in batches:
+        if not isinstance(batch, list) or not batch:
+            raise ValueError("empty embedding batch")
+        for item in batch:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise ValueError("invalid embedding batch item")
+            orig_idx, text = item
+            if (not isinstance(orig_idx, int) or isinstance(orig_idx, bool) or orig_idx < 0 or
+                    not isinstance(text, str)):
+                raise ValueError("invalid embedding batch item")
+            if orig_idx > max_idx:
+                max_idx = orig_idx
+    worker_count = min(workers, len(batches))
+    r_fds: list[int] = []
+    w_fds: list[int] = []
+    pids: list[int] = []
+    reaped: set[int] = set()
+    closed_r: set[int] = set()
+    try:
+        for _ in range(worker_count):
+            read_fd, write_fd = os.pipe()
+            r_fds.append(read_fd)
+            w_fds.append(write_fd)
+        for worker in range(worker_count):
+            pid = os.fork()
+            if pid == 0:
+                exit_code = 0
+                try:
+                    for fd in r_fds:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    for index, fd in enumerate(w_fds):
+                        if index != worker:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                    embedder = load_embedder(model_dir)
+                    for batch_idx in range(worker, len(batches), worker_count):
+                        batch = batches[batch_idx]
+                        embedded = embedder([text for _, text in batch])
+                        if len(embedded) != len(batch):
+                            raise ValueError("embedding count mismatch")
+                        quantized = _quantize_many(embedded)
+                        if len(quantized) != len(batch):
+                            raise ValueError("embedding count mismatch")
+                        dims = len(quantized[0])
+                        if dims <= 0 or any(len(vec) != dims for vec in quantized):
+                            raise ValueError("invalid embedding dimension mismatch")
+                        flat = b"".join(bytes(vec) for vec in quantized)
+                        if len(flat) > _MAX_BUILD_FRAME_BYTES:
+                            raise ValueError("invalid embedding byte length")
+                        _write_all(w_fds[worker], _FRAME_HEADER.pack(batch_idx, len(flat)) + flat)
+                except BaseException as exc:
+                    exit_code = 1
+                    try:
+                        os.write(2, f"semantic_mathlib worker {worker}: {type(exc).__name__}\n".encode())
+                    except OSError:
+                        pass
+                finally:
+                    try:
+                        os.close(w_fds[worker])
+                    except OSError:
+                        pass
+                os._exit(exit_code)
+            pids.append(pid)
+        for fd in w_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        w_fds.clear()
+        results: dict[int, bytes] = {}
+        selector = selectors.DefaultSelector()
+        buffers = {fd: bytearray() for fd in r_fds}
+        failure: BaseException | None = None
+        try:
+            for fd in r_fds:
+                selector.register(fd, selectors.EVENT_READ, fd)
+            while len(closed_r) < len(r_fds) and failure is None:
+                events = selector.select()
+                for key, _ in events:
+                    fd = key.fd
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except InterruptedError:
+                        continue
+                    except OSError as exc:
+                        failure = exc
+                        break
+                    if not chunk:
+                        selector.unregister(fd)
+                        os.close(fd)
+                        closed_r.add(fd)
+                        if buffers[fd]:
+                            failure = ValueError("truncated embedding worker frame")
+                            break
+                        continue
+                    buf = buffers[fd]
+                    buf.extend(chunk)
+                    while len(buf) >= _FRAME_HEADER.size:
+                        batch_idx, byte_len = _FRAME_HEADER.unpack_from(buf, 0)
+                        if (batch_idx >= len(batches) or byte_len == 0 or
+                                byte_len > _MAX_BUILD_FRAME_BYTES):
+                            failure = ValueError("invalid embedding worker frame")
+                            break
+                        total = _FRAME_HEADER.size + byte_len
+                        if len(buf) < total:
+                            break
+                        if byte_len % len(batches[batch_idx]) != 0:
+                            failure = ValueError("invalid embedding worker byte length")
+                            break
+                        if batch_idx in results:
+                            failure = ValueError("duplicate embedding worker batch")
+                            break
+                        payload = bytes(buf[_FRAME_HEADER.size:total])
+                        del buf[:total]
+                        results[batch_idx] = payload
+                    if failure is not None:
+                        break
+        finally:
+            selector.close()
+            for fd in r_fds:
+                if fd not in closed_r:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    closed_r.add(fd)
+        if failure is not None:
+            raise failure
+        for pid in pids:
+            status = _waitpid_no_intr(pid)
+            reaped.add(pid)
+            if failure is None and (not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0):
+                failure = ValueError("embedding worker failed")
+        if failure is not None:
+            raise failure
+        if set(results) != set(range(len(batches))):
+            raise ValueError("incomplete embedding worker batches")
+        dims: int | None = None
+        vectors: list[bytes | None] = [None] * (max_idx + 1)
+        for batch_idx, flat in results.items():
+            batch = batches[batch_idx]
+            nvec = len(batch)
+            if len(flat) % nvec != 0:
+                raise ValueError("invalid embedding worker byte length")
+            batch_dims = len(flat) // nvec
+            if batch_dims <= 0 or (dims is not None and batch_dims != dims):
+                raise ValueError("invalid embedding dimension mismatch")
+            dims = batch_dims
+            for offset, (orig_idx, _) in enumerate(batch):
+                if vectors[orig_idx] is not None:
+                    raise ValueError("duplicate embedding batch index")
+                start = offset * batch_dims
+                vectors[orig_idx] = flat[start:start + batch_dims]
+        if any(vec is None for vec in vectors):
+            raise ValueError("incomplete embedding batches")
+        return [bytes(vec) for vec in vectors if vec is not None]
+    finally:
+        for fd in r_fds:
+            if fd not in closed_r:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                closed_r.add(fd)
+        for fd in w_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        remaining = [pid for pid in pids if pid not in reaped]
+        for pid in remaining:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for pid in remaining:
+            try:
+                _waitpid_no_intr(pid)
+            except ChildProcessError:
+                pass
+            reaped.add(pid)
+
+
+def _prepare_build(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], list[list[tuple[int, str]]], int]:
     required = {
         "schema_version", "manifest_sha256", "mathlib_rev", "prelude_sha256", "declarations_sha256",
         "embed_model_id", "embed_model_rev", "embed_model_sha256", "dims", "quantization", "declarations",
@@ -215,21 +485,26 @@ def build_index(payload: dict[str, Any], db_path: str, embed_fn: Callable[[list[
     if canonical_declarations_sha256(declarations) != payload["declarations_sha256"]:
         raise ValueError("declarations digest mismatch")
     dims = payload["dims"]
-    if not isinstance(dims, int) or isinstance(dims, bool) or dims < 1 or dims > 4096:
+    if not isinstance(dims, int) or isinstance(dims, bool) or dims < 1 or dims > MAX_EMBED_DIMS:
         raise ValueError("invalid embedding dimensions")
     ordered = sorted(declarations, key=lambda d: (d["module"], d["line"], d["name"], d["signature"]))
     texts = [document_text(d["name"], d["module"], d["signature"]) for d in ordered]
-    vectors: list[bytes] = []
-    batch = 32
-    for start in range(0, len(texts), batch):
-        embedded = embed_fn(texts[start:start + batch])
-        if len(embedded) != len(texts[start:start + batch]):
-            raise ValueError("embedding count mismatch")
-        quantized = _quantize_many(embedded)
-        for vec in quantized:
-            if len(vec) != dims:
-                raise ValueError("embedding dimension mismatch")
-        vectors.extend(quantized)
+    return ordered, _build_batches(texts), dims
+
+
+def _write_index(
+    payload: dict[str, Any],
+    db_path: str,
+    ordered: list[dict[str, Any]],
+    dims: int,
+    vectors: list[bytes],
+) -> dict[str, Any]:
+    if len(vectors) != len(ordered):
+        raise ValueError("embedding count mismatch")
+    for vec in vectors:
+        if not isinstance(vec, (bytes, bytearray)) or len(vec) != dims:
+            raise ValueError("embedding dimension mismatch")
+    vectors = [bytes(vec) for vec in vectors]
     connection = sqlite3.connect(db_path)
     try:
         connection.execute("PRAGMA journal_mode=OFF")
@@ -267,12 +542,33 @@ def build_index(payload: dict[str, Any], db_path: str, embed_fn: Callable[[list[
         )
         connection.executemany(
             "INSERT INTO declarations VALUES(?,?,?,?,'alltypes')",
-            [(d["name"], d["module"], d["signature"], d["line"]) for d in declarations],
+            [(d["name"], d["module"], d["signature"], d["line"]) for d in ordered],
         )
         connection.commit()
     finally:
         connection.close()
     return {"row_count": len(ordered), "vectors_sha256": vec_sha}
+
+
+def build_index(payload: dict[str, Any], db_path: str, embed_fn: Callable[[list[str]], list[list[float]]]) -> dict[str, Any]:
+    ordered, batches, dims = _prepare_build(payload)
+    vectors = _embed_batches_sequential(batches, embed_fn)
+    return _write_index(payload, db_path, ordered, dims, vectors)
+
+
+def build_index_from_model(
+    payload: dict[str, Any],
+    db_path: str,
+    model_dir: str,
+    workers: int | None = None,
+) -> dict[str, Any]:
+    ordered, batches, dims = _prepare_build(payload)
+    worker_count = _resolve_build_workers(len(batches), workers)
+    if worker_count > 1:
+        vectors = _embed_batches_parallel(model_dir, batches, worker_count)
+    else:
+        vectors = _embed_batches_sequential(batches, load_embedder(model_dir))
+    return _write_index(payload, db_path, ordered, dims, vectors)
 
 
 EXPECTED_METADATA_FIELDS = (
@@ -397,12 +693,20 @@ def run_cli(argv: list[str]) -> int:
     if len(argv) not in (4, 5) or argv[1] not in ("build", "query"):
         raise ValueError("usage: semantic_mathlib.py build|query <db> <model_dir>")
     mode, db_path, model_dir = argv[1], argv[2], argv[3]
+    workers: int | None = None
+    if len(argv) == 5:
+        if mode != "build":
+            raise ValueError("usage: semantic_mathlib.py build|query <db> <model_dir>")
+        try:
+            workers = int(argv[4])
+        except ValueError:
+            raise ValueError("invalid worker count") from None
     payload = _read_stdin_json()
-    embedder = load_embedder(model_dir)
     if mode == "build":
-        summary = build_index(payload, db_path, embedder)
+        summary = build_index_from_model(payload, db_path, model_dir, workers=workers)
         sys.stdout.buffer.write(canonical_json(summary) + b"\n")
         return 0
+    embedder = load_embedder(model_dir)
     hits = query_index(payload["query"], db_path, embedder, payload["expected"], payload["limit"])
     sys.stdout.buffer.write(canonical_json(hits) + b"\n")
     return 0
