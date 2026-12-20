@@ -2,7 +2,9 @@
 
 import hashlib
 import itertools
+import json
 from fractions import Fraction
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -103,6 +105,209 @@ def test_correct_sha_does_not_authorize_a_different_formula(bad):
         out = solver.falsify({**check, **bad})
     assert out["verdict"] == "inconclusive_translation_mismatch"
     assert not out["witness_replayed"]
+
+
+def _wire_goldens():
+    # Both test suites consume one frozen table, never the other parser's output.
+    source = Path(__file__).resolve().parents[2] / "internal/proof/falsifier_test.go"
+    block = (
+        source.read_text(encoding="utf-8").split("const wireGoldens = `\n", 1)[1].split("\n`", 1)[0]
+    )
+    rows = [line.split("\t") for line in block.splitlines()]
+    assert len(rows) == 17
+    return [pytest.param(*row, id=row[0]) for row in rows]
+
+
+@pytest.mark.parametrize("name,statement,sha,wire", _wire_goldens())
+def test_wire_goldens(name, statement, sha, wire):
+    ir = lean.translate_lean_statement(statement)
+    assert json.dumps(ir, sort_keys=True, ensure_ascii=False, separators=(",", ":")) == wire
+    assert lean.canonical_hash(ir) == sha
+    assert ir.IsDiscrete() == (name in ("F1", "F2", "Bool", "Fin"))
+    assert ir.IsHardPrunable() == (name not in ("Exists", "FinExists", "Convex", "VecFun", "D4"))
+    if name in ("F1", "F2", "False"):
+        assert ir["schema_version"] == lean.IR_SCHEMA
+        assert ir.EffectiveDomainTags() == (None if name == "False" else ["discrete"])
+        assert "hard_prunable" not in ir and "domain_tags" not in ir
+    else:
+        assert ir["schema_version"] == lean.IR_SCHEMA_V2
+        assert ir.EffectiveDomainTags() == ir.get("domain_tags")
+    if name in ("F5", "D1", "D4"):
+        assert len(ir["variables"]) == 1
+        assert ir["assumptions"][0]["op"] == "fin_forall"
+        assert ir["assumptions"][0]["value"] == ("i:Fin:2" if name == "D4" else "i:Fin:3")
+        assert ir["quantifier_class"] == ("forall_exists" if name == "D4" else "bounded_forall")
+    if name == "Nested":
+        assert ir["dimensions"] == ["n", "m"]
+        outer = ir["conclusion"]["args"][0]
+        assert outer["value"] == "i:Fin:m" and outer["args"][0]["value"] == "j:Fin:n"
+
+
+@pytest.mark.parametrize("kind", ["auto", "smt2_structured", "sympy", "finite_grid"])
+def test_ir_v2_activation_guard(kind):
+    statement = "∀ i : Fin 2, i = 0 ∨ i = 1"
+    ir = lean.translate_lean_statement(statement)
+    assert ir["schema_version"] == lean.IR_SCHEMA_V2 and ir.IsDiscrete() and ir.IsHardPrunable()
+    with (
+        patch.object(solver, "_z3", side_effect=AssertionError),
+        patch.object(solver, "_sympy", side_effect=AssertionError),
+        patch.object(solver, "_grid", side_effect=AssertionError),
+    ):
+        result = solver.falsify(spec(statement, kind))
+    assert result["verdict"] == "inconclusive_unsupported"
+    assert not result["solver_backend"] and not result["witness_replayed"] and not result["witness"]
+    assert result["ir_sha256"] == lean.canonical_hash(ir)
+
+
+@pytest.mark.parametrize(
+    "statement,tags,hard",
+    [
+        ("∀ n : ℕ, √2 = 0", "", True),
+        ("∀ x : Fin 9 → ℝ, norm x ≥ 0", "vector", False),
+        ("∀ x : EuclideanSpace ℝ (Fin 8), norm x ≥ 0", "soc vector", True),
+        ("∀ x : Fin 3 → ℝ, √(∑ i, (x i)^2) ≤ 1", "polyhedral soc vector", True),
+        ("∀ A : Matrix (Fin 5) (Fin 5) ℝ, A.PosDef → A.IsSymm", "matrix psd", False),
+        (
+            "∀ (A : Matrix (Fin 4) (Fin 4) ℝ) (x y : Fin 4 → ℝ), A *ᵥ x ≤ y",
+            "matrix polyhedral vector",
+            True,
+        ),
+        ("∀ (x : Fin 4 → ℝ) (y : EuclideanSpace ℝ (Fin 4)), x 0 = y 0", "vector", True),
+        ("∀ x : Fin 4 → ℝ, (∀ i, (x i)^2 ≥ 0) → True", "vector", True),
+        ("∀ n : ℕ, ∃ (i : Fin n), i = 0", "discrete recourse", False),
+        ("∀ (x : ℝ) (h : x ≥ 0), x = 1", "", True),
+        ("∀ f : ℝ → ℝ, ConcaveOn ℝ (Set.Icc 0 1) f → f 0 ≤ 1", "convex", False),
+        ("∀ f : ℝ → ℝ, IsLinearMap ℝ f → f 0 = 0", "convex", False),
+        ("∀ f : ℝ → ℝ, ConvexOn ℝ (Set.Ici 0) f → f 1 > 0", "convex", False),
+        (
+            "∀ (A : Matrix (Fin 2) (Fin 2) ℝ) (h : Matrix.PosSemidef A), A.IsSymm",
+            "matrix psd",
+            True,
+        ),
+        (
+            "∀ (A : Matrix (Fin 2) (Fin 3) ℝ) (x : Fin 3 → ℝ), A *ᵥ x ≤ 0",
+            "matrix polyhedral vector",
+            True,
+        ),
+        (
+            "∀ (A B : Matrix (Fin 2) (Fin 2) ℝ), Matrix.trace ((A + B)ᵀ * (2 • A - B)) = 0",
+            "matrix",
+            True,
+        ),
+        ("∀ (x y : Fin 2 → ℝ), dotProduct (2 • x - y) (x + y) = 0", "vector", True),
+    ],
+)
+def test_ir_v2_classification(statement, tags, hard):
+    ir = lean.translate_lean_statement(statement)
+    assert ir.IsHardPrunable() == hard
+    assert (ir.EffectiveDomainTags() or []) == tags.split()
+
+
+@pytest.mark.parametrize(
+    "short,explicit",
+    [
+        ("(∀ i, 0 ≤ x i) → True", "(∀ (i : Fin 2), 0 ≤ x i) → True"),
+        ("∃ i, x i = 1", "∃ i : Fin 2, x i = 1"),
+        ("(∑ i, x i) ≤ 1", "(∑ i : Fin 2, x i) ≤ 1"),
+        ("(∑ i, 1) = 2", "(∑ i : Fin 2, 1) = 2"),
+        ("norm x ≥ 0", "‖x‖ ≥ 0"),
+    ],
+)
+def test_ir_v2_inference(short, explicit):
+    prefix = "∀ x : Fin 2 → ℝ, "
+    assert lean.translate_lean_statement(prefix + short) == lean.translate_lean_statement(
+        prefix + explicit
+    )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "∀ x : Fin 2 → ℝ, (∑ x, x) = 1",
+        "∀ x : Fin 2 → ℝ, ∃ i, ∃ i, x i = 0",
+        "∀ x : Fin 2 → ℝ, (∑ i, x i) = x i",
+        "∀ (x : Fin 2 → ℝ) (y : Fin 3 → ℝ), ∃ i, x i = y i",
+        "∀ (x : Fin 2 → ℝ) (y : Fin 3 → ℝ), (∑ i, 1) = 2",
+        "∃ i, True",
+        "(∑ i, 1) = 0",
+        "∀ (x : Fin 2 → ℝ) (y : EuclideanSpace ℝ (Fin 2)), x = y",
+        "∀ (x : Fin 2 → ℝ) (y : EuclideanSpace ℝ (Fin 2)), ‖x + y‖ ≤ 1",
+        "∀ (x : Fin 2 → ℝ) (i : Fin 3), x i = 0",
+        "∀ x : Fin 2 → ℝ, x 2 = 0",
+        "∀ (x : Fin 2 → ℝ) (j : Fin 3), ∃ i, i = j ∧ x i = 0",
+        "∀ A : Matrix (Fin 2) (Fin 3) ℝ, A.PosSemidef",
+        "∀ A : Matrix (Fin 9) (Fin 1) ℝ, True",
+        "∀ f : ℝ → ℝ, f 1 = 2",
+        "∀ f : (Fin 2 → ℝ) → ℝ, True",
+        "∀ f g : ℝ → ℝ, ConvexOn ℝ Set.univ f → g 1 = 0",
+        "∀ i : Fin n, i = 0",
+        "∀ i : Fin 0, True",
+        "∀ x : Fin 17 → ℝ, True",
+        "∀ b : Bool, b = 0",
+        "∀ (x : ℝ) (h : x ≥ 0) (h : x ≤ 1), True",
+        "True /- x -/",
+        "True -- comment",
+    ],
+)
+def test_ir_v2_rejections(statement):
+    with pytest.raises(lean.Unsupported):
+        lean.translate_lean_statement(statement)
+
+
+def test_ir_limits():
+    outer = "∀ " + " ".join(f"x{i}" for i in range(24))
+    scoped = "".join(f"∃ i{i} : Fin 2, " for i in range(16))
+    for statement in (
+        outer + " : Bool, True",
+        scoped + "True",
+        "True → " * 511 + "True",
+        " " * 16380 + "True",
+    ):
+        lean.translate_lean_statement(statement)
+    for statement in (
+        outer + " extra : Bool, True",
+        scoped + "∃ j : Fin 2, True",
+        "True → " * 512 + "True",
+        " " * 16381 + "True",
+    ):
+        with pytest.raises(lean.Unsupported):
+            lean.translate_lean_statement(statement)
+
+
+def test_witness_typed_v2():
+    empty = lean.translate_lean_statement("False")
+    assert lean.witnessTypedV2(empty, {}) and not lean.witnessTypedV2(empty, {"x": "0"})
+    ir = lean.translate_lean_statement(
+        "∀ (n : ℕ) (i : Fin n) (x : Fin n → ℝ) (y : EuclideanSpace ℝ (Fin 2)) "
+        "(A : Matrix (Fin n) (Fin 2) ℝ) (b : Bool) (r : ℝ) (z : ℤ), True"
+    )
+    valid = {
+        "n": "2",
+        "i": "1",
+        "x": '["1/2","-3"]',
+        "y": '["1","0"]',
+        "A": '[["1","0"],["0","2"]]',
+        "b": "false",
+        "r": "-3/2",
+        "z": "-1",
+    }
+    assert lean.witness_typed_v2(ir, valid)
+    for field, invalid in {
+        "n": ["0", "02", "17", "-1"],
+        "i": ["2", "-1", "1/2"],
+        "b": ["1", "True", True],
+        "r": ["2/4", "1/1", "0.5", "-0", "1/0", "9" * 257],
+        "z": ["1/2", "1.0"],
+        "x": ['["1"]', "[1,2]", '["1", "2"]', '["2/4","1"]'],
+        "y": [r'["0","\u0031"]'],
+        "A": ['[["1"],["2","3"]]', '["1","2"]', '[["1","0"],["1/2","2/4"]]'],
+    }.items():
+        for raw in invalid:
+            assert not lean.witness_typed_v2(ir, {**valid, field: raw})
+    valid["other"] = valid.pop("i")
+    assert not lean.witness_typed_v2(ir, valid)
+    fn = lean.translate_lean_statement("∀ f : ℝ → ℝ, IsLinearMap ℝ f")
+    assert not lean.witness_typed_v2(fn, {"f": "fn:x"})
 
 
 def test_smt_core_symbols_as_variables():

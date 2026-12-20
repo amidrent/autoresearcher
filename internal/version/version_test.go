@@ -8,7 +8,7 @@ import (
 )
 
 func TestVersionParity(t *testing.T) {
-	const want = "0.4.1"
+	const want = "0.5.0.dev1"
 	root, err := os.ReadFile("../../VERSION")
 	if err != nil {
 		t.Fatal(err)

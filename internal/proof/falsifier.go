@@ -443,6 +443,13 @@ func (f Falsifier) check(ctx context.Context, branchID string, s SubLemmaCheckSp
 		return record, ErrInvalid
 	}
 	ir, translation := TranslateSubLemma(s)
+	// W1-R1-12: no legacy solver can authorize v2 before kernel replay.
+	if ir.SchemaVersion == SubLemmaIRSchemaV2 {
+		record = SubLemmaScreenRecord{SchemaVersion: SubLemmaScreenSchema, StatementRef: s.StatementRef,
+			BranchID: branchID, Verdict: "inconclusive_unsupported", IRSHA256: ir.SHA256(),
+			ElapsedMS: time.Since(start).Milliseconds(), TimestampUTC: time.Now().UTC().Format(time.RFC3339Nano)}
+		return record, record.Validate()
+	}
 	raw, err := invoke(bounded, input)
 	var exit *domainExit
 	enforced := err == nil || errors.As(err, &exit)

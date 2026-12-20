@@ -381,6 +381,9 @@ def falsify(spec: lean.Term, *, timeout: float = MAX_SECONDS) -> lean.Term:
     except lean.Unsupported:
         return out
     out["ir_sha256"] = lean.canonical_hash(ir)
+    # W1-R1-12: no legacy solver can authorize v2 before kernel replay.
+    if ir["schema_version"] == lean.IR_SCHEMA_V2:
+        return out
     out["verdict"] = "inconclusive_translation_mismatch"
     try:
         if not lean.equivalent_spec(ir, spec):
