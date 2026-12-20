@@ -87,6 +87,25 @@ def test_only_two_proof_routes_but_six_trust_keys(tmp_path, monkeypatch):
         RUN["configuration"]()
 
 
+@pytest.mark.parametrize("name", ["04_proof/falsify_warnings.jsonl", "04_proof/falsify_log.jsonl",
+                                   "04_proof/guard_state.json", "04_proof/run_meta.json"])
+def test_request_accepts_advisory_warnings_and_known_evidence(tmp_path, name):
+    args = config(tmp_path)
+    raw = wire(tmp_path, args)
+    raw["evidence_files"] = {name: base64.b64encode(b'{"schema_version":"ar.falsify_warning.v1"}\n').decode()}
+    req = RUN["request"](json.dumps(raw).encode(), args)
+    assert set(req["evidence_files"]) == {name}
+
+
+def test_request_still_rejects_unknown_evidence_filename(tmp_path):
+    args = config(tmp_path)
+    raw = wire(tmp_path, args)
+    for name in ("04_proof/unknown.jsonl", "04_proof/falsify_warnings.jsonl.bak", "04_proof/../falsify_warnings.jsonl"):
+        raw["evidence_files"] = {name: base64.b64encode(b"{}").decode()}
+        with pytest.raises(ValueError):
+            RUN["request"](json.dumps(raw).encode(), args)
+
+
 def test_strategist_prompt_allows_only_controller_mediated_lookups():
     prompt = RUN["prompt"]("strategist", "nonce")
     assert "Never delegate, contact external services directly, or disclose private material" in prompt

@@ -112,17 +112,6 @@ def document_text(name: str, module: str, signature: str) -> str:
     return f"{name} {signature} {module.replace('.', ' ')}"
 
 
-def _normalize_rows(rows: list[list[float]]) -> list[list[float]]:
-    out = []
-    for row in rows:
-        norm = math.sqrt(sum(float(v) * float(v) for v in row))
-        if norm == 0.0:
-            out.append([0.0 for _ in row])
-        else:
-            out.append([float(v) / norm for v in row])
-    return out
-
-
 def load_embedder(model_dir: str) -> Callable[[list[str]], list[list[float]]]:
     """Load pinned ONNX/tokenizer files with strict single-thread execution."""
     import numpy as np
@@ -182,14 +171,16 @@ def load_embedder(model_dir: str) -> Callable[[list[str]], list[list[float]]]:
     return embed
 
 
+QUERY_CHUNK_SIZE = 8192
+
+
 def _quantize_many(vectors: list[list[float]]) -> list[bytes]:
-    try:
-        import numpy as np
-    except Exception:
-        return [quantize_unit_vector(v) for v in vectors]
+    import numpy as np
     arr = np.asarray(vectors, dtype=np.float64)
-    if arr.ndim != 2 or arr.shape[0] == 0:
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
         raise ValueError("invalid embedding matrix")
+    if not bool(np.isfinite(arr).all()):
+        raise ValueError("non-finite embedding matrix")
     norms = np.linalg.norm(arr, axis=1, keepdims=True)
     norms[norms == 0.0] = 1.0
     scaled = (arr / norms) * 127.0
@@ -240,6 +231,9 @@ def build_index(payload: dict[str, Any], db_path: str, embed_fn: Callable[[list[
         connection.execute(
             "CREATE TABLE entries(rowid INTEGER PRIMARY KEY,name TEXT NOT NULL,module TEXT NOT NULL,"
             "signature TEXT NOT NULL,line INTEGER NOT NULL,vector BLOB NOT NULL)"
+        )
+        connection.execute(
+            "CREATE INDEX idx_entries_identity ON entries(name, module, line, signature)"
         )
         connection.execute(
             "CREATE VIRTUAL TABLE declarations USING fts5(name,module,signature,line UNINDEXED,marker)"
@@ -297,12 +291,35 @@ def _cosine_int8(query: bytes, query_norm: float, vec: bytes) -> float:
     return max(-1.0, min(1.0, score))
 
 
+def _score_rows_chunk(query_vec: bytes, rows: list[tuple[Any, ...]]) -> list[float]:
+    import numpy as np
+    dims = len(query_vec)
+    q = np.frombuffer(query_vec, dtype=np.int8).astype(np.float32)
+    q_norm = float(np.linalg.norm(q))
+    matrix = np.empty((len(rows), dims), dtype=np.int8)
+    for i, row in enumerate(rows):
+        blob = row[4]
+        if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != dims:
+            raise ValueError("vector dimension mismatch")
+        matrix[i] = np.frombuffer(blob, dtype=np.int8)
+    mat32 = matrix.astype(np.float32)
+    if q_norm == 0.0:
+        scores = np.zeros(len(rows), dtype=np.float64)
+    else:
+        norms = np.linalg.norm(mat32, axis=1)
+        denom = np.maximum(norms * q_norm, 1e-12)
+        scores = (mat32 @ q) / denom
+    scores = np.clip(scores, -1.0, 1.0)
+    return [float(v) for v in scores]
+
+
 def query_index(query: str, db_path: str, embed_fn: Callable[[list[str]], list[list[float]]],
                 expected: dict[str, Any], limit: int) -> list[dict[str, Any]]:
     if not isinstance(query, str) or not query.strip() or len(query.encode("utf-8")) > MAX_QUERY_BYTES:
         raise ValueError("invalid query")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 50:
         raise ValueError("invalid limit")
+    best: list[tuple[float, str, str, str, int]] = []
     connection = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
     try:
         connection.execute("PRAGMA trusted_schema=OFF")
@@ -320,35 +337,22 @@ def query_index(query: str, db_path: str, embed_fn: Callable[[list[str]], list[l
         query_vec = quantize_unit_vector(embedded[0])
         if len(query_vec) != expected["dims"]:
             raise ValueError("query embedding dimension mismatch")
-        rows = connection.execute("SELECT name,module,signature,line,vector FROM entries").fetchall()
+        cursor = connection.execute("SELECT name,module,signature,line,vector FROM entries")
+        while True:
+            rows = cursor.fetchmany(QUERY_CHUNK_SIZE)
+            if not rows:
+                break
+            scores = _score_rows_chunk(query_vec, rows)
+            for row, score in zip(rows, scores):
+                name, module, signature, line = row[0], row[1], row[2], row[3]
+                best.append((score, name, module, signature, line))
+            best.sort(key=lambda x: (-x[0], x[1], x[2], x[4], x[3]))
+            if len(best) > limit:
+                del best[limit:]
     finally:
         connection.close()
-    try:
-        import numpy as np
-        q = np.frombuffer(query_vec, dtype=np.int8).astype(np.float32)
-        q_norm = float(np.linalg.norm(q))
-        dims = len(query_vec)
-        matrix = np.empty((len(rows), dims), dtype=np.int8)
-        for i, (_, _, _, _, blob) in enumerate(rows):
-            matrix[i] = np.frombuffer(blob, dtype=np.int8)
-        if q_norm == 0.0:
-            scores = np.zeros(len(rows), dtype=np.float64)
-        else:
-            norms = np.linalg.norm(matrix.astype(np.float32), axis=1)
-            denom = np.maximum(norms * q_norm, 1e-12)
-            scores = (matrix.astype(np.float32) @ q) / denom
-        scores = np.clip(scores, -1.0, 1.0)
-        hits: list[tuple[float, str, str, str, int]] = []
-        for i, (name, module, signature, line, _) in enumerate(rows):
-            hits.append((float(scores[i]), name, module, signature, line))
-    except Exception:
-        hits = []
-        query_norm = math.sqrt(sum(float(v) * float(v) for v in _int8_values(query_vec)))
-        for name, module, signature, line, blob in rows:
-            hits.append((_cosine_int8(query_vec, query_norm, blob), name, module, signature, line))
-    hits.sort(key=lambda x: (-x[0], x[1], x[2], x[4], x[3]))
     out = []
-    for score, name, module, signature, line in hits[:limit]:
+    for score, name, module, signature, line in best[:limit]:
         if not math.isfinite(score) or score < -1.0 or score > 2.0:
             raise ValueError("invalid score")
         out.append({"name": name, "module": module, "signature": signature, "line": line, "score": score})

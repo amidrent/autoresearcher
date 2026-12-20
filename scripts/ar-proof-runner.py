@@ -38,9 +38,10 @@ BRANCH = re.compile(r"fast_pass|b(?:0[1-9]|[1-9][0-9])")
 TAB = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
 EVIDENCE = {"Challenge.lean", "01_intake/Challenge.lean", "01_intake/problem.json", "01_intake/source_extracts.md",
             "skills/proof-simplify/SKILL.md", "findings.json", "04_proof/lemma_vault/index.json",
-            "04_proof/falsify_log.jsonl", "04_proof/obstructions.jsonl", "04_proof/hints_inbox.json",
-            "04_proof/blueprint_plan.json", "04_proof/proof_graph.json", "04_proof/citations_trace.json",
-            "04_proof/run_meta.json", "04_proof/guard_state.json", "05_verify/audit-receipt.json"}
+            "04_proof/falsify_log.jsonl", "04_proof/falsify_warnings.jsonl", "04_proof/obstructions.jsonl",
+            "04_proof/hints_inbox.json", "04_proof/blueprint_plan.json", "04_proof/proof_graph.json",
+            "04_proof/citations_trace.json", "04_proof/run_meta.json", "04_proof/guard_state.json",
+            "05_verify/audit-receipt.json"}
 
 
 def configuration():

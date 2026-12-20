@@ -7,6 +7,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 from engine.v6 import semantic_mathlib as sm
 
@@ -97,6 +98,11 @@ class SemanticMathlibUnitTests(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM entries").fetchone()[0], 3)
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM declarations").fetchone()[0], 3)
+                index = connection.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='entries' AND name='idx_entries_identity'"
+                ).fetchone()
+                self.assertIsNotNone(index)
+                self.assertIn("CREATE INDEX idx_entries_identity ON entries(name, module, line, signature)", index[1])
             finally:
                 connection.close()
             expected = {
@@ -124,6 +130,22 @@ class SemanticMathlibUnitTests(unittest.TestCase):
                 self.assertIn(hit["name"], {d["name"] for d in PAYLOAD_DECLS})
             again = sm.query_index("List map vector", db, fake_embed, expected, 2)
             self.assertEqual(hits, again)
+            with mock.patch.object(sm, "QUERY_CHUNK_SIZE", 1):
+                chunked = sm.query_index("List map vector", db, fake_embed, expected, 2)
+            self.assertEqual(chunked, hits)
+            self.assertEqual(sm.QUERY_CHUNK_SIZE, 8192)
+
+    def test_numpy_quantization_rejects_nonfinite_and_matches_scalar(self):
+        finite = [[3.0, 4.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [-1.0, 0.5, 0.25, 2.0]]
+        self.assertEqual(sm._quantize_many(finite), [sm.quantize_unit_vector(v) for v in finite])
+        for bad in (
+            [[math.nan, 1.0, 0.0, 0.0]],
+            [[math.inf, 1.0, 0.0, 0.0]],
+            [[1.0, -math.inf, 0.0, 0.0]],
+            [],
+        ):
+            with self.assertRaises(ValueError):
+                sm._quantize_many(bad)
 
     def test_build_and_query_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

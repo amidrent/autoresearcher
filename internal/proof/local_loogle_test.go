@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 const mapPattern = "(?a → ?b) → List ?a → List ?b"
@@ -65,19 +69,35 @@ func gitFixtureRun(t *testing.T, dir string, env []string, args ...string) strin
 	return strings.TrimSpace(string(out))
 }
 
-func initGitMathlibFixture(t *testing.T, pkg string) (rev string) {
-	t.Helper()
+func fixtureGitEnv() []string {
 	email := "fixture" + string(rune(64)) + "users.noreply.github.com"
-	env := []string{
+	return []string{
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=" + email,
 		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=" + email,
 	}
+}
+
+func initGitMathlibFixture(t *testing.T, pkg string) (rev string) {
+	t.Helper()
+	env := fixtureGitEnv()
 	must(t, os.MkdirAll(pkg, 0700))
 	gitFixtureRun(t, pkg, env, "init", "-q")
 	gitFixtureRun(t, pkg, env, "add", "Mathlib")
 	gitFixtureRun(t, pkg, env, "commit", "-q", "-m", "fixture")
 	rev = gitFixtureRun(t, pkg, env, "rev-parse", "HEAD")
+	if !gitRevision.MatchString(rev) {
+		t.Fatal("fixture commit", rev)
+	}
+	return rev
+}
+
+func commitGitFixture(t *testing.T, pkg, message string) string {
+	t.Helper()
+	env := fixtureGitEnv()
+	gitFixtureRun(t, pkg, env, "add", "Mathlib")
+	gitFixtureRun(t, pkg, env, "commit", "-q", "-m", message)
+	rev := gitFixtureRun(t, pkg, env, "rev-parse", "HEAD")
 	if !gitRevision.MatchString(rev) {
 		t.Fatal("fixture commit", rev)
 	}
@@ -169,7 +189,121 @@ func TestLoogleRejectsUnpinnedInputs(t *testing.T) {
 		t.Fatal("revision mismatch")
 	}
 	entries, err := os.ReadDir(filepath.Join(trust, indexDir))
-	if err != nil || len(entries) != 0 {
+	if err != nil && !errors.Is(err, os.ErrNotExist) || len(entries) != 0 {
 		t.Fatal("published partial index", entries, err)
+	}
+}
+
+func TestReadPinnedDeclarationsIgnoresGitReplaceObjects(t *testing.T) {
+	_, lean, _ := indexFixture(t)
+	base, err := ReadPinnedDeclarations(t.Context(), lean)
+	must(t, err)
+	pkg := filepath.Join(lean, ".lake/packages/mathlib")
+	env := fixtureGitEnv()
+	orig := gitFixtureRun(t, pkg, env, "rev-parse", "HEAD")
+	branch := gitFixtureRun(t, pkg, env, "rev-parse", "--abbrev-ref", "HEAD")
+	gitFixtureRun(t, pkg, env, "checkout", "-q", "-b", "evil")
+	writeTest(t, filepath.Join(pkg, "Mathlib/Data/Spoof.lean"), []byte("theorem spoof : True := trivial\n"))
+	evil := commitGitFixture(t, pkg, "spoof")
+	gitFixtureRun(t, pkg, env, "checkout", "-q", branch)
+	if now := gitFixtureRun(t, pkg, env, "rev-parse", "HEAD"); now != orig {
+		t.Fatalf("fixture head changed: %s != %s", now, orig)
+	}
+	gitFixtureRun(t, pkg, env, "replace", orig, evil)
+	if got := gitFixtureRun(t, pkg, env, "rev-parse", "refs/replace/"+orig); got != evil {
+		t.Fatalf("replace ref missing: %s", got)
+	}
+	decls, err := ReadPinnedDeclarations(t.Context(), lean)
+	must(t, err)
+	if decls.DeclarationsSHA256 != base.DeclarationsSHA256 || len(decls.Hits) != len(base.Hits) {
+		t.Fatalf("replace object changed authenticated declarations: %+v vs %+v", decls, base)
+	}
+	for _, hit := range decls.Hits {
+		if strings.Contains(hit.Name, "spoof") {
+			t.Fatalf("replace object leaked spoof declaration: %+v", hit)
+		}
+	}
+}
+
+func TestReadPinnedDeclarationsIgnoresHostileGitConfig(t *testing.T) {
+	_, lean, _ := indexFixture(t)
+	pkg := filepath.Join(lean, ".lake/packages/mathlib")
+	marker := filepath.Join(t.TempDir(), "fsmonitor-ran")
+	hookMarker := filepath.Join(t.TempDir(), "hook-ran")
+	fsmon := filepath.Join(t.TempDir(), "fsmonitor.sh")
+	writeTest(t, fsmon, []byte("#!/bin/sh\necho fsmon >> "+marker+"\nexit 0\n"))
+	must(t, os.Chmod(fsmon, 0700))
+	hooks := t.TempDir()
+	hook := filepath.Join(hooks, "reference-transaction")
+	writeTest(t, hook, []byte("#!/bin/sh\necho hook >> "+hookMarker+"\nexit 0\n"))
+	must(t, os.Chmod(hook, 0700))
+	env := fixtureGitEnv()
+	gitFixtureRun(t, pkg, env, "config", "core.fsmonitor", fsmon)
+	gitFixtureRun(t, pkg, env, "config", "core.hooksPath", hooks)
+	decls, err := ReadPinnedDeclarations(t.Context(), lean)
+	must(t, err)
+	if len(decls.Hits) != 5 {
+		t.Fatalf("unexpected declarations: %d", len(decls.Hits))
+	}
+	for _, path := range []string{marker, hookMarker} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("hostile repo config executed %s: %v", path, err)
+		}
+	}
+}
+
+func TestReadPinnedDeclarationsReapsGitBatchOnCancel(t *testing.T) {
+	_, lean, _ := indexFixture(t)
+	realGit, err := exec.LookPath("git")
+	must(t, err)
+	wrapperDir := t.TempDir()
+	pidFile := filepath.Join(t.TempDir(), "cat.pid")
+	wrapper := filepath.Join(wrapperDir, "git")
+	script := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in\n  *\" cat-file --batch \"*)\n    echo \"$$\" > %q\n    exec /bin/sleep 300\n    ;;\nesac\nexec %q \"$@\"\n", pidFile, realGit)
+	writeTest(t, wrapper, []byte(script))
+	must(t, os.Chmod(wrapper, 0700))
+	t.Setenv("PATH", wrapperDir+":"+os.Getenv("PATH"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReadPinnedDeclarations(ctx, lean)
+		done <- err
+	}()
+	var pid int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		data, readErr := os.ReadFile(pidFile)
+		if readErr == nil && len(bytes.TrimSpace(data)) > 0 {
+			pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+			must(t, err)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pid == 0 {
+		cancel()
+		t.Fatal("cat-file child never started")
+	}
+	cancel()
+	select {
+	case err = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadPinnedDeclarations did not return after cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation error = %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		err = syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		if time.Now().After(deadline) {
+			stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+			t.Fatalf("cat-file child leaked pid %d state=%s kill=%v", pid, string(stat), err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

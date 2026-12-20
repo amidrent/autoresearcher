@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -386,6 +387,73 @@ for family, model in runner['MODELS'].items():
 		t.Fatalf("proof runner launch: %v %s", err, out)
 	}
 	assertAbsent(t, filepath.Join(home, ".config/herdr-core/templates"))
+}
+
+func TestProofRunnerControllerEvidenceCompatibility(t *testing.T) {
+	repo, err := tracks.FindRepoRoot("")
+	must(t, err)
+	r := sample(t)
+	r.P.ProverFamily, r.P.ProverModel = "google", "gemini-4-neon"
+	r.WriteProblem(t)
+	root, err := openDir(r.Dir)
+	must(t, err)
+	defer root.Close()
+	must(t, proof.InitProofLogs(r.Dir))
+	must(t, proof.InitVault(r.Dir))
+	pin, err := proof.PinDir(r.Dir)
+	must(t, err)
+	defer pin.Close()
+	e := &proofEngine{
+		controller: &controller{run: &run{root: root, policyPath: r.K.Config.PolicyPath, problem: r.P, challenge: []byte(challenge)}, limit: time.Minute},
+		options:    ProofOptions{RunDir: r.Dir, PolicyPath: r.K.Config.PolicyPath, StrategistFamily: "google"},
+		auth:       proof.Authority{TrustDir: filepath.Dir(r.K.Config.PolicyPath), Policy: r.K.P},
+		pin:        pin,
+		branchPins: map[string]*proof.PinnedDir{},
+		mode:       fastPass,
+		schedule:   newScheduler(r.P.Mode),
+		families:   []string{"google"},
+	}
+	e.graph = e.newGraph()
+	must(t, e.writeJSON(guardPath, e.guard))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	b := newBranch(fastPass)
+	b.plan = proof.BlueprintBranch{BranchID: fastPass}
+	turns, err := e.prepareTurns(ctx, []*branch{b})
+	must(t, err)
+	if len(turns) != 1 {
+		t.Fatalf("formalizer turns = %d", len(turns))
+	}
+	formal := turns[0].req
+	formal.Schema, formal.RunID, formal.Model = "ar.proof_runner_req.v1", r.P.RunID, "gemini-4-neon"
+	formal.ControllerTabID, formal.TimeoutSec = "ar-proof-fixture", 60
+	formal.ToolSocket = filepath.Join(t.TempDir(), "ar-tools.sock")
+	strat, err := e.strategistRequest("blueprint", nil)
+	must(t, err)
+	strat.Schema, strat.RunID, strat.Model = "ar.proof_runner_req.v1", r.P.RunID, "gemini-4-neon"
+	strat.ControllerTabID, strat.TimeoutSec = "ar-proof-fixture", 60
+	script := `import base64, json, runpy, sys
+from types import SimpleNamespace
+runner = runpy.run_path(sys.argv[1])
+raw = sys.stdin.buffer.read()
+req = json.loads(raw.decode())
+args = SimpleNamespace(role=req["role"], family=req["family"], model=req["model"])
+out = runner["request"](raw, args)
+assert out["role"] == req["role"] and out["family"] == req["family"]
+assert "04_proof/falsify_warnings.jsonl" in out["evidence_files"]
+assert base64.b64decode(out["evidence_files"]["04_proof/falsify_warnings.jsonl"]) == b""
+print(out["role"])
+`
+	for _, req := range []runnerRequest{formal, strat} {
+		raw, err := novelty.Canonical(req)
+		must(t, err)
+		cmd := exec.CommandContext(ctx, "python3", "-B", "-c", script, filepath.Join(repo, "scripts/ar-proof-runner.py"))
+		cmd.Stdin = bytes.NewReader(raw)
+		out, err := cmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != req.Role {
+			t.Fatalf("%s runner compatibility rejected: %v %s", req.Role, err, out)
+		}
+	}
 }
 
 func TestV4InstalledRunnerIPC(t *testing.T) {

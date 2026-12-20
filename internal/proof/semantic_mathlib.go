@@ -1,11 +1,14 @@
 package proof
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/json"
+	"encoding/base64"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -223,24 +226,109 @@ func hashOpenFile(f *os.File) (string, int64, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), n, nil
 }
 
-func verifyEmbedModelFile(d *PinnedDir, file embedModelFile) error {
+func openVerifiedEmbedModelFile(d *PinnedDir, file embedModelFile) (*os.File, openStat, error) {
 	f, key, err := openPrivate(d, file.Name)
+	if err != nil {
+		return nil, openStat{}, err
+	}
+	if key.size != file.Size {
+		f.Close()
+		return nil, openStat{}, fmt.Errorf("%w: embedding model size mismatch", ErrInvalid)
+	}
+	sum, n, err := hashOpenFile(f)
+	if err != nil || n != file.Size || sum != file.SHA256 {
+		f.Close()
+		return nil, openStat{}, fmt.Errorf("%w: embedding model digest mismatch", ErrInvalid)
+	}
+	if err = d.checkFile(f, file.Name); err != nil {
+		f.Close()
+		return nil, openStat{}, err
+	}
+	return f, key, nil
+}
+
+func verifyEmbedModelFile(d *PinnedDir, file embedModelFile) error {
+	f, _, err := openVerifiedEmbedModelFile(d, file)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if key.size != file.Size {
-		return fmt.Errorf("%w: embedding model size mismatch", ErrInvalid)
-	}
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil || n != file.Size || fmt.Sprintf("%x", h.Sum(nil)) != file.SHA256 {
-		return fmt.Errorf("%w: embedding model digest mismatch", ErrInvalid)
-	}
-	return d.checkFile(f, file.Name)
+	return f.Close()
 }
 
-func verifyEmbedModelFiles(d *PinnedDir, spec embedModelSpec) (*PinnedDir, error) {
+type verifiedEmbedFile struct {
+	spec embedModelFile
+	f    *os.File
+	key  openStat
+}
+
+// verifiedEmbedModel retains authenticated regular file descriptors through
+// the entire Domain-B execution so a path swap cannot substitute model bytes.
+type verifiedEmbedModel struct {
+	dir   *PinnedDir
+	files []verifiedEmbedFile
+}
+
+func (m *verifiedEmbedModel) close() error {
+	if m == nil {
+		return nil
+	}
+	var errs []error
+	for _, file := range m.files {
+		errs = append(errs, file.f.Close())
+	}
+	if m.dir != nil {
+		errs = append(errs, m.dir.Close())
+	}
+	return errors.Join(errs...)
+}
+
+func (m *verifiedEmbedModel) verifyFile(i int) error {
+	if m == nil || m.dir == nil || i < 0 || i >= len(m.files) {
+		return ErrUnsafePath
+	}
+	vf := m.files[i]
+	st, err := vf.f.Stat()
+	if err != nil || !checkPrivateMode(st) || !vf.key.matches(st) || st.Size() != vf.spec.Size {
+		return ErrUnsafePath
+	}
+	if err = m.dir.checkFile(vf.f, vf.spec.Name); err != nil {
+		return err
+	}
+	return m.dir.Verify()
+}
+
+func (m *verifiedEmbedModel) verify() error {
+	if m == nil || len(m.files) == 0 {
+		return ErrUnsafePath
+	}
+	for i := range m.files {
+		if err := m.verifyFile(i); err != nil {
+			return err
+		}
+	}
+	return m.dir.Verify()
+}
+
+func (m *verifiedEmbedModel) bind(b *domainBinds) ([]string, error) {
+	args := []string{"--dir", "/opt/model"}
+	for i := range m.files {
+		dup, err := syscall.Dup(int(m.files[i].f.Fd()))
+		if err != nil {
+			return nil, err
+		}
+		f := os.NewFile(uintptr(dup), m.files[i].spec.Name)
+		if _, err = f.Seek(0, io.SeekStart); err != nil {
+			f.Close()
+			return nil, err
+		}
+		idx := i
+		fd := b.add(f, func() error { return m.verifyFile(idx) })
+		args = append(args, "--ro-bind-fd", fd, "/opt/model/"+m.files[idx].spec.Name)
+	}
+	return args, nil
+}
+
+func openVerifiedEmbedModel(d *PinnedDir, spec embedModelSpec) (*verifiedEmbedModel, error) {
 	if spec.SHA256 == "" || spec.SHA256 != spec.manifestSHA256() || len(spec.Files) == 0 {
 		return nil, ErrInvalid
 	}
@@ -258,17 +346,247 @@ func verifyEmbedModelFiles(d *PinnedDir, spec embedModelSpec) (*PinnedDir, error
 		modelDir.Close()
 		return nil, ErrUnsafePath
 	}
+	m := &verifiedEmbedModel{dir: modelDir}
 	for _, file := range spec.Files {
-		if err = verifyEmbedModelFile(modelDir, file); err != nil {
-			modelDir.Close()
+		f, key, err := openVerifiedEmbedModelFile(modelDir, file)
+		if err != nil {
+			m.close()
 			return nil, err
 		}
+		m.files = append(m.files, verifiedEmbedFile{spec: file, f: f, key: key})
 	}
-	if err = modelDir.Verify(); err != nil {
-		modelDir.Close()
+	if err = m.verify(); err != nil {
+		m.close()
 		return nil, err
 	}
-	return modelDir, nil
+	return m, nil
+}
+
+func validateProvisionSpec(spec embedModelSpec) error {
+	if spec.SHA256 == "" || spec.SHA256 != spec.manifestSHA256() || len(spec.Files) == 0 {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func newModelHTTPClient(transport http.RoundTripper) *http.Client {
+	base := transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &http.Client{
+		Transport: base,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 || req.URL.Scheme != "https" {
+				return errors.New("non-HTTPS or excessive redirect rejected")
+			}
+			return nil
+		},
+	}
+}
+
+func safeProvisionEntry(st os.FileInfo) bool {
+	if st == nil || !owned(st) {
+		return false
+	}
+	sys := st.Sys().(*syscall.Stat_t)
+	return st.Mode().IsRegular() && sys.Nlink == 1
+}
+
+func existingModelComplete(models *PinnedDir, spec embedModelSpec) (bool, error) {
+	st, err := models.root.Lstat(spec.SHA256)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !st.IsDir() || st.Mode().Perm() != 0700 || !owned(st) {
+		return false, ErrUnsafePath
+	}
+	modelDir, err := models.subdir(spec.SHA256, false)
+	if err != nil {
+		return false, err
+	}
+	defer modelDir.Close()
+	entries, err := modelDir.dir.ReadDir(-1)
+	if err != nil {
+		return false, err
+	}
+	expected := map[string]bool{}
+	for _, file := range spec.Files {
+		expected[file.Name] = true
+	}
+	complete := len(entries) == len(spec.Files)
+	for _, entry := range entries {
+		info, err := modelDir.root.Lstat(entry.Name())
+		if err != nil {
+			return false, err
+		}
+		if !expected[entry.Name()] {
+			if info.IsDir() {
+				return false, ErrUnsafePath
+			}
+			complete = false
+			continue
+		}
+		if !safeProvisionEntry(info) {
+			if info.Mode().IsRegular() && owned(info) {
+				complete = false
+				continue
+			}
+			return false, ErrUnsafePath
+		}
+	}
+	if !complete {
+		return false, nil
+	}
+	for _, file := range spec.Files {
+		if err = verifyEmbedModelFile(modelDir, file); err != nil {
+			return false, nil
+		}
+	}
+	return true, modelDir.Verify()
+}
+
+func writeDownloadedModel(ctx context.Context, client *http.Client, url string, file embedModelFile, f *os.File) error {
+	if !strings.HasPrefix(url, "https://") {
+		return fmt.Errorf("%w: provisioning URL must be HTTPS", ErrInvalid)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return ErrInvalid
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: model download failed", ErrInvalid)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w: model download status", ErrInvalid)
+	}
+	h := sha256.New()
+	var count int64
+	buf := make([]byte, 64<<10)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			count += int64(n)
+			if count > file.Size {
+				return fmt.Errorf("%w: model size or digest mismatch", ErrInvalid)
+			}
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return fmt.Errorf("%w: model write failed", ErrInvalid)
+			}
+			h.Write(buf[:n])
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return fmt.Errorf("%w: model download failed", ErrInvalid)
+		}
+	}
+	if count != file.Size || fmt.Sprintf("%x", h.Sum(nil)) != file.SHA256 {
+		return fmt.Errorf("%w: model size or digest mismatch", ErrInvalid)
+	}
+	return nil
+}
+
+func downloadModelComponent(ctx context.Context, client *http.Client, spec embedModelSpec, file embedModelFile, stage *PinnedDir) error {
+	url := spec.URLs[file.Name]
+	if !strings.HasPrefix(url, "https://") {
+		return fmt.Errorf("%w: provisioning URL must be HTTPS", ErrInvalid)
+	}
+	tmp := ".download-" + rand.Text()
+	f, err := stage.openRegular(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	cleanup := func() {
+		f.Close()
+		_ = stage.root.Remove(tmp)
+	}
+	if err = writeDownloadedModel(ctx, client, url, file, f); err != nil {
+		cleanup()
+		return err
+	}
+	if err = errors.Join(f.Sync(), stage.checkFile(f, tmp)); err != nil {
+		cleanup()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		_ = stage.root.Remove(tmp)
+		return err
+	}
+	if _, lerr := stage.root.Lstat(file.Name); lerr == nil {
+		_ = stage.root.Remove(tmp)
+		return ErrUnsafePath
+	} else if !errors.Is(lerr, fs.ErrNotExist) {
+		_ = stage.root.Remove(tmp)
+		return ErrUnsafePath
+	}
+	if err = stage.root.Rename(tmp, file.Name); err != nil {
+		_ = stage.root.Remove(tmp)
+		return err
+	}
+	return stage.dir.Sync()
+}
+
+func installStagedModel(models *PinnedDir, stageName string, spec embedModelSpec) error {
+	trash := ""
+	if st, err := models.root.Lstat(spec.SHA256); err == nil {
+		if !st.IsDir() || st.Mode().Perm() != 0700 || !owned(st) {
+			return ErrUnsafePath
+		}
+		trash = ".trash-" + rand.Text()
+		if err = models.root.Rename(spec.SHA256, trash); err != nil {
+			return err
+		}
+		if err = models.dir.Sync(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := models.root.Rename(stageName, spec.SHA256); err != nil {
+		if trash != "" {
+			_ = models.root.Rename(trash, spec.SHA256)
+		}
+		return err
+	}
+	if err := models.dir.Sync(); err != nil {
+		return err
+	}
+	if trash != "" {
+		if err := models.root.RemoveAll(trash); err != nil {
+			return err
+		}
+		if err := models.dir.Sync(); err != nil {
+			return err
+		}
+	}
+	dest, err := models.subdir(spec.SHA256, false)
+	if err != nil {
+		return err
+	}
+	defer dest.Close()
+	st, err := dest.dir.Stat()
+	if err != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
+		return ErrUnsafePath
+	}
+	for _, file := range spec.Files {
+		if err = verifyEmbedModelFile(dest, file); err != nil {
+			return err
+		}
+	}
+	if err = dest.Verify(); err != nil {
+		return err
+	}
+	return errors.Join(dest.dir.Sync(), models.dir.Sync())
 }
 
 func ProvisionEmbedModel(ctx context.Context, trustDir string, transport http.RoundTripper) error {
@@ -279,8 +597,8 @@ func provisionEmbedModel(ctx context.Context, trustDir string, spec embedModelSp
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if spec.SHA256 != spec.manifestSHA256() || len(spec.Files) == 0 {
-		return ErrInvalid
+	if err := validateProvisionSpec(spec); err != nil {
+		return err
 	}
 	d, err := indexRoot(trustDir, true)
 	if err != nil {
@@ -292,140 +610,54 @@ func provisionEmbedModel(ctx context.Context, trustDir string, spec embedModelSp
 		return err
 	}
 	defer models.Close()
-	modelDir, err := models.subdir(spec.SHA256, true)
+	complete, err := existingModelComplete(models, spec)
 	if err != nil {
 		return err
 	}
-	defer modelDir.Close()
-	st, err := modelDir.dir.Stat()
-	if err != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
+	if complete {
+		return models.dir.Sync()
+	}
+	stageName := ".stage-" + rand.Text()
+	stage, err := models.subdir(stageName, true)
+	if err != nil {
+		return err
+	}
+	installed := false
+	defer func() {
+		stage.Close()
+		if !installed {
+			_ = models.root.RemoveAll(stageName)
+			_ = models.dir.Sync()
+		}
+	}()
+	if st, err := stage.dir.Stat(); err != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
 		return ErrUnsafePath
 	}
-	present := 0
-	for _, file := range spec.Files {
-		_, lerr := modelDir.root.Lstat(file.Name)
-		if lerr == nil {
-			if err := verifyEmbedModelFile(modelDir, file); err != nil {
-				return err
-			}
-			present++
-		} else if !errors.Is(lerr, fs.ErrNotExist) {
-			return ErrUnsafePath
-		}
-	}
-	if present == len(spec.Files) {
-		return errors.Join(modelDir.Verify(), models.dir.Sync())
-	}
-	if present != 0 {
-		return fmt.Errorf("%w: partial embedding model directory", ErrInvalid)
-	}
-	base := transport
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	client := &http.Client{
-		Transport: base,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 || req.URL.Scheme != "https" {
-				return errors.New("non-HTTPS or excessive redirect rejected")
-			}
-			return nil
-		},
-	}
+	client := newModelHTTPClient(transport)
 	for _, file := range spec.Files {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		url := spec.URLs[file.Name]
-		if !strings.HasPrefix(url, "https://") {
-			return fmt.Errorf("%w: provisioning URL must be HTTPS", ErrInvalid)
-		}
-		tmp := ".provision-" + rand.Text()
-		f, err := models.openRegular(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			return err
-		}
-		cleanup := func() {
-			f.Close()
-			_ = models.root.Remove(tmp)
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			cleanup()
-			return ErrInvalid
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			cleanup()
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return fmt.Errorf("%w: model download failed", ErrInvalid)
-		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			cleanup()
-			return fmt.Errorf("%w: model download status", ErrInvalid)
-		}
-		h := sha256.New()
-		var count int64
-		buf := make([]byte, 64<<10)
-		failed := false
-		for {
-			n, rerr := resp.Body.Read(buf)
-			if n > 0 {
-				count += int64(n)
-				if count > file.Size {
-					failed = true
-					break
-				}
-				if _, werr := f.Write(buf[:n]); werr != nil {
-					failed = true
-					break
-				}
-				h.Write(buf[:n])
-			}
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				failed = true
-				break
-			}
-		}
-		resp.Body.Close()
-		if failed || count != file.Size || fmt.Sprintf("%x", h.Sum(nil)) != file.SHA256 {
-			cleanup()
-			return fmt.Errorf("%w: model size or digest mismatch", ErrInvalid)
-		}
-		if err = errors.Join(f.Sync(), models.checkFile(f, tmp)); err != nil {
-			cleanup()
-			return err
-		}
-		if err = f.Close(); err != nil {
-			_ = models.root.Remove(tmp)
-			return err
-		}
-		dest := spec.SHA256 + "/" + file.Name
-		if _, lerr := models.root.Lstat(dest); lerr == nil {
-			_ = models.root.Remove(tmp)
-			return ErrUnsafePath
-		} else if !errors.Is(lerr, fs.ErrNotExist) {
-			_ = models.root.Remove(tmp)
-			return ErrUnsafePath
-		}
-		if err = models.root.Rename(tmp, dest); err != nil {
-			_ = models.root.Remove(tmp)
-			return err
-		}
-		if err = models.dir.Sync(); err != nil {
+		if err := downloadModelComponent(ctx, client, spec, file, stage); err != nil {
 			return err
 		}
 	}
-	if err = modelDir.Verify(); err != nil {
+	for _, file := range spec.Files {
+		if err := verifyEmbedModelFile(stage, file); err != nil {
+			return err
+		}
+	}
+	if err := stage.Verify(); err != nil {
 		return err
 	}
-	return models.dir.Sync()
+	if err := stage.dir.Sync(); err != nil {
+		return err
+	}
+	if err := installStagedModel(models, stageName, spec); err != nil {
+		return err
+	}
+	installed = true
+	return nil
 }
 
 type semanticBuildInput struct {
@@ -473,14 +705,14 @@ func pinSemanticScript(rt ToolRuntime, b *domainBinds) ([]string, error) {
 	return []string{"--ro-bind-fd", scriptFD, "/opt/semantic_mathlib.py", "--ro-bind-fd", siteFD, "/opt/venv-site"}, nil
 }
 
-func runSemanticBuildDomain(ctx context.Context, rt ToolRuntime, out *os.File, modelDir *PinnedDir, input []byte) ([]byte, error) {
+func runSemanticBuildDomain(ctx context.Context, rt ToolRuntime, out *os.File, model *verifiedEmbedModel, input []byte) ([]byte, error) {
 	var binds domainBinds
 	defer binds.close()
 	mounts, err := pinSemanticScript(rt, &binds)
 	if err != nil {
 		return nil, err
 	}
-	modelFD, err := binds.directory(modelDir)
+	modelArgs, err := model.bind(&binds)
 	if err != nil {
 		return nil, err
 	}
@@ -498,7 +730,8 @@ func runSemanticBuildDomain(ctx context.Context, rt ToolRuntime, out *os.File, m
 	})
 	args := domainArgs()
 	args = append(args, mounts...)
-	args = append(args, "--ro-bind-fd", modelFD, "/opt/model", "--bind-fd", outFD, "/opt/index.sqlite",
+	args = append(args, modelArgs...)
+	args = append(args, "--bind-fd", outFD, "/opt/index.sqlite",
 		"--setenv", "PYTHONPATH", "/opt/venv-site", "--setenv", "OPENBLAS_NUM_THREADS", "1",
 		"--setenv", "OMP_NUM_THREADS", "1", "--setenv", "MKL_NUM_THREADS", "1",
 		"--setenv", "TOKENIZERS_PARALLELISM", "false", "--chdir", "/opt", "--",
@@ -513,6 +746,11 @@ type semanticCandidate struct {
 	Signature string  `json:"signature"`
 	Line      int     `json:"line"`
 	Score     float64 `json:"score"`
+}
+
+func (c semanticCandidate) valid() bool {
+	return nonempty(c.Name) && nonempty(c.Module) && nonempty(c.Signature) &&
+		c.Line >= 1 && validSemanticScore(c.Score)
 }
 
 type semanticQueryRequest struct {
@@ -535,19 +773,53 @@ type semanticQueryRequest struct {
 }
 
 type semanticQueryDeps struct {
-	Runtime  ToolRuntime
-	DB       *PinnedDir
-	DBName   string
-	ModelDir *PinnedDir
-	Receipt  SemanticIndexReceipt
-	Query    string
-	Limit    int
+	Runtime ToolRuntime
+	DB      *PinnedDir
+	DBName  string
+	Model   *verifiedEmbedModel
+	Receipt SemanticIndexReceipt
+	Query   string
+	Limit   int
 }
 
 var semanticQueryFunc = runSemanticQueryDomain
+var semanticBuildFunc = runSemanticBuildDomain
+var semanticModelHook func()
 
 func validSemanticScore(score float64) bool {
 	return !math.IsNaN(score) && !math.IsInf(score, 0) && score >= -1.0 && score <= 2.0
+}
+
+func decodeSemanticCandidates(raw []byte, limit int) ([]semanticCandidate, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, fmt.Errorf("%w: malformed semantic query response", ErrInvalid)
+	}
+	var wire []struct {
+		Name      *string  `json:"name"`
+		Module    *string  `json:"module"`
+		Signature *string  `json:"signature"`
+		Line      *int     `json:"line"`
+		Score     *float64 `json:"score"`
+	}
+	if err := json.Unmarshal(trimmed, &wire, json.RejectUnknownMembers(true), jsontext.AllowDuplicateNames(false)); err != nil {
+		return nil, fmt.Errorf("%w: malformed semantic query response", ErrInvalid)
+	}
+	if len(wire) > limit {
+		return nil, fmt.Errorf("%w: excessive semantic candidates", ErrInvalid)
+	}
+	out := make([]semanticCandidate, 0, len(wire))
+	for _, item := range wire {
+		if item.Name == nil || item.Module == nil || item.Signature == nil || item.Line == nil || item.Score == nil {
+			return nil, fmt.Errorf("%w: incomplete semantic candidate", ErrInvalid)
+		}
+		c := semanticCandidate{Name: *item.Name, Module: *item.Module, Signature: *item.Signature, Line: *item.Line, Score: *item.Score}
+		if !c.valid() {
+			return nil, fmt.Errorf("%w: invalid semantic candidate", ErrInvalid)
+		}
+		out = append(out, c)
+	}
+	return out, nil
 }
 
 func runSemanticQueryDomain(ctx context.Context, deps semanticQueryDeps) ([]semanticCandidate, error) {
@@ -557,7 +829,7 @@ func runSemanticQueryDomain(ctx context.Context, deps semanticQueryDeps) ([]sema
 	if err != nil {
 		return nil, err
 	}
-	modelFD, err := binds.directory(deps.ModelDir)
+	modelArgs, err := deps.Model.bind(&binds)
 	if err != nil {
 		return nil, err
 	}
@@ -585,7 +857,8 @@ func runSemanticQueryDomain(ctx context.Context, deps semanticQueryDeps) ([]sema
 	}
 	args := domainArgs()
 	args = append(args, mounts...)
-	args = append(args, "--ro-bind-fd", modelFD, "/opt/model", "--ro-bind-fd", dbFD, "/opt/index.sqlite",
+	args = append(args, modelArgs...)
+	args = append(args, "--ro-bind-fd", dbFD, "/opt/index.sqlite",
 		"--setenv", "PYTHONPATH", "/opt/venv-site", "--setenv", "OPENBLAS_NUM_THREADS", "1",
 		"--setenv", "OMP_NUM_THREADS", "1", "--setenv", "MKL_NUM_THREADS", "1",
 		"--setenv", "TOKENIZERS_PARALLELISM", "false", "--chdir", "/opt", "--",
@@ -595,14 +868,13 @@ func runSemanticQueryDomain(ctx context.Context, deps semanticQueryDeps) ([]sema
 	if err != nil {
 		return nil, err
 	}
-	var out []semanticCandidate
-	if err := json.Unmarshal(raw, &out); err != nil || len(out) > deps.Limit {
-		return nil, fmt.Errorf("%w: malformed semantic query response", ErrInvalid)
+	out, err := decodeSemanticCandidates(raw, deps.Limit)
+	if err != nil {
+		return nil, err
 	}
-	for _, hit := range out {
-		if !nonempty(hit.Name) || !nonempty(hit.Module) || hit.Line < 1 || !validSemanticScore(hit.Score) {
-			return nil, fmt.Errorf("%w: invalid semantic candidate", ErrInvalid)
-		}
+	want := min(deps.Limit, deps.Receipt.RowCount)
+	if len(out) != want {
+		return nil, fmt.Errorf("%w: incomplete semantic candidate inventory", ErrInvalid)
 	}
 	return out, nil
 }
@@ -794,6 +1066,267 @@ type SemanticHit struct {
 	Sources   []string `json:"sources"`
 }
 
+type semanticBuildState struct {
+	spec        embedModelSpec
+	decls       PinnedDeclarations
+	pin         mathlibPin
+	lean        *PinnedDir
+	root        *PinnedDir
+	model       *verifiedEmbedModel
+	lexFinal    string
+	semFinal    string
+	receiptName string
+}
+
+func (s *semanticBuildState) close() error {
+	var errs []error
+	if s.model != nil {
+		errs = append(errs, s.model.close())
+	}
+	if s.root != nil {
+		errs = append(errs, s.root.Close())
+	}
+	if s.lean != nil {
+		errs = append(errs, s.lean.Close())
+	}
+	return errors.Join(errs...)
+}
+
+func openSemanticBuildState(ctx context.Context, trustDir, leanRoot string, spec embedModelSpec) (*semanticBuildState, error) {
+	if err := validateProvisionSpec(spec); err != nil {
+		return nil, err
+	}
+	if _, err := loadSemanticPolicy(trustDir); err != nil {
+		return nil, err
+	}
+	decls, err := ReadPinnedDeclarations(ctx, leanRoot)
+	if err != nil {
+		return nil, err
+	}
+	pin := mathlibPin{decls.ManifestSHA256, decls.MathlibRev}
+	lean, err := PinDir(leanRoot)
+	if err != nil {
+		return nil, err
+	}
+	if current, err := manifestPin(lean); err != nil || current != pin {
+		lean.Close()
+		return nil, fmt.Errorf("%w: changed manifest", ErrInvalid)
+	}
+	d, err := indexRoot(trustDir, true)
+	if err != nil {
+		lean.Close()
+		return nil, err
+	}
+	model, err := openVerifiedEmbedModel(d, spec)
+	if err != nil {
+		errors.Join(d.Close())
+		lean.Close()
+		return nil, err
+	}
+	st := &semanticBuildState{spec: spec, decls: decls, pin: pin, lean: lean, root: d, model: model,
+		lexFinal:    pin.hash + semanticSQLiteSuffix,
+		semFinal:    pin.hash + "-" + spec.SHA256 + semanticSQLiteSuffix,
+		receiptName: pin.hash + "-" + spec.SHA256 + semanticReceiptSuffix}
+	for _, name := range []string{st.lexFinal, st.semFinal, st.receiptName} {
+		info, lerr := d.root.Lstat(name)
+		if lerr == nil && !regular(info) || lerr != nil && !errors.Is(lerr, fs.ErrNotExist) {
+			st.close()
+			return nil, ErrUnsafePath
+		}
+	}
+	return st, nil
+}
+
+func buildLexicalTemp(ctx context.Context, d *PinnedDir, pin mathlibPin, hits []LoogleHit) (string, *os.File, string, error) {
+	name := ".building-loogle-" + rand.Text()
+	f, err := d.openRegular(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", nil, "", err
+	}
+	fail := func(cause error) (string, *os.File, string, error) {
+		f.Close()
+		_ = d.root.Remove(name)
+		return "", nil, "", cause
+	}
+	if _, err = populateIndexFromHits(ctx, f, pin, hits); err != nil {
+		return fail(err)
+	}
+	if err = errors.Join(f.Sync(), d.checkFile(f, name)); err != nil {
+		return fail(err)
+	}
+	sha, size, err := hashOpenFile(f)
+	if err != nil {
+		return fail(err)
+	}
+	if st, serr := f.Stat(); serr != nil || st.Size() != size || !checkPrivateMode(st) {
+		return fail(fmt.Errorf("%w: build output changed", ErrInvalid))
+	}
+	return name, f, sha, nil
+}
+
+func runBuildDomainAndVerify(ctx context.Context, rt ToolRuntime, st *semanticBuildState, semName string, sf *os.File, input []byte) (semanticBuildSummary, error) {
+	var summary semanticBuildSummary
+	if semanticModelHook != nil {
+		semanticModelHook()
+	}
+	summaryRaw, runErr := semanticBuildFunc(ctx, rt, sf, st.model, input)
+	if verifyErr := st.model.verify(); verifyErr != nil {
+		return summary, verifyErr
+	}
+	if runErr != nil {
+		return summary, runErr
+	}
+	if err := novelty.Decode(summaryRaw, &summary); err != nil || summary.RowCount != len(st.decls.Hits) ||
+		!hash64Pattern.MatchString(summary.VectorsSHA256) {
+		return summary, fmt.Errorf("%w: malformed semantic build summary", ErrInvalid)
+	}
+	for _, side := range []string{semName + "-wal", semName + "-shm", semName + "-journal"} {
+		if _, lerr := st.root.root.Lstat(side); !errors.Is(lerr, fs.ErrNotExist) {
+			return summary, fmt.Errorf("%w: sqlite sidecar published", ErrInvalid)
+		}
+	}
+	return summary, nil
+}
+
+type semanticRowKey struct {
+	name, module, signature string
+	line                    int
+}
+
+type canonicalVectorRow struct {
+	Line      int    `json:"line"`
+	Module    string `json:"module"`
+	Name      string `json:"name"`
+	Signature string `json:"signature"`
+	Vector    string `json:"vector"`
+}
+
+func expectedSemanticRows(hits []LoogleHit) map[semanticRowKey]bool {
+	out := make(map[semanticRowKey]bool, len(hits))
+	for _, hit := range hits {
+		out[semanticRowKey{hit.Name, hit.Module, hit.Signature, hit.Line}] = true
+	}
+	return out
+}
+
+func computeVectorsSHA256(rows []canonicalVectorRow) (string, error) {
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if a.Module != b.Module {
+			return a.Module < b.Module
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.Signature < b.Signature
+	})
+	h := sha256.New()
+	for _, row := range rows {
+		raw, err := novelty.Canonical(row)
+		if err != nil {
+			return "", err
+		}
+		h.Write(raw)
+		h.Write([]byte{'\n'})
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+func verifySemanticEntries(ctx context.Context, db *sql.DB, decls PinnedDeclarations, spec embedModelSpec, summary semanticBuildSummary) error {
+	expected := expectedSemanticRows(decls.Hits)
+	rows, err := db.QueryContext(ctx, `SELECT name,module,signature,line,vector FROM entries`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := map[semanticRowKey]bool{}
+	var vectors []canonicalVectorRow
+	for rows.Next() {
+		var hit LoogleHit
+		var vec []byte
+		if err = rows.Scan(&hit.Name, &hit.Module, &hit.Signature, &hit.Line, &vec); err != nil {
+			return err
+		}
+		key := semanticRowKey{hit.Name, hit.Module, hit.Signature, hit.Line}
+		if !expected[key] || seen[key] || len(vec) != spec.Dims {
+			return fmt.Errorf("%w: semantic entries inventory mismatch", ErrInvalid)
+		}
+		seen[key] = true
+		vectors = append(vectors, canonicalVectorRow{Line: hit.Line, Module: hit.Module, Name: hit.Name,
+			Signature: hit.Signature, Vector: base64.StdEncoding.EncodeToString(vec)})
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if len(seen) != len(expected) || len(seen) != summary.RowCount {
+		return fmt.Errorf("%w: semantic entries row count mismatch", ErrInvalid)
+	}
+	got, err := computeVectorsSHA256(vectors)
+	if err != nil || got != summary.VectorsSHA256 {
+		return fmt.Errorf("%w: semantic vectors digest mismatch", ErrInvalid)
+	}
+	return nil
+}
+
+func verifySemanticDeclarations(ctx context.Context, db *sql.DB, decls PinnedDeclarations, summary semanticBuildSummary) error {
+	expected := expectedSemanticRows(decls.Hits)
+	rows, err := db.QueryContext(ctx, `SELECT name,module,signature,line FROM declarations`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := map[semanticRowKey]bool{}
+	var hits []LoogleHit
+	for rows.Next() {
+		var hit LoogleHit
+		if err = rows.Scan(&hit.Name, &hit.Module, &hit.Signature, &hit.Line); err != nil {
+			return err
+		}
+		key := semanticRowKey{hit.Name, hit.Module, hit.Signature, hit.Line}
+		if !expected[key] || seen[key] {
+			return fmt.Errorf("%w: semantic declarations inventory mismatch", ErrInvalid)
+		}
+		seen[key] = true
+		hits = append(hits, hit)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if len(seen) != len(expected) || len(seen) != summary.RowCount {
+		return fmt.Errorf("%w: semantic declarations row count mismatch", ErrInvalid)
+	}
+	got, err := declarationsSHA256(hits)
+	if err != nil || got != decls.DeclarationsSHA256 {
+		return fmt.Errorf("%w: semantic declarations digest mismatch", ErrInvalid)
+	}
+	return nil
+}
+
+func verifyBuiltSemanticSQLite(ctx context.Context, sf *os.File, st *semanticBuildState, summary semanticBuildSummary) error {
+	db, err := openSQLite(sf, true)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	receipt := SemanticIndexReceipt{
+		ManifestSHA256: st.decls.ManifestSHA256, MathlibRev: st.decls.MathlibRev,
+		PreludeSHA256: st.decls.PreludeSHA256, DeclarationsSHA256: st.decls.DeclarationsSHA256,
+		EmbedModelID: st.spec.ID, EmbedModelRev: st.spec.Revision, EmbedModelSHA256: st.spec.SHA256,
+		Dims: st.spec.Dims, Quantization: st.spec.Quantization, RowCount: summary.RowCount,
+		VectorsSHA256: summary.VectorsSHA256,
+	}
+	if err = verifySemanticMetadata(ctx, db, st.pin, st.spec, receipt); err != nil {
+		return err
+	}
+	if err = verifySemanticEntries(ctx, db, st.decls, st.spec, summary); err != nil {
+		return err
+	}
+	return verifySemanticDeclarations(ctx, db, st.decls, summary)
+}
+
 func BuildSemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoot string) (SemanticIndexReceipt, error) {
 	return buildSemanticMathlib(ctx, rt, trustDir, leanRoot, pinnedEmbeddedModel)
 }
@@ -803,127 +1336,53 @@ func buildSemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoo
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	if spec.SHA256 != spec.manifestSHA256() {
-		return out, ErrInvalid
-	}
-	policy, err := loadSemanticPolicy(trustDir)
+	st, err := openSemanticBuildState(ctx, trustDir, leanRoot, spec)
 	if err != nil {
 		return out, err
 	}
-	decls, err := ReadPinnedDeclarations(ctx, leanRoot)
+	defer st.close()
+	lexName, lexF, lexSHA, err := buildLexicalTemp(ctx, st.root, st.pin, st.decls.Hits)
 	if err != nil {
 		return out, err
 	}
-	pin := mathlibPin{decls.ManifestSHA256, decls.MathlibRev}
-	lean, err := PinDir(leanRoot)
+	defer func() { lexF.Close(); _ = st.root.root.Remove(lexName) }()
+	semName := ".building-semantic-" + rand.Text()
+	semF, err := st.root.openRegular(semName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return out, err
 	}
-	defer lean.Close()
-	if current, err := manifestPin(lean); err != nil || current != pin {
-		return out, fmt.Errorf("%w: changed manifest", ErrInvalid)
-	}
-	d, err := indexRoot(trustDir, true)
-	if err != nil {
-		return out, err
-	}
-	defer d.Close()
-	modelDir, err := verifyEmbedModelFiles(d, spec)
-	if err != nil {
-		return out, err
-	}
-	defer modelDir.Close()
-	lexFinal := pin.hash + semanticSQLiteSuffix
-	semFinal := pin.hash + "-" + spec.SHA256 + semanticSQLiteSuffix
-	receiptName := pin.hash + "-" + spec.SHA256 + semanticReceiptSuffix
-	for _, final := range []string{lexFinal, semFinal, receiptName} {
-		st, lerr := d.root.Lstat(final)
-		if lerr == nil && !regular(st) || lerr != nil && !errors.Is(lerr, fs.ErrNotExist) {
-			return out, ErrUnsafePath
-		}
-	}
-	lexTmp := ".building-loogle-" + rand.Text()
-	lf, err := d.openRegular(lexTmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return out, err
-	}
-	lexRenamed := false
-	defer func() {
-		lf.Close()
-		if !lexRenamed {
-			_ = d.root.Remove(lexTmp)
-		}
-	}()
-	if _, err = populateIndexFromHits(ctx, lf, pin, decls.Hits); err != nil {
-		return out, err
-	}
-	if err = lf.Sync(); err != nil {
-		return out, err
-	}
-	if err = d.checkFile(lf, lexTmp); err != nil {
-		return out, err
-	}
-	lexSHA, lexSize, err := hashOpenFile(lf)
-	if err != nil {
-		return out, err
-	}
-	if st, serr := lf.Stat(); serr != nil || st.Size() != lexSize || !checkPrivateMode(st) {
-		return out, fmt.Errorf("%w: build output changed", ErrInvalid)
-	}
-
-	semTmp := ".building-semantic-" + rand.Text()
-	sf, err := d.openRegular(semTmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return out, err
-	}
-	semRenamed := false
-	defer func() {
-		sf.Close()
-		if !semRenamed {
-			_ = d.root.Remove(semTmp)
-		}
-	}()
+	defer func() { semF.Close(); _ = st.root.root.Remove(semName) }()
 	body := semanticBuildInput{
-		SchemaVersion: SemanticIndexDBSchema, ManifestSHA256: decls.ManifestSHA256,
-		MathlibRev: decls.MathlibRev, PreludeSHA256: decls.PreludeSHA256,
-		DeclarationsSHA256: decls.DeclarationsSHA256, EmbedModelID: spec.ID,
+		SchemaVersion: SemanticIndexDBSchema, ManifestSHA256: st.decls.ManifestSHA256,
+		MathlibRev: st.decls.MathlibRev, PreludeSHA256: st.decls.PreludeSHA256,
+		DeclarationsSHA256: st.decls.DeclarationsSHA256, EmbedModelID: spec.ID,
 		EmbedModelRev: spec.Revision, EmbedModelSHA256: spec.SHA256,
-		Dims: spec.Dims, Quantization: spec.Quantization, Declarations: decls.Hits,
+		Dims: spec.Dims, Quantization: spec.Quantization, Declarations: st.decls.Hits,
 	}
 	input, err := novelty.Canonical(body)
 	if err != nil {
 		return out, err
 	}
-	summaryRaw, err := runSemanticBuildDomain(ctx, rt, sf, modelDir, input)
+	summary, err := runBuildDomainAndVerify(ctx, rt, st, semName, semF, input)
 	if err != nil {
 		return out, err
 	}
-	var summary semanticBuildSummary
-	if err := json.Unmarshal(summaryRaw, &summary); err != nil || summary.RowCount != len(decls.Hits) ||
-		!hash64Pattern.MatchString(summary.VectorsSHA256) {
-		return out, fmt.Errorf("%w: malformed semantic build summary", ErrInvalid)
-	}
-	for _, side := range []string{semTmp + "-wal", semTmp + "-shm", semTmp + "-journal"} {
-		if _, lerr := d.root.Lstat(side); !errors.Is(lerr, fs.ErrNotExist) {
-			return out, fmt.Errorf("%w: sqlite sidecar published", ErrInvalid)
-		}
-	}
-	if err = sf.Sync(); err != nil {
+	if err = errors.Join(semF.Sync(), st.root.checkFile(semF, semName)); err != nil {
 		return out, err
 	}
-	if err = d.checkFile(sf, semTmp); err != nil {
-		return out, err
-	}
-	sqliteSHA, sqliteSize, err := hashOpenFile(sf)
+	sqliteSHA, sqliteSize, err := hashOpenFile(semF)
 	if err != nil {
 		return out, err
 	}
-	if st, serr := sf.Stat(); serr != nil || st.Size() != sqliteSize || !checkPrivateMode(st) {
+	if info, serr := semF.Stat(); serr != nil || info.Size() != sqliteSize || !checkPrivateMode(info) {
 		return out, fmt.Errorf("%w: build output changed", ErrInvalid)
 	}
+	if err = verifyBuiltSemanticSQLite(ctx, semF, st, summary); err != nil {
+		return out, err
+	}
 	receipt := SemanticIndexReceipt{
-		ManifestSHA256: decls.ManifestSHA256, MathlibRev: decls.MathlibRev,
-		PreludeSHA256: decls.PreludeSHA256, DeclarationsSHA256: decls.DeclarationsSHA256,
+		ManifestSHA256: st.decls.ManifestSHA256, MathlibRev: st.decls.MathlibRev,
+		PreludeSHA256: st.decls.PreludeSHA256, DeclarationsSHA256: st.decls.DeclarationsSHA256,
 		EmbedModelID: spec.ID, EmbedModelRev: spec.Revision, EmbedModelSHA256: spec.SHA256,
 		Dims: spec.Dims, Quantization: spec.Quantization, RowCount: summary.RowCount,
 		VectorsSHA256: summary.VectorsSHA256, SQLiteSHA256: sqliteSHA, LoogleSQLiteSHA256: lexSHA,
@@ -931,112 +1390,118 @@ func buildSemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoo
 	if err = receipt.Validate(); err != nil {
 		return out, err
 	}
-	dbCheck, err := openSQLite(sf, true)
-	if err != nil {
-		return out, err
-	}
-	err = verifySemanticMetadata(ctx, dbCheck, pin, spec, receipt)
-	dbCheck.Close()
-	if err != nil {
-		return out, err
-	}
-	if err = verifyPinnedClean(ctx, leanRoot, pin); err != nil {
-		return out, err
-	}
-	if err = d.root.Rename(lexTmp, lexFinal); err != nil {
-		return out, err
-	}
-	lexRenamed = true
-	if err = d.root.Rename(semTmp, semFinal); err != nil {
-		return out, err
-	}
-	semRenamed = true
-	if err = d.dir.Sync(); err != nil {
-		return out, err
-	}
-	if err = errors.Join(d.checkFile(lf, lexFinal), d.checkFile(sf, semFinal)); err != nil {
-		return out, err
-	}
-	envelope := SemanticIndexEnvelope{SchemaVersion: SemanticIndexEnvelopeSchema, Receipt: receipt, Signature: []byte{}}
-	envelope.Signature, err = novelty.SignV3(trustDir, policy, novelty.V4SemanticIndex, envelope)
-	if err != nil {
-		return out, ErrInvalid
-	}
-	if err = envelope.Verify(policy); err != nil {
-		return out, err
-	}
-	rawEnv, err := novelty.Canonical(envelope)
-	if err != nil {
-		return out, err
-	}
-	if err = d.WriteAtomic(receiptName, rawEnv); err != nil {
+	if err = publishSemanticBuildRP(ctx, trustDir, st, lexName, semName, lexF, semF, receipt); err != nil {
 		return out, err
 	}
 	return receipt, nil
 }
 
-func QuerySemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoot, query string, limit int, hybrid bool) ([]SemanticHit, error) {
-	return querySemanticMathlib(ctx, rt, trustDir, leanRoot, query, limit, hybrid, pinnedEmbeddedModel)
-}
-
-func querySemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoot, query string, limit int, hybrid bool, spec embedModelSpec) ([]SemanticHit, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+func publishSemanticBuildRP(ctx context.Context, trustDir string, st *semanticBuildState, lexName, semName string,
+	lexF, semF *os.File, receipt SemanticIndexReceipt) error {
+	if err := verifyPinnedClean(ctx, st.lean.path, st.pin); err != nil {
+		return err
 	}
-	if !nonempty(strings.TrimSpace(query)) || !utf8.ValidString(query) || len(query) > semanticQueryMaxBytes ||
-		limit < 1 || limit > 50 || spec.SHA256 != spec.manifestSHA256() {
-		return nil, ErrInvalid
+	if err := st.root.root.Rename(lexName, st.lexFinal); err != nil {
+		return err
+	}
+	if err := st.root.root.Rename(semName, st.semFinal); err != nil {
+		return err
+	}
+	if err := st.root.dir.Sync(); err != nil {
+		return err
+	}
+	if err := errors.Join(st.root.checkFile(lexF, st.lexFinal), st.root.checkFile(semF, st.semFinal)); err != nil {
+		return err
 	}
 	policy, err := loadSemanticPolicy(trustDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	lean, err := PinDir(leanRoot)
+	envelope := SemanticIndexEnvelope{SchemaVersion: SemanticIndexEnvelopeSchema, Receipt: receipt, Signature: []byte{}}
+	envelope.Signature, err = novelty.SignV3(trustDir, policy, novelty.V4SemanticIndex, envelope)
 	if err != nil {
-		return nil, err
+		return ErrInvalid
 	}
-	defer lean.Close()
-	pin, err := manifestPin(lean)
+	if err = envelope.Verify(policy); err != nil {
+		return err
+	}
+	rawEnv, err := novelty.Canonical(envelope)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	d, err := indexRoot(trustDir, false)
-	if err != nil {
-		return nil, err
+	return st.root.WriteAtomic(st.receiptName, rawEnv)
+}
+
+type semanticQueryState struct {
+	pin     mathlibPin
+	lean    *PinnedDir
+	root    *PinnedDir
+	receipt SemanticIndexReceipt
+	model   *verifiedEmbedModel
+	semF    *os.File
+	semKey  openStat
+	dbName  string
+	semDB   *sql.DB
+}
+
+func (s *semanticQueryState) close() error {
+	var errs []error
+	if s.semDB != nil {
+		errs = append(errs, s.semDB.Close())
 	}
-	defer d.Close()
+	if s.semF != nil {
+		errs = append(errs, s.semF.Close())
+	}
+	if s.model != nil {
+		errs = append(errs, s.model.close())
+	}
+	if s.root != nil {
+		errs = append(errs, s.root.Close())
+	}
+	if s.lean != nil {
+		errs = append(errs, s.lean.Close())
+	}
+	return errors.Join(errs...)
+}
+
+func validateSemanticQuery(ctx context.Context, query string, limit int, spec embedModelSpec) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !nonempty(strings.TrimSpace(query)) || !utf8.ValidString(query) || len(query) > semanticQueryMaxBytes ||
+		limit < 1 || limit > 50 || spec.SHA256 != spec.manifestSHA256() {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func loadVerifiedSemanticReceipt(trustDir string, d *PinnedDir, lean *PinnedDir, pin mathlibPin, spec embedModelSpec, policy novelty.Policy) (SemanticIndexReceipt, error) {
 	receiptName := pin.hash + "-" + spec.SHA256 + semanticReceiptSuffix
 	rf, _, err := openPrivate(d, receiptName)
 	if err != nil {
-		return nil, err
+		return SemanticIndexReceipt{}, err
 	}
 	rawReceipt, err := d.readOpen(rf, receiptName, 1<<20)
 	rf.Close()
 	if err != nil {
-		return nil, err
+		return SemanticIndexReceipt{}, err
 	}
 	var envelope SemanticIndexEnvelope
 	if err = novelty.Decode(rawReceipt, &envelope); err != nil || envelope.Verify(policy) != nil {
-		return nil, fmt.Errorf("%w: semantic receipt rejected", ErrInvalid)
+		return SemanticIndexReceipt{}, fmt.Errorf("%w: semantic receipt rejected", ErrInvalid)
 	}
 	receipt := envelope.Receipt
 	if receipt.ManifestSHA256 != pin.hash || receipt.MathlibRev != pin.rev ||
 		receipt.EmbedModelID != spec.ID || receipt.EmbedModelRev != spec.Revision ||
 		receipt.EmbedModelSHA256 != spec.SHA256 || receipt.Dims != spec.Dims ||
 		receipt.Quantization != spec.Quantization {
-		return nil, fmt.Errorf("%w: stale semantic receipt", ErrInvalid)
+		return SemanticIndexReceipt{}, fmt.Errorf("%w: stale semantic receipt", ErrInvalid)
 	}
-	modelDir, err := verifyEmbedModelFiles(d, spec)
-	if err != nil {
-		return nil, err
-	}
-	defer modelDir.Close()
-	dbName := pin.hash + "-" + spec.SHA256 + semanticSQLiteSuffix
-	semF, semKey, err := openPrivate(d, dbName)
-	if err != nil {
-		return nil, err
-	}
-	defer semF.Close()
+	return receipt, nil
+}
+
+func verifySemanticDBCache(ctx context.Context, trustDir string, d *PinnedDir, semF *os.File, semKey openStat, dbName string,
+	pin mathlibPin, spec embedModelSpec, receipt SemanticIndexReceipt) error {
 	cacheKey := semanticCacheKey{
 		trustDir: trustDir, dbName: dbName, dev: semKey.dev, ino: semKey.ino,
 		ctimeSec: semKey.ctimeSec, ctimeNsec: semKey.ctimeNsec, size: semKey.size,
@@ -1045,111 +1510,207 @@ func querySemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoo
 	semanticDBCache.mu.Lock()
 	cached := semanticDBCache.ok[cacheKey]
 	semanticDBCache.mu.Unlock()
-	if !cached {
-		semSHA, semSize, err := hashOpenFile(semF)
-		if err != nil {
-			return nil, err
-		}
-		if semSize != semKey.size || semSHA != receipt.SQLiteSHA256 {
-			return nil, fmt.Errorf("%w: semantic sqlite digest rejected", ErrInvalid)
-		}
-		checkDB, err := openSQLite(semF, true)
-		if err != nil {
-			return nil, err
-		}
-		err = verifySemanticMetadata(ctx, checkDB, pin, spec, receipt)
-		checkDB.Close()
-		if err != nil {
-			return nil, err
-		}
-		semanticDBCache.mu.Lock()
-		semanticDBCache.ok[cacheKey] = true
-		semanticDBCache.mu.Unlock()
+	if cached {
+		return nil
+	}
+	semSHA, semSize, err := hashOpenFile(semF)
+	if err != nil {
+		return err
+	}
+	if semSize != semKey.size || semSHA != receipt.SQLiteSHA256 {
+		return fmt.Errorf("%w: semantic sqlite digest rejected", ErrInvalid)
+	}
+	checkDB, err := openSQLite(semF, true)
+	if err != nil {
+		return err
+	}
+	err = verifySemanticMetadata(ctx, checkDB, pin, spec, receipt)
+	checkDB.Close()
+	if err != nil {
+		return err
+	}
+	semanticDBCache.mu.Lock()
+	semanticDBCache.ok[cacheKey] = true
+	semanticDBCache.mu.Unlock()
+	return nil
+}
+
+func openSemanticQueryState(ctx context.Context, trustDir, leanRoot string, spec embedModelSpec) (*semanticQueryState, error) {
+	policy, err := loadSemanticPolicy(trustDir)
+	if err != nil {
+		return nil, err
+	}
+	lean, err := PinDir(leanRoot)
+	if err != nil {
+		return nil, err
+	}
+	pin, err := manifestPin(lean)
+	if err != nil {
+		lean.Close()
+		return nil, err
+	}
+	d, err := indexRoot(trustDir, false)
+	if err != nil {
+		lean.Close()
+		return nil, err
+	}
+	st := &semanticQueryState{pin: pin, lean: lean, root: d}
+	receipt, err := loadVerifiedSemanticReceipt(trustDir, d, lean, pin, spec, policy)
+	if err != nil {
+		st.close()
+		return nil, err
+	}
+	st.receipt = receipt
+	model, err := openVerifiedEmbedModel(d, spec)
+	if err != nil {
+		st.close()
+		return nil, err
+	}
+	st.model = model
+	dbName := pin.hash + "-" + spec.SHA256 + semanticSQLiteSuffix
+	semF, semKey, err := openPrivate(d, dbName)
+	if err != nil {
+		st.close()
+		return nil, err
+	}
+	st.semF, st.semKey, st.dbName = semF, semKey, dbName
+	if err = verifySemanticDBCache(ctx, trustDir, d, semF, semKey, dbName, pin, spec, receipt); err != nil {
+		st.close()
+		return nil, err
 	}
 	semDB, err := openSQLite(semF, true)
 	if err != nil {
+		st.close()
 		return nil, err
 	}
-	defer semDB.Close()
+	st.semDB = semDB
+	return st, nil
+}
 
-	var lexHits []LoogleHit
+func lexicalSemanticHits(ctx context.Context, st *semanticQueryState, query string, limit int) ([]LoogleHit, bool, error) {
+	lexName := st.pin.hash + semanticSQLiteSuffix
+	lf, lexKey, err := openPrivate(st.root, lexName)
+	if err != nil {
+		return nil, false, err
+	}
+	defer lf.Close()
+	lexSHA, lexSize, err := hashOpenFile(lf)
+	if err != nil {
+		return nil, false, err
+	}
+	if lexSize != lexKey.size || lexSHA != st.receipt.LoogleSQLiteSHA256 {
+		return nil, false, fmt.Errorf("%w: lexical inventory digest rejected", ErrInvalid)
+	}
+	q, parseErr := parseType(query, true)
 	lexIneligible := false
-	if hybrid && receipt.LoogleSQLiteSHA256 == "" {
-		return nil, fmt.Errorf("%w: hybrid query requires authenticated lexical inventory", ErrInvalid)
-	}
-	if hybrid {
-		lexName := pin.hash + semanticSQLiteSuffix
-		lf, lexKey, err := openPrivate(d, lexName)
+	var hits []LoogleHit
+	if parseErr != nil {
+		if !errors.Is(parseErr, ErrLoogleSyntaxIneligible) {
+			return nil, false, fmt.Errorf("%w: invalid lexical query", ErrInvalid)
+		}
+		lexIneligible = true
+	} else {
+		lexDB, err := openSQLite(lf, true)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		lexSHA, lexSize, err := hashOpenFile(lf)
+		hits, err = searchIndex(ctx, lexDB, st.pin, q, limit)
+		lexDB.Close()
 		if err != nil {
-			lf.Close()
-			return nil, err
+			return nil, false, err
 		}
-		if lexSize != lexKey.size || lexSHA != receipt.LoogleSQLiteSHA256 {
-			lf.Close()
-			return nil, fmt.Errorf("%w: lexical inventory digest rejected", ErrInvalid)
-		}
-		q, parseErr := parseType(query, true)
-		if parseErr != nil {
-			if errors.Is(parseErr, ErrLoogleSyntaxIneligible) {
-				lexIneligible = true
-			} else {
-				lf.Close()
-				return nil, fmt.Errorf("%w: invalid lexical query", ErrInvalid)
+		for _, hit := range hits {
+			ok, err := semanticEntryExists(ctx, st.semDB, hit.Name, hit.Module, hit.Signature, hit.Line)
+			if err != nil || !ok {
+				return nil, false, fmt.Errorf("%w: lexical row not authenticated by signed semantic index", ErrInvalid)
 			}
-		} else {
-			lexDB, err := openSQLite(lf, true)
-			if err != nil {
-				lf.Close()
-				return nil, err
-			}
-			hits, err := searchIndex(ctx, lexDB, pin, q, limit)
-			lexDB.Close()
-			if err != nil {
-				lf.Close()
-				return nil, err
-			}
-			for _, hit := range hits {
-				ok, err := semanticEntryExists(ctx, semDB, hit.Name, hit.Module, hit.Signature, hit.Line)
-				if err != nil || !ok {
-					lf.Close()
-					return nil, fmt.Errorf("%w: lexical row not authenticated by signed semantic index", ErrInvalid)
-				}
-			}
-			lexHits = hits
 		}
-		if err = d.checkFile(lf, lexName); err != nil {
-			lf.Close()
-			return nil, err
-		}
-		if st, serr := lf.Stat(); serr != nil || !lexKey.matches(st) {
-			lf.Close()
-			return nil, ErrUnsafePath
-		}
-		lf.Close()
 	}
+	if err = st.root.checkFile(lf, lexName); err != nil {
+		return nil, false, err
+	}
+	if info, serr := lf.Stat(); serr != nil || !lexKey.matches(info) {
+		return nil, false, ErrUnsafePath
+	}
+	return hits, lexIneligible, nil
+}
 
+func runSemanticQueryCandidates(ctx context.Context, rt ToolRuntime, st *semanticQueryState, query string, limit int) ([]semanticCandidate, error) {
+	if semanticModelHook != nil {
+		semanticModelHook()
+	}
 	candidates, err := semanticQueryFunc(ctx, semanticQueryDeps{
-		Runtime: rt, DB: d, DBName: dbName, ModelDir: modelDir,
-		Receipt: receipt, Query: query, Limit: limit,
+		Runtime: rt, DB: st.root, DBName: st.dbName, Model: st.model,
+		Receipt: st.receipt, Query: query, Limit: limit,
 	})
+	if verifyErr := st.model.verify(); verifyErr != nil {
+		return nil, verifyErr
+	}
 	if err != nil {
 		return nil, err
 	}
-	if len(candidates) > limit {
-		return nil, fmt.Errorf("%w: excessive semantic candidates", ErrInvalid)
+	want := min(limit, st.receipt.RowCount)
+	if len(candidates) != want {
+		return nil, fmt.Errorf("%w: incomplete semantic candidate inventory", ErrInvalid)
 	}
 	for _, c := range candidates {
-		if !nonempty(c.Name) || !nonempty(c.Module) || c.Line < 1 || !validSemanticScore(c.Score) {
+		if !c.valid() {
 			return nil, fmt.Errorf("%w: invalid semantic candidate", ErrInvalid)
 		}
-		ok, err := semanticEntryExists(ctx, semDB, c.Name, c.Module, c.Signature, c.Line)
+		ok, err := semanticEntryExists(ctx, st.semDB, c.Name, c.Module, c.Signature, c.Line)
 		if err != nil || !ok {
 			return nil, fmt.Errorf("%w: semantic candidate not in signed entries", ErrInvalid)
 		}
+	}
+	return candidates, nil
+}
+
+func verifySemanticQueryPost(st *semanticQueryState) error {
+	if err := st.root.checkFile(st.semF, st.dbName); err != nil {
+		return err
+	}
+	if info, err := st.semF.Stat(); err != nil || !st.semKey.matches(info) {
+		return ErrUnsafePath
+	}
+	if err := st.model.verify(); err != nil {
+		return err
+	}
+	if err := st.root.Verify(); err != nil {
+		return err
+	}
+	if current, err := manifestPin(st.lean); err != nil || current != st.pin {
+		return fmt.Errorf("%w: changed manifest", ErrInvalid)
+	}
+	return st.lean.Verify()
+}
+
+func QuerySemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoot, query string, limit int, hybrid bool) ([]SemanticHit, error) {
+	return querySemanticMathlib(ctx, rt, trustDir, leanRoot, query, limit, hybrid, pinnedEmbeddedModel)
+}
+
+func querySemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoot, query string, limit int, hybrid bool, spec embedModelSpec) ([]SemanticHit, error) {
+	if err := validateSemanticQuery(ctx, query, limit, spec); err != nil {
+		return nil, err
+	}
+	st, err := openSemanticQueryState(ctx, trustDir, leanRoot, spec)
+	if err != nil {
+		return nil, err
+	}
+	defer st.close()
+	var lexHits []LoogleHit
+	lexIneligible := false
+	if hybrid {
+		if st.receipt.LoogleSQLiteSHA256 == "" {
+			return nil, fmt.Errorf("%w: hybrid query requires authenticated lexical inventory", ErrInvalid)
+		}
+		lexHits, lexIneligible, err = lexicalSemanticHits(ctx, st, query, limit)
+		if err != nil {
+			return nil, err
+		}
+	}
+	candidates, err := runSemanticQueryCandidates(ctx, rt, st, query, limit)
+	if err != nil {
+		return nil, err
 	}
 	var out []SemanticHit
 	if !hybrid || lexIneligible || len(lexHits) == 0 {
@@ -1163,22 +1724,7 @@ func querySemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoo
 	if err = validateSemanticHits(out); err != nil {
 		return nil, err
 	}
-	if err = d.checkFile(semF, dbName); err != nil {
-		return nil, err
-	}
-	if st, serr := semF.Stat(); serr != nil || !semKey.matches(st) {
-		return nil, ErrUnsafePath
-	}
-	if err = modelDir.Verify(); err != nil {
-		return nil, err
-	}
-	if err = d.Verify(); err != nil {
-		return nil, err
-	}
-	if current, err := manifestPin(lean); err != nil || current != pin {
-		return nil, fmt.Errorf("%w: changed manifest", ErrInvalid)
-	}
-	if err = lean.Verify(); err != nil {
+	if err = verifySemanticQueryPost(st); err != nil {
 		return nil, err
 	}
 	return out, nil

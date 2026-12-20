@@ -173,6 +173,11 @@ def test_real_onnxruntime_and_tokenizer_inside_bwrap_offline(tmp_path: Path) -> 
         assert connection.execute("SELECT COUNT(*) FROM declarations").fetchone()[0] == 3
         assert connection.execute("SELECT COUNT(*) FROM metadata").fetchone()[0] == 1
         assert connection.execute("SELECT vectors_sha256 FROM metadata").fetchone()[0] == summary["vectors_sha256"]
+        index = connection.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='entries' AND name='idx_entries_identity'"
+        ).fetchone()
+        assert index is not None
+        assert "CREATE INDEX idx_entries_identity ON entries(name, module, line, signature)" in index[1]
     finally:
         connection.close()
     expected = {
@@ -199,6 +204,18 @@ def test_real_onnxruntime_and_tokenizer_inside_bwrap_offline(tmp_path: Path) -> 
     assert len(hits) == 2
     assert hits[0]["score"] >= hits[1]["score"]
     assert all(h["name"] in {d["name"] for d in declarations} for h in hits)
+    # Chunked streaming scoring parity (chunk size 1 vs default 8192).
+    embedder = sm.load_embedder(str(work / "model"))
+    direct = sm.query_index("alpha beta", str(db_path), embedder, expected, 2)
+    assert direct == hits
+    saved_chunk = sm.QUERY_CHUNK_SIZE
+    try:
+        sm.QUERY_CHUNK_SIZE = 1
+        chunked = sm.query_index("alpha beta", str(db_path), embedder, expected, 2)
+    finally:
+        sm.QUERY_CHUNK_SIZE = saved_chunk
+    assert chunked == direct
+    assert sm.QUERY_CHUNK_SIZE == 8192
     # Build and query succeeded inside a network-less PID/IPC namespace.
     assert first.returncode == 0 and second.returncode == 0
 
@@ -211,3 +228,10 @@ def test_real_embedder_pinned_mode_rejects_missing_dims(tmp_path: Path) -> None:
     # Loading and querying are strictly deterministic and single-threaded.
     again = embedder(["alpha beta", "gamma"])
     assert vectors == again
+    for bad in ([[float("nan"), 0.0, 0.0, 0.0]], [[float("inf"), 0.0, 0.0, 0.0]]):
+        try:
+            sm._quantize_many(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("non-finite embedding accepted")

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -950,13 +951,11 @@ func TestTrustProofInstallAndOfflineIndex(t *testing.T) {
 	lean := filepath.Join(home, "verification/lean")
 	elan := filepath.Join(home, ".elan")
 	t.Setenv("ELAN_HOME", elan)
-	rev := strings.Repeat("a", 40)
 	for path, body := range map[string]string{
-		filepath.Join(lean, "lake-manifest.json"):                                    `{"packages":[{"name":"mathlib","rev":"` + rev + `"}]}`,
 		filepath.Join(lean, "lean-toolchain"):                                        "test/lean:v1\n",
 		filepath.Join(elan, "toolchains/test--lean---v1/src/lean/Init/Prelude.lean"): "def identity (n : Nat) : Nat := n\n",
-		filepath.Join(lean, ".lake/packages/mathlib/.git/HEAD"):                      rev + "\n",
-		filepath.Join(lean, ".lake/packages/mathlib/Mathlib/Example.lean"):           "def sample (xs : List Nat) : Nat := 0\n",
+		filepath.Join(lean, ".lake/packages/mathlib/Mathlib/A.lean"):                 "def alpha (xs : List Nat) : Nat := 0\n",
+		filepath.Join(lean, ".lake/packages/mathlib/Mathlib/A/B.lean"):               "def beta (xs : List Nat) : Nat := 0\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
@@ -964,6 +963,28 @@ func TestTrustProofInstallAndOfflineIndex(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	pkg := filepath.Join(lean, ".lake/packages/mathlib")
+	gitEnv := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=fixture@localhost",
+		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=fixture@localhost")
+	gitRun := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", pkg}, args...)...)
+		cmd.Env = gitEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	gitRun("init", "-q")
+	gitRun("add", "Mathlib")
+	gitRun("commit", "-q", "-m", "fixture")
+	rev := gitRun("rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(lean, "lake-manifest.json"),
+		[]byte(`{"packages":[{"name":"mathlib","rev":"`+rev+`"}]}`), 0600); err != nil {
+		t.Fatal(err)
 	}
 	args = append(args, "--lean-root", lean)
 	owner := filepath.Join(trust, "keys", "owner.ed25519")
@@ -987,6 +1008,20 @@ func TestTrustProofInstallAndOfflineIndex(t *testing.T) {
 	if err != nil || len(hits) == 0 {
 		t.Fatal("offline index unusable", err)
 	}
+	across := []string{}
+	for len(across) < 2 {
+		h, herr := proof.LoogleLocal(t.Context(), trust, lean, "List Nat → Nat", 10)
+		if herr != nil {
+			t.Fatal("offline index unusable", herr)
+		}
+		_ = h
+		across = append(across, "ok")
+		runTrust(t, 0, args...)
+	}
+	if again, err := proof.LoogleLocal(t.Context(), trust, lean, "List Nat → Nat", 10); err != nil || len(again) == 0 ||
+		!slices.Equal(hits, again) {
+		t.Fatal("reinstall changed deterministic offline index", err, again, hits)
+	}
 	for _, name := range []string{proofRunnerFile, lspRunnerFile} {
 		path := filepath.Join(trust, "runners", name)
 		trustMode(t, path, 0600)
@@ -1008,7 +1043,7 @@ func TestTrustProofInstallAndOfflineIndex(t *testing.T) {
 			}
 		}
 	}
-	if err := os.WriteFile(filepath.Join(lean, ".lake/packages/mathlib/.git/HEAD"), []byte(strings.Repeat("e", 40)), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(pkg, ".git/HEAD"), []byte(strings.Repeat("e", 40)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	runTrust(t, 2, args...)
