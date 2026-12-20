@@ -29,6 +29,7 @@ const (
 	V4ProofMeta            V3Domain = "autoresearcher/v4/proof-meta/v1\x00"
 	V4RunLedger            V3Domain = "autoresearcher/v4/run-ledger/v1\x00"
 	V4LegacyRunAttestation V3Domain = "autoresearcher/v4/legacy-run/v1\x00"
+	V4SemanticIndex        V3Domain = "autoresearcher/v4/semantic-index/v1\x00"
 )
 
 var errV3Auth = errors.New("invalid v3 signing domain, principal or payload")
@@ -75,6 +76,10 @@ func v3Message(p Policy, domain V3Domain, payload any) (v3Subject, error) {
 			return bad, errV3Auth
 		}
 		role, pub, inline = "owner", p.OwnerPub, false
+	case V4SemanticIndex:
+		if head.Schema != "ar.semantic_index_envelope.v1" {
+			return bad, errV3Auth
+		}
 	case V3Contour0Receipt:
 		// Attempts share the C0 authority and domain, but have a distinct
 		// mandatory signed schema and cannot be replayed as a sealed receipt.

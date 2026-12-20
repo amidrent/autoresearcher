@@ -211,3 +211,44 @@ func TestV3KeyBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestV4SemanticIndexDomain(t *testing.T) {
+	dir, k := v3Keys(t)
+	payload := map[string]any{
+		"schema_version": "ar.semantic_index_envelope.v1",
+		"receipt":        map[string]any{"manifest_sha256": "a", "sqlite_sha256": "b"},
+	}
+	want := testkeys.SignDomain(k.Priv["sweep"], "autoresearcher/v4/semantic-index/v1\x00", payload)
+	payload["signature"] = []byte{}
+	sig, err := n.SignV3(dir, k.P, n.V4SemanticIndex, payload)
+	if err != nil || !slices.Equal(sig, want) || !n.VerifyV3(k.P, n.V4SemanticIndex, payload, sig) {
+		t.Fatal("incorrect semantic index authority or domain", err)
+	}
+	if string(n.V4SemanticIndex) != "autoresearcher/v4/semantic-index/v1\x00" {
+		t.Fatal("wrong semantic index domain")
+	}
+	for _, other := range []n.V3Domain{n.V3OwnerPaperOverride, n.V4ProofMeta, n.V4RunLedger, n.V4LegacyRunAttestation, n.V3PCReview} {
+		if n.VerifyV3(k.P, other, payload, sig) {
+			t.Fatal("cross-domain replay", other)
+		}
+	}
+	payload["signature"] = sig
+	sig2, err := n.SignV3(dir, k.P, n.V4SemanticIndex, payload)
+	if err != nil || !slices.Equal(sig, sig2) {
+		t.Fatal("inline signature exclusion mismatch", err)
+	}
+	wrong := k.P
+	wrong.SweepPub = k.P.OwnerPub
+	if n.VerifyV3(wrong, n.V4SemanticIndex, payload, sig) {
+		t.Fatal("wrong semantic signing principal")
+	}
+	payload["lock"] = "changed"
+	if n.VerifyV3(k.P, n.V4SemanticIndex, payload, sig) {
+		t.Fatal("mutated semantic payload accepted")
+	}
+	payload["lock"] = "orig"
+	payload["schema_version"] = "ar.semantic_mathlib_index.v1"
+	if _, err := n.SignV3(dir, k.P, n.V4SemanticIndex, payload); err == nil || n.VerifyV3(k.P, n.V4SemanticIndex, payload, sig) {
+		t.Fatal("wrong semantic schema accepted")
+	}
+}

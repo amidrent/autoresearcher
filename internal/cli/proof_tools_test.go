@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -159,4 +160,41 @@ func TestCmdLoogleLocalOfflineBuildAndQuery(t *testing.T) {
 	}
 	writeToolFile(t, filepath.Join(lean, "lake-manifest.json"), []byte("{}"))
 	call(2, "--query", "Nat")
+}
+
+type cliRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f cliRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCmdMathlibSemanticClosedFlags(t *testing.T) {
+	var out bytes.Buffer
+	cfg := runConfig{stdout: &out, stderr: io.Discard}
+	trust := t.TempDir()
+	for _, args := range [][]string{
+		nil,
+		{"--trust-dir", trust},
+		{"--trust-dir", trust, "--provision-model", "--build"},
+		{"--trust-dir", trust, "--build", "--query", "vector norm"},
+		{"--trust-dir", trust, "--provision-model", "--query", "vector norm"},
+		{"--trust-dir", trust, "--query", "vector norm", "--limit", "0"},
+		{"--trust-dir", trust, "--query", "vector norm", "--limit", "51"},
+		{"--trust-dir", trust, "--query", strings.Repeat("a", 1025)},
+		{"--trust-dir", trust, "--build", "extra"},
+		{"--trust-dir", trust, "--build", "--hybrid=false", "--bogus"},
+		{"--query", "vector norm"},
+	} {
+		out.Reset()
+		if code, err := cmdMathlibSemantic(t.Context(), args, cfg); code != 2 || err == nil || out.Len() != 0 {
+			t.Fatalf("args %v: code=%d err=%v out=%q", args, code, err, out.String())
+		}
+	}
+	cfg.transport = cliRoundTrip(func(r *http.Request) (*http.Response, error) {
+		h := make(http.Header)
+		h.Set("Location", "http://insecure.invalid/model")
+		return &http.Response{StatusCode: 302, Body: io.NopCloser(strings.NewReader("")), Header: h, Request: r}, nil
+	})
+	out.Reset()
+	if code, err := cmdMathlibSemantic(t.Context(), []string{"--trust-dir", trust, "--provision-model"}, cfg); code != 2 || err == nil || out.Len() != 0 {
+		t.Fatalf("non-https redirect accepted: code=%d err=%v out=%q", code, err, out.String())
+	}
 }
