@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -317,18 +318,53 @@ def node_eval(tmp_path, mode, payload):
     return json.loads(proc.stdout)
 
 
+def _is_zero_width(ch):
+    cp = ord(ch)
+    if cp in (0, 0x200b, 0x200c, 0x200d, 0xfeff):
+        return True
+    if cp < 32 or 0x7f <= cp < 0xa0:
+        return True
+    if (0x300 <= cp <= 0x36f or 0x1ab0 <= cp <= 0x1aff or 0x1dc0 <= cp <= 0x1dff
+            or 0x20d0 <= cp <= 0x20ff or 0xfe00 <= cp <= 0xfe0f or 0xfe20 <= cp <= 0xfe2f
+            or 0xe0100 <= cp <= 0xe01ef):
+        return True
+    return unicodedata.category(ch).startswith("M")
+
+
+def _char_width(ch):
+    cp = ord(ch)
+    if _is_zero_width(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    # Emoji-presentation symbols whose East_Asian_Width is Neutral.
+    if (0x1f1e6 <= cp <= 0x1f1ff or 0x1f200 <= cp <= 0x1f251
+            or 0x1f300 <= cp <= 0x1faff):
+        return 2
+    return 1
+
+
 def display_width(text):
     width = 0
-    for ch in text:
-        cp = ord(ch)
-        if cp in (0x200b, 0x200c, 0x200d, 0xfeff) or 0x300 <= cp <= 0x36f or 0xfe00 <= cp <= 0xfe0f:
-            continue
-        if (0x1100 <= cp <= 0x115f or 0x2e80 <= cp <= 0xa4cf or 0xac00 <= cp <= 0xd7a3
-                or 0xf900 <= cp <= 0xfaff or 0xfe30 <= cp <= 0xfe6f or 0xff01 <= cp <= 0xff60
-                or 0x1f300 <= cp <= 0x1faff or 0x20000 <= cp <= 0x3fffd):
+    cluster = ""
+
+    def flush(part):
+        nonlocal width
+        if not part:
+            return
+        base_width = _char_width(part[0])
+        if base_width == 1 and "\ufe0f" in part:
             width += 2
         else:
-            width += 1
+            width += base_width
+
+    for ch in text:
+        if cluster and _is_zero_width(ch):
+            cluster += ch
+        else:
+            flush(cluster)
+            cluster = ch
+    flush(cluster)
     return width
 
 
@@ -372,6 +408,23 @@ def test_node_tool_adapter_format_reply(tmp_path):
             "content": [],
             "structuredContent": None,
         },
+        {
+            "content": [
+                {"type": "text", "text": '{"a":{"y":2,"x":1}}'},
+                {"type": "text", "text": '{"a":{"x":1,"y":2}}'},
+                {"type": "text", "text": "kept diagnostic"},
+                {"type": "text", "text": '{"a":{"y":2,"x":1}}'},
+            ],
+            "structuredContent": {"a": {"x": 1, "y": 2}},
+        },
+        {
+            "content": [
+                {"type": "text", "text": '{"k":[1,{"b":2,"a":1}]}'},
+                {"type": "image", "data": "BBBB", "mimeType": "image/png"},
+                {"type": "text", "text": '{"k":[1,{"a":1,"b":2}]}'},
+            ],
+            "structuredContent": {"k": [1, {"a": 1, "b": 2}]},
+        },
     ]
     results = node_eval(tmp_path, "format", cases)
     assert all("fullText" not in item["details"] for item in results)
@@ -405,6 +458,20 @@ def test_node_tool_adapter_format_reply(tmp_path):
     }
     assert json.loads(results[7]["content"][0]["text"]) == {"content": [], "structuredContent": None}
     assert results[7]["details"] == {"structured": None, "isError": False}
+    assert results[8] == {
+        "content": [
+            {"type": "text", "text": '{"a":{"x":1,"y":2}}'},
+            {"type": "text", "text": "kept diagnostic"},
+        ],
+        "details": {"structured": {"a": {"x": 1, "y": 2}}, "isError": False},
+    }
+    assert results[9] == {
+        "content": [
+            {"type": "text", "text": '{"k":[1,{"a":1,"b":2}]}'},
+            {"type": "image", "data": "BBBB", "mimeType": "image/png"},
+        ],
+        "details": {"structured": {"k": [1, {"a": 1, "b": 2}]}, "isError": False},
+    }
 
 
 def test_node_tool_adapter_render_result(tmp_path):
@@ -422,6 +489,16 @@ def test_node_tool_adapter_render_result(tmp_path):
         {"name": "null-result", "result": None, "options": {"expanded": False}, "width": 12},
         {"name": "narrow-one", "result": {"content": [{"type": "text", "text": "汉😀a"}], "details": {}}, "options": {"expanded": True}, "width": 1},
         {"name": "collapsed-wide", "result": {"content": [{"type": "text", "text": "汉😀 a long summary ∀∃"}], "details": {}}, "options": {"expanded": False}, "width": 12},
+        {"name": "mahjong-wrap", "result": {"content": [{"type": "text", "text": "12345678901\U0001f004"}], "details": {}}, "options": {"expanded": True}, "width": 12},
+        {"name": "mahjong-exact", "result": {"content": [{"type": "text", "text": "12345678901\U0001f004"}], "details": {}}, "options": {"expanded": True}, "width": 13},
+        {"name": "emoji-presentation-wrap", "result": {"content": [{"type": "text", "text": "\u2764\ufe0fa\U0001f234b\u2764\ufe0f"}], "details": {}}, "options": {"expanded": True}, "width": 2},
+        {"name": "emoji-presentation-exact", "result": {"content": [{"type": "text", "text": "\u2764\ufe0fa\U0001f234b\u2764\ufe0f"}], "details": {}}, "options": {"expanded": True}, "width": 20},
+        {"name": "regional-flag", "result": {"content": [{"type": "text", "text": "\U0001f1fa\U0001f1f8"}], "details": {}}, "options": {"expanded": True}, "width": 20},
+        {"name": "c1-osc", "result": {"content": [{"type": "text", "text": "\u009d0;title\u009cok"}], "details": {}}, "options": {"expanded": True}, "width": 24},
+        {"name": "c1-csi", "result": {"content": [{"type": "text", "text": "\u009b31mred\u009b0m"}], "details": {}}, "options": {"expanded": True}, "width": 24},
+        {"name": "line-cap", "result": {"content": [{"type": "text", "text": "0123456789" * 30}], "details": {}}, "options": {"expanded": True}, "width": 4},
+        {"name": "heart-truncate", "result": {"content": [{"type": "text", "text": "a\u2764\ufe0fb"}], "details": {}}, "options": {"expanded": False}, "width": 2},
+        {"name": "heart-truncate-fit", "result": {"content": [{"type": "text", "text": "a\u2764\ufe0fb"}], "details": {}}, "options": {"expanded": False}, "width": 3},
     ]
     rendered = node_eval(tmp_path, "render", cases)
     for case, item in zip(cases, rendered):
@@ -445,3 +522,39 @@ def test_node_tool_adapter_render_result(tmp_path):
     assert all(not (ord(ch) < 32 or ord(ch) == 127) for ch in ansi_joined)
     assert len(rendered[11]["lines"]) == 1
     assert display_width(rendered[11]["lines"][0]) <= 12
+    # Independent golden width oracle coverage (wide emoji + FE0F presentation).
+    assert display_width("12345678901\U0001f004") == 13
+    assert display_width("\U0001f004") == 2
+    assert display_width("\U0001f234") == 2
+    assert display_width("\u2764\ufe0f") == 2
+    assert display_width("\u2764") == 1
+    assert display_width("\U0001f1fa\U0001f1f8") == 4
+    assert display_width("e\u0301") == 1
+    mahjong_lines = rendered[12]["lines"]
+    assert mahjong_lines == ["12345678901", "\U0001f004"]
+    assert "".join(mahjong_lines) == "12345678901\U0001f004"
+    assert all(display_width(line) <= 12 for line in mahjong_lines)
+    assert rendered[12]["widths"] == [11, 2]
+    assert rendered[13]["lines"] == ["12345678901\U0001f004"]
+    assert rendered[13]["widths"] == [13]
+    emoji_lines = rendered[14]["lines"]
+    assert emoji_lines == ["\u2764\ufe0f", "a", "\U0001f234", "b", "\u2764\ufe0f"]
+    assert "".join(emoji_lines) == "\u2764\ufe0fa\U0001f234b\u2764\ufe0f"
+    assert all(display_width(line) <= 2 for line in emoji_lines)
+    assert not any(line.startswith("\ufe0f") for line in emoji_lines)
+    assert all("\ufe0f" not in line or line.index("\ufe0f") > 0 for line in emoji_lines)
+    assert rendered[15]["lines"] == ["\u2764\ufe0fa\U0001f234b\u2764\ufe0f"]
+    assert rendered[15]["widths"] == [8]
+    assert rendered[16]["lines"] == ["\U0001f1fa\U0001f1f8"]
+    assert rendered[16]["widths"] == [4]
+    # C1 8-bit OSC/CSI stripping.
+    assert rendered[17]["lines"] == ["ok"]
+    assert rendered[17]["widths"] == [2]
+    assert rendered[18]["lines"] == ["red"]
+    assert rendered[18]["widths"] == [3]
+    # Expanded preview line cap (> 40 wrapped lines collapses to exactly 40).
+    assert len(rendered[19]["lines"]) == 40
+    assert all(display_width(line) <= 4 for line in rendered[19]["lines"])
+    # Truncation never splits a base away from its variation selector or marks.
+    assert rendered[20]["lines"] == ["a"]
+    assert rendered[21]["lines"] == ["a\u2764\ufe0f"]

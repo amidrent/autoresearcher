@@ -269,12 +269,15 @@ export function formatReply(reply) {
           details: {structured: isStructuredObject(sc) ? sc : null, isError: Boolean(reply?.isError)}};
 }
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const C1_OSC_RE = /\u009d[^\x07\u009c\x1b]*(?:\x07|\u009c|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const C1_CSI_RE = /\u009b[0-?]*[ -/]*[@-~]/g;
 const CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const MARK_RE = /^\p{M}$/u;
 function sanitize(input) {
   let s = input === undefined || input === null ? "" : String(input);
-  return s.replace(ANSI_OSC_RE, "").replace(ANSI_CSI_RE, "").replace(CONTROL_RE, "");
+  return s.replace(ANSI_OSC_RE, "").replace(C1_OSC_RE, "")
+    .replace(ANSI_CSI_RE, "").replace(C1_CSI_RE, "").replace(CONTROL_RE, "");
 }
 function isWideCodePoint(cp) {
   return (
@@ -307,6 +310,10 @@ function isWideCodePoint(cp) {
     (cp >= 0xff01 && cp <= 0xff60) ||
     (cp >= 0xffe0 && cp <= 0xffe6) ||
     (cp >= 0x1b000 && cp <= 0x1b2ff) ||
+    cp === 0x1f004 || cp === 0x1f0cf || cp === 0x1f18e ||
+    (cp >= 0x1f191 && cp <= 0x1f19a) ||
+    (cp >= 0x1f1e6 && cp <= 0x1f1ff) ||
+    (cp >= 0x1f200 && cp <= 0x1f251) ||
     (cp >= 0x1f300 && cp <= 0x1faff) ||
     (cp >= 0x20000 && cp <= 0x3fffd)
   );
@@ -325,20 +332,40 @@ export function charWidth(cp) {
   if (MARK_RE.test(String.fromCodePoint(cp))) return 0;
   return isWideCodePoint(cp) ? 2 : 1;
 }
+function charClusters(str) {
+  const clusters = [];
+  let current = null;
+  for (const ch of String(str)) {
+    const cp = ch.codePointAt(0);
+    const cw = charWidth(cp);
+    if (current !== null && cw === 0) {
+      current.text += ch;
+      current.marks.push(cp);
+      continue;
+    }
+    if (current !== null) clusters.push(current);
+    current = {text: ch, baseWidth: cw, marks: [cp]};
+  }
+  if (current !== null) clusters.push(current);
+  for (const cluster of clusters) {
+    cluster.width = cluster.baseWidth === 1 && cluster.marks.includes(0xfe0f)
+      ? 2 : cluster.baseWidth;
+  }
+  return clusters;
+}
 export function visibleWidth(str) {
   let width = 0;
-  for (const ch of String(str)) width += charWidth(ch.codePointAt(0));
+  for (const cluster of charClusters(str)) width += cluster.width;
   return width;
 }
 export function truncateToWidth(str, maxWidth) {
   const limit = Number.isFinite(maxWidth) ? Math.max(0, Math.floor(maxWidth)) : 0;
   let out = "";
   let used = 0;
-  for (const ch of String(str)) {
-    const cw = charWidth(ch.codePointAt(0));
-    if (used + cw > limit) break;
-    out += ch;
-    used += cw;
+  for (const cluster of charClusters(str)) {
+    if (used + cluster.width > limit) break;
+    out += cluster.text;
+    used += cluster.width;
   }
   return out;
 }
@@ -347,16 +374,15 @@ function wrapLine(line, limit) {
   const lines = [];
   let current = "";
   let used = 0;
-  for (const ch of line) {
-    const cw = charWidth(ch.codePointAt(0));
-    if (used + cw > limit && current !== "") {
+  for (const cluster of charClusters(line)) {
+    if (used + cluster.width > limit && current !== "") {
       lines.push(current);
       current = "";
       used = 0;
     }
-    if (cw > limit) continue;
-    current += ch;
-    used += cw;
+    if (cluster.width > limit) continue;
+    current += cluster.text;
+    used += cluster.width;
   }
   if (current !== "" || lines.length === 0) lines.push(current);
   return lines;
@@ -429,20 +455,24 @@ export default function (pi) {
         if (result.length > 4194304) s.destroy(new Error("oversized tool response"));
       });
       s.on("end", () => {
-        let reply;
         try {
-          const envelope = JSON.parse(result);
-          if (envelope && typeof envelope === "object" && !Array.isArray(envelope) &&
-              Object.prototype.hasOwnProperty.call(envelope, "result") &&
-              Object.prototype.hasOwnProperty.call(envelope, "error")) {
-            reply = envelope.error ? {content:[{type:"text",text:String(envelope.error)}], isError:true} : envelope.result;
-          } else {
-            reply = envelope;
+          let reply;
+          try {
+            const envelope = JSON.parse(result);
+            if (envelope && typeof envelope === "object" && !Array.isArray(envelope) &&
+                Object.prototype.hasOwnProperty.call(envelope, "result") &&
+                Object.prototype.hasOwnProperty.call(envelope, "error")) {
+              reply = envelope.error ? {content:[{type:"text",text:String(envelope.error)}], isError:true} : envelope.result;
+            } else {
+              reply = envelope;
+            }
+          } catch {
+            reply = {content:[{type:"text",text:result}], isError:true};
           }
-        } catch {
-          reply = {content:[{type:"text",text:result}], isError:true};
+          resolve(formatReply(reply));
+        } catch (err) {
+          reject(err);
         }
-        resolve(formatReply(reply));
       });
     })});
 }
