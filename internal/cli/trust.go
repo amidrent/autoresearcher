@@ -567,7 +567,7 @@ func (c trustConfig) preserveHistory(next *novelty.Policy, active novelty.Policy
 func validateTrustRoot(d *os.Root, files map[string]os.FileMode, next novelty.Policy) error {
 	for name, mode := range files {
 		switch name {
-		case "keys", "runners", "mathlib-index", "rate_state":
+		case "keys", "runners", "mathlib-index", "rate_state", "templates":
 			if mode != os.ModeDir|0700 {
 				return errors.New("unsafe trust subdirectory")
 			}

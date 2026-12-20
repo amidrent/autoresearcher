@@ -603,6 +603,58 @@ func TestTrustInitRejectsUnsafeCrashDebris(t *testing.T) {
 	}
 }
 
+func TestTrustInitUpgradePreservesLegacyTemplatesDirectory(t *testing.T) {
+	dir, _ := legacyTrust(t, false)
+	templates := filepath.Join(dir, "templates")
+	trustOK(t, os.Mkdir(templates, 0700))
+	template := filepath.Join(templates, "pi-neon-ro.md")
+	trustOK(t, os.WriteFile(template, []byte("legacy v0.4.0 template\n"), 0600))
+	before, err := os.Lstat(template)
+	trustOK(t, err)
+	unchangedContents := func() {
+		t.Helper()
+		trustMode(t, templates, os.ModeDir|0700)
+		trustMode(t, template, 0600)
+		after, err := os.Lstat(template)
+		if err != nil || !os.SameFile(before, after) || trustRead(t, template) != "legacy v0.4.0 template\n" {
+			t.Fatal("modified legacy templates directory")
+		}
+	}
+	unchangedKeys := pinnedTrust(t, dir, false)
+	runTrust(t, 0, append(trustArgs(dir, "ignored"), "--upgrade-additive")...)
+	unchangedKeys()
+	unchangedContents()
+	// The upgraded root must accept subsequent idempotent installs too.
+	unchangedRoot := pinnedTrust(t, dir, true)
+	runTrust(t, 0, trustArgs(dir, "ignored")...)
+	unchangedRoot()
+	unchangedContents()
+
+	for _, damage := range []string{"symlink", "file", "mode"} {
+		t.Run(damage, func(t *testing.T) {
+			dir, _ := legacyTrust(t, false)
+			templates := filepath.Join(dir, "templates")
+			switch damage {
+			case "symlink":
+				target := t.TempDir()
+				trustOK(t, os.WriteFile(filepath.Join(target, "pi-neon-ro.md"), []byte("untouched"), 0600))
+				trustOK(t, os.Symlink(target, templates))
+			case "file":
+				trustOK(t, os.WriteFile(templates, []byte("not a directory"), 0600))
+			case "mode":
+				trustOK(t, os.Mkdir(templates, 0700))
+				trustOK(t, os.Chmod(templates, 0755))
+			}
+			unchanged := pinnedTrust(t, dir, true)
+			runTrust(t, 2, append(trustArgs(dir, "ignored"), "--upgrade-additive")...)
+			unchanged()
+			if _, err := os.Lstat(filepath.Join(dir, "keys", "redteam-deepseek.ed25519")); !os.IsNotExist(err) {
+				t.Fatal("published a partial upgrade despite unsafe templates entry")
+			}
+		})
+	}
+}
+
 func TestReadRunnerRejectsUnsafeSource(t *testing.T) {
 	repo := t.TempDir()
 	if err := os.Mkdir(filepath.Join(repo, "scripts"), 0700); err != nil {
