@@ -337,24 +337,31 @@ def test_real_pinned_model_parallel_matches_serial_without_dev_shm(tmp_path: Pat
         "import semantic_mathlib as sm\n"
         "if os.path.exists('/dev/shm'):\n"
         "    raise SystemExit('unexpected /dev/shm inside sandbox')\n"
+        "workers = int(sys.argv[1])\n"
+        "db_out = sys.argv[2]\n"
         "payload = json.loads(sys.stdin.buffer.read().decode('utf-8'))\n"
-        "one = sm.build_index_from_model(payload, '/opt/work/index-w1.sqlite', '/opt/model', workers=1)\n"
-        "four = sm.build_index_from_model(payload, '/opt/work/index-w4.sqlite', '/opt/model', workers=4)\n"
-        "sys.stdout.buffer.write(sm.canonical_json({'workers_1': one, 'workers_4': four}) + b'\\n')\n",
+        "summary = sm.build_index_from_model(payload, db_out, '/opt/model', workers=workers)\n"
+        "sys.stdout.buffer.write(sm.canonical_json(summary) + b'\\n')\n",
         encoding="utf-8",
     )
-    result = run_bwrap(
-        work, [], payload, script="/opt/work/parallel_driver.py", model_source=model_dir,
-        hide_shm=True, cpu=300, address_space=4294967296, timeout=300,
+    serial_run = run_bwrap(
+        work, ["1", "/opt/work/index-w1.sqlite"], payload, script="/opt/work/parallel_driver.py",
+        model_source=model_dir, hide_shm=True, cpu=300, address_space=4294967296, timeout=300,
     )
-    assert result.returncode == 0, result.stderr.decode()
-    summaries = json.loads(result.stdout)
-    serial, parallel = summaries["workers_1"], summaries["workers_4"]
+    assert serial_run.returncode == 0, serial_run.stderr.decode()
+    parallel_run = run_bwrap(
+        work, ["4", "/opt/work/index-w4.sqlite"], payload, script="/opt/work/parallel_driver.py",
+        model_source=model_dir, hide_shm=True, cpu=300, address_space=4294967296, timeout=300,
+    )
+    assert parallel_run.returncode == 0, parallel_run.stderr.decode()
+    serial = json.loads(serial_run.stdout)
+    parallel = json.loads(parallel_run.stdout)
     assert serial["row_count"] == len(declarations) == 256
     assert parallel["row_count"] == len(declarations)
     assert len(serial["vectors_sha256"]) == 64
     assert serial["vectors_sha256"] == parallel["vectors_sha256"]
-    for name in ("index-w1.sqlite", "index-w4.sqlite"):
+    serial_entries = serial_declarations = parallel_entries = parallel_declarations = None
+    for label, name in (("serial", "index-w1.sqlite"), ("parallel", "index-w4.sqlite")):
         db_path = work / name
         assert db_path.is_file()
         assert not (work / (name + "-wal")).exists()
@@ -362,9 +369,23 @@ def test_real_pinned_model_parallel_matches_serial_without_dev_shm(tmp_path: Pat
         connection = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
         try:
             assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-            assert connection.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == len(declarations)
-            assert connection.execute("SELECT COUNT(*) FROM declarations").fetchone()[0] == len(declarations)
+            entries_rows = connection.execute(
+                "SELECT name,module,signature,line,vector FROM entries ORDER BY rowid"
+            ).fetchall()
+            declaration_rows = connection.execute(
+                "SELECT rowid,name,module,signature,line,marker FROM declarations ORDER BY rowid"
+            ).fetchall()
+            assert len(entries_rows) == len(declarations)
+            assert len(declaration_rows) == len(declarations)
             assert connection.execute("SELECT vectors_sha256 FROM metadata").fetchone()[0] == serial["vectors_sha256"]
+            if label == "serial":
+                serial_entries, serial_declarations = entries_rows, declaration_rows
+            else:
+                parallel_entries, parallel_declarations = entries_rows, declaration_rows
         finally:
             connection.close()
+    assert len(serial_entries) == len(parallel_entries) == len(declarations)
+    assert serial_entries == parallel_entries
+    assert len(serial_declarations) == len(parallel_declarations) == len(declarations)
+    assert serial_declarations == parallel_declarations
 

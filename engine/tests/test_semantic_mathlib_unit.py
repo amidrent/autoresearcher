@@ -4,8 +4,10 @@ import hashlib
 import json
 import math
 import os
+import signal
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -233,6 +235,58 @@ class SemanticMathlibUnitTests(unittest.TestCase):
         for bad in (0, -1, True, 65, "4"):
             with self.assertRaises(ValueError):
                 sm._resolve_build_workers(16, bad)
+
+    def test_parallel_build_fails_promptly_and_kills_blocked_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            block_pid_path = os.path.join(tmp, "blocked.pid")
+            marker_path = os.path.join(tmp, "blocked.ready")
+
+            def fake_load_embedder(_model_dir):
+                def embedder(texts):
+                    if any(text == "block" for text in texts):
+                        with open(block_pid_path, "w", encoding="utf-8") as handle:
+                            handle.write(str(os.getpid()))
+                        with open(marker_path, "w", encoding="utf-8") as handle:
+                            handle.write("ready")
+                        time.sleep(60)
+                        return [[0.0, 0.0, 0.0, 0.0] for _ in texts]
+                    deadline = time.monotonic() + 5.0
+                    while not os.path.exists(marker_path):
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("blocked sibling did not start")
+                        time.sleep(0.001)
+                    raise RuntimeError("worker 0 fails before emitting a frame")
+                return embedder
+
+            blocked_pid = None
+            try:
+                with mock.patch.object(sm, "load_embedder", fake_load_embedder):
+                    started = time.monotonic()
+                    with self.assertRaises(ValueError):
+                        sm._embed_batches_parallel(
+                            "/nonexistent-model",
+                            [[(0, "fail")], [(1, "block")]],
+                            2,
+                        )
+                    elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 3.0)
+                with open(block_pid_path, encoding="utf-8") as handle:
+                    blocked_pid = int(handle.read().strip())
+                self.assertNotEqual(blocked_pid, os.getpid())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(blocked_pid, 0)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(blocked_pid, os.WNOHANG)
+            finally:
+                if blocked_pid is not None:
+                    try:
+                        os.kill(blocked_pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    try:
+                        os.waitpid(blocked_pid, 0)
+                    except ChildProcessError:
+                        pass
 
     def test_build_and_query_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

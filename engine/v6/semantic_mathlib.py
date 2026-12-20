@@ -361,6 +361,11 @@ def _embed_batches_parallel(
         results: dict[int, bytes] = {}
         selector = selectors.DefaultSelector()
         buffers = {fd: bytearray() for fd in r_fds}
+        fd_to_worker = {fd: worker for worker, fd in enumerate(r_fds)}
+        expected_for_worker = {
+            worker: set(range(worker, len(batches), worker_count)) for worker in range(worker_count)
+        }
+        seen_for_worker = {worker: set() for worker in range(worker_count)}
         failure: BaseException | None = None
         try:
             for fd in r_fds:
@@ -369,6 +374,7 @@ def _embed_batches_parallel(
                 events = selector.select()
                 for key, _ in events:
                     fd = key.fd
+                    worker = fd_to_worker[fd]
                     try:
                         chunk = os.read(fd, 65536)
                     except InterruptedError:
@@ -382,6 +388,15 @@ def _embed_batches_parallel(
                         closed_r.add(fd)
                         if buffers[fd]:
                             failure = ValueError("truncated embedding worker frame")
+                            break
+                        pid = pids[worker]
+                        status = _waitpid_no_intr(pid)
+                        reaped.add(pid)
+                        if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+                            failure = ValueError("embedding worker failed")
+                            break
+                        if seen_for_worker[worker] != expected_for_worker[worker]:
+                            failure = ValueError("incomplete embedding worker batches")
                             break
                         continue
                     buf = buffers[fd]
@@ -404,6 +419,7 @@ def _embed_batches_parallel(
                         payload = bytes(buf[_FRAME_HEADER.size:total])
                         del buf[:total]
                         results[batch_idx] = payload
+                        seen_for_worker[worker].add(batch_idx)
                     if failure is not None:
                         break
         finally:
@@ -418,9 +434,11 @@ def _embed_batches_parallel(
         if failure is not None:
             raise failure
         for pid in pids:
+            if pid in reaped:
+                continue
             status = _waitpid_no_intr(pid)
             reaped.add(pid)
-            if failure is None and (not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0):
+            if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
                 failure = ValueError("embedding worker failed")
         if failure is not None:
             raise failure
