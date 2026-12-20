@@ -28,6 +28,7 @@ call, decode, canonical = PC["call"], PC["decode"], PC["canonical"]
 INPUT_LIMIT, OUTPUT_LIMIT = 64 << 20, 16 << 20
 RO = {"strategist", "simplify-finder"}
 RW = {"formalizer", "simplify-editor"}
+KEYS = PC["KEYS"]  # All six trust keys are required even though proof has only two routes.
 MODELS = {key: PC["MODELS"][key] for key in ("openai", "google")}
 REQUEST = {"schema_version", "controller_tab_id", "run_id", "role", "family", "model", "task",
            "evidence_files", "rw_dir", "tool_socket", "timeout_sec"}
@@ -472,7 +473,7 @@ def sandbox(args, home, evidence, out, auth, mounts):
     if "socket" in mounts:
         cmd += ["--ro-bind-fd", "@socket", "/run/ar-tools.sock",
                 "--ro-bind", str(evidence.parent / "ar-tools.mjs"), "/run/ar-tools.mjs"]
-    pi = PC["command"](args, home, True)
+    pi = PC["command"](args, home, out / "transcript")
     pi[pi.index("--session-dir")+1] = "/out/transcript"
     if args.role in RW:
         pi[pi.index("--tools")+1] += ",write,edit"

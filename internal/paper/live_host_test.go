@@ -54,7 +54,7 @@ func newLiveHost(t *testing.T) liveHost {
 	t.Setenv("PATH", "/usr/bin:/bin")
 	const observer = "home/.local/state/ar-observer/observer.token"
 	hidden := []string{"parent.canary", "sibling/c1_review.json", "home/private.canary"}
-	for _, key := range []string{"owner", "sweep", "redteam-google", "redteam-openai", "redteam-anthropic"} {
+	for _, key := range []string{"owner", "sweep", "redteam-google", "redteam-openai", "redteam-anthropic", "redteam-deepseek"} {
 		hidden = append(hidden, "trust/keys/"+key+".ed25519")
 	}
 	masked := []string{"trust/credentials.env", observer}
@@ -177,6 +177,8 @@ def probe(role, inputs=()):
             raise RuntimeError('unexpected agy brain mount')
         if family == 'google':
             expected_auth = {'google-ai-ultra': {'access': 'fixture-g'}}
+        elif family == 'deepseek':
+            expected_auth = {'opencode-go': {'key': 'fixture-ds'}}
         else:
             expected_auth = {'openai': {'access': 'fixture-o'}}
     for path in blocked:
@@ -237,13 +239,13 @@ func TestF8LiveDrafterAndPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, role := range []string{"drafter", "router", "formalist", "a_star", "editor"} {
-		for _, family := range []string{"openai", "google", "anthropic"} {
+		for _, family := range []string{"openai", "google", "anthropic", "deepseek"} {
 			t.Run(role+"/"+family, func(t *testing.T) {
 				h := newLiveHost(t)
 				// Drafting, mechanical repair and rebuttal use the same role.
 				const agy = "home/.gemini/antigravity-cli/"
 				canaries := map[string]string{
-					"home/.pi/agent/auth.json":                 `{"google-ai-ultra":{"access":"fixture-g"},"openai":{"access":"fixture-o"}}`,
+					"home/.pi/agent/auth.json":                 `{"google-ai-ultra":{"access":"fixture-g"},"openai":{"access":"fixture-o"},"opencode-go":{"key":"fixture-ds"}}`,
 					"home/.local/share/devin/credentials.toml": "[auth]\naccess_token=\"fixture-d\"\n",
 					"home/.gemini/config/mcp_config.json":      `{"host":true}`,
 					agy + "antigravity-oauth-token":            `{"access_token":"fixture-a"}`,

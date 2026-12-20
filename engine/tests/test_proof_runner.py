@@ -52,6 +52,41 @@ def turn(tmp_path):
         yield args, req, rw, sock
 
 
+def test_only_two_proof_routes_but_six_trust_keys(tmp_path, monkeypatch):
+    trust = tmp_path / "trust"
+    trust.mkdir(mode=0o700)
+    keys = trust / "keys"
+    keys.mkdir(mode=0o700)
+    assert set(RUN["MODELS"]) == {"google", "openai"}
+    expected = {role + ".ed25519" for role in ("owner", "sweep", "redteam-google", "redteam-openai",
+                                              "redteam-anthropic", "redteam-deepseek")}
+    assert set(RUN["KEYS"]) == expected
+    for name in expected:
+        path = keys / name
+        path.write_bytes(base64.b64encode(os.urandom(64)) + b"\n")
+        path.chmod(0o600)
+    argv = ["proof", "--hc-space-bin", "/bin/false", "--hc-bin", "/bin/false", "--bwrap-bin", "/bin/false",
+            "--trust-dir", str(trust), "--role", "strategist", "--family", "google", "--model", "gemini-4-neon"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert RUN["configuration"]().family == "google"
+    new = keys / "redteam-deepseek.ed25519"
+    new.rename(tmp_path / "missing")
+    with pytest.raises(ValueError):
+        RUN["configuration"]()
+    new.symlink_to(tmp_path / "missing")
+    with pytest.raises(ValueError):
+        RUN["configuration"]()
+    new.unlink()
+    (tmp_path / "missing").rename(new)
+    (keys / "extra").touch()
+    with pytest.raises(ValueError):
+        RUN["configuration"]()
+    (keys / "extra").unlink()
+    argv[-3:] = ["deepseek", "--model", "deepseek-v4.1-flash"]
+    with pytest.raises(ValueError):
+        RUN["configuration"]()
+
+
 def test_strategist_prompt_allows_only_controller_mediated_lookups():
     prompt = RUN["prompt"]("strategist", "nonce")
     assert "Never delegate, contact external services directly, or disclose private material" in prompt
@@ -81,6 +116,8 @@ def test_namespace_and_role_tools(tmp_path, role, family):
     for flag in ("--unshare-pid", "--die-with-parent", "--clearenv", "--disable-userns", "--no-mcp", "--no-extensions", "--no-context-files"):
         assert flag in cmd
     assert cmd[cmd.index("--model") + 1] == args.model
+    assert cmd[cmd.index("--session-dir") + 1] == "/out/transcript"
+    assert "--no-session" not in cmd and "--no-skills" in cmd
     assert cmd[cmd.index("--provider") + 1] == ("openai" if family == "openai" else "google-ai-ultra")
     mounts = [cmd[i:i+3] for i, name in enumerate(cmd) if name.startswith(("--bind", "--ro-bind"))]
     assert ["--ro-bind", str(evidence), str(evidence)] in mounts
@@ -294,7 +331,9 @@ def test_harvest_rejects_owner_change(turn, monkeypatch):
 
 
 @pytest.mark.parametrize("failure,code", [("", 0), ("launch", 2), ("timeout", 3), ("incomplete", 2),
-                                           ("bad-json", 2), ("swap", 2), ("alias", 2), ("echo", 2)])
+                                           ("bad-json", 2), ("swap", 2), ("alias", 2), ("echo", 2),
+                                           ("transcript", 0), ("provider", 2), ("model", 2), ("refreshed", 2),
+                                           ("fresh-pty", 2), ("fresh-log", 2), ("old-log", 2)])
 def test_closed_response_cleanup_and_no_echo(turn, tmp_path, monkeypatch, failure, code):
     args, req, rw, sock = turn
     home = tmp_path / "owner"
@@ -305,12 +344,14 @@ def test_closed_response_cleanup_and_no_echo(turn, tmp_path, monkeypatch, failur
     auth.chmod(0o600)
     trace = []
     nonce = ""
+    out = None
     def fake_call(argv):
-        nonlocal nonce
+        nonlocal nonce, out
         if argv[0] == args.hc_space_bin:
             trace.append("launch")
             assert argv[1] == "Autoresearcher" and argv[argv.index("--name")+1] == req["controller_tab_id"]
             assert "--raw" in argv and "--bind-fd" in argv and "--ro-bind-fd" in argv
+            assert any("exec_pinned" in word for word in argv[:argv.index(args.bwrap_bin)])
             assert str(auth) not in [argv[i+1] for i, v in enumerate(argv) if v in ("--bind", "--ro-bind")]
             out = Path(argv[argv.index("--bind")+1])
             assert stat.S_IMODE((out / "auth.json").stat().st_mode) == 0o600
@@ -334,19 +375,35 @@ def test_closed_response_cleanup_and_no_echo(turn, tmp_path, monkeypatch, failur
         obj = {"structured_json":{"done":True},"summary_md":"checked"}
         if failure == "bad-json":
             obj["controller_tab_id"] = "forged"
-        return json.dumps({"complete": failure != "incomplete", "text":f"BEGIN-{nonce}\n{json.dumps(obj)}\nEND-{nonce}"}).encode()
+        text = f"BEGIN-{nonce}\n{json.dumps(obj)}\nEND-{nonce}"
+        if failure in ("transcript", "provider", "model", "fresh-pty", "fresh-log", "old-log"):
+            tool = dict(role="assistant", model=args.model, provider="openai", content=[{"type": "toolCall"}])
+            if failure in ("provider", "model"):
+                tool[failure] = "unexpected"
+            answer = dict(role="assistant", model=args.model, provider="openai", content=[dict(type="text", text=text)])
+            records = [dict(type="message", message=tool), dict(type="message", message=answer)]
+            if failure in ("fresh-log", "old-log"):
+                records.append(dict(type="custom", detail="fixture-access-value" if failure == "old-log" else "new-access"))
+            (out / "transcript/session.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+            if failure == "fresh-pty":
+                text += "\nnew-access"
+            elif failure == "transcript":
+                text = "rotated"
+        return json.dumps({"complete": failure != "incomplete", "text": text}).encode()
     def cleanup(hc, tab):
         assert hc == args.hc_bin and tab == req["controller_tab_id"]
         trace.append("cleanup")
         # Writer settlement may still change a file. Only the retired
         # generation may be inspected or reported to the controller.
+        (out / "auth.json").write_text(json.dumps({"openai": {"access": "new-access"}}))
         if failure == "swap":
             rw.rename(tmp_path / "old")
             rw.mkdir(mode=0o700)
         elif failure == "alias":
             os.link(rw / "Main.lean", tmp_path / "outside")
         else:
-            (rw / "Main.lean").write_text("fixture-access-value" if failure == "echo" else "theorem x : True := trivial\n")
+            content = {"echo": "fixture-access-value", "refreshed": "new-access"}.get(failure, "theorem x : True := trivial\n")
+            (rw / "Main.lean").write_text(content)
     monkeypatch.setitem(GLOBALS, "call", fake_call)
     monkeypatch.setitem(GLOBALS, "configuration", lambda: args)
     monkeypatch.setitem(RUN["TRANSPORT"], "cleanup", cleanup)
@@ -364,7 +421,8 @@ def test_closed_response_cleanup_and_no_echo(turn, tmp_path, monkeypatch, failur
         os.umask(old)
     assert result == code and trace[-1] == "cleanup" and trace.count("cleanup") == 1
     data = stdout.getvalue()
-    assert b"fixture-access-value" not in data and b"excluded" not in data
+    assert b"fixture-access-value" not in data and b"excluded" not in data and b"new-access" not in data
+    assert json.loads(auth.read_bytes())["openai"]["access"] == "fixture-access-value"
     reply = json.loads(data)
     assert set(reply) == {"schema_version", "controller_tab_id", "role", "family", "model", "session_id", "status",
                           "structured_json", "summary_md", "changed_files", "elapsed_ms"}

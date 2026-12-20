@@ -17,6 +17,8 @@ import pytest
 RUNNER = Path(__file__).resolve().parents[2] / "scripts/ar-pc-runner.py"
 PC = runpy.run_path(str(RUNNER))
 ROLES = ("router", "formalist", "a_star", "editor", "drafter")
+PROVIDERS = {"google": "google-ai-ultra", "openai": "openai", "deepseek": "opencode-go"}
+FAMILIES = (*PROVIDERS, "anthropic")
 AGY_DIR = Path(".gemini/antigravity-cli")
 AGY_PLANNER = {"type": "PLANNER_RESPONSE", "source": "MODEL", "model": "claude-opus-5-5-high"}
 
@@ -31,7 +33,7 @@ def has(argv, *words):
 
 
 @pytest.mark.parametrize("role", ROLES)
-@pytest.mark.parametrize("family", ["google", "openai", "anthropic"])
+@pytest.mark.parametrize("family", FAMILIES)
 def test_bwrap_role_mounts_and_tools(tmp_path, role, family):
     home, trust, evidence = tmp_path / "home", tmp_path / "trust", tmp_path / "evidence"
     staging = tmp_path / "staging" if role == "drafter" else None
@@ -39,7 +41,9 @@ def test_bwrap_role_mounts_and_tools(tmp_path, role, family):
     private = tmp_path / "private"
     private.mkdir(mode=0o700)
     mounts = PC["agy_config_mounts"](args, home, evidence, private, staging)
-    cmd = PC["sandbox"](args, home, evidence, [], staging, config_mounts=mounts)
+    transcript = tmp_path / "transcript"
+    transcript.mkdir(mode=0o700)
+    cmd = PC["sandbox"](args, home, evidence, [], staging, transcript, mounts)
     assert cmd[0] == args.bwrap_bin
     for flag in ("--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
                  "--clearenv", "--unshare-user", "--disable-userns"):
@@ -49,31 +53,37 @@ def test_bwrap_role_mounts_and_tools(tmp_path, role, family):
     for path in (trust / "credentials.env", home / ".local/state/ar-observer/observer.token"):
         assert has(cmd, "--ro-bind", "/dev/null", path)
     assert has(cmd, "--ro-bind", evidence, evidence) and has(cmd, "--chdir", evidence, "--")
-    assert cmd.count("--bind") == int(role == "drafter")
+    assert cmd.count("--bind") == 1 + int(role == "drafter")
     if staging:
         assert has(cmd, "--bind", staging, "/out")
     for path in (home, trust, tmp_path, "/tmp", "/proc", "/"):
         assert not any(has(cmd, flag, path, path) for flag in ("--ro-bind", "--ro-bind-try", "--bind"))
     assert not any("07_referee/rounds/" in arg or ".ed25519" in arg for arg in cmd)
     with pytest.raises(ValueError):
-        PC["sandbox"](args, home, evidence, [], None if staging else tmp_path / "unsafe", config_mounts=mounts)
+        PC["sandbox"](args, home, evidence, [], None if staging else tmp_path / "unsafe", transcript, mounts)
+    with pytest.raises(ValueError):
+        PC["sandbox"](args, home, evidence, [], staging, config_mounts=mounts)
+    with pytest.raises(ValueError):
+        PC["command"](args, home, None)
     runtime = home / (".local/bin/agy" if family == "anthropic" else ".npm-global")
     assert has(cmd, "--ro-bind-try", runtime, runtime)
-    inner = PC["command"](args, home)
+    inner = PC["command"](args, home, transcript)
     assert args.model in inner
     if family == "anthropic":
         assert inner == [str(runtime), "--no-server", "--dangerously-skip-permissions", "--model", "claude-opus-5-5-high"]
         with pytest.raises(ValueError):
-            PC["sandbox"](args, home, evidence, [], staging)
+            PC["sandbox"](args, home, evidence, [], staging, transcript)
     else:
         assert mounts == [] and not list(private.iterdir())
         tools = "read,grep,find,ls" + (",write,edit" if staging else "")
-        assert has(inner, "--tools", tools, "--no-mcp", "--no-extensions", "--no-session", "--no-context-files",
-                   "--no-skills", "--no-approve")
+        assert has(inner, "--provider", PROVIDERS[family], "--model", args.model, "--thinking", "high")
+        assert has(inner, "--tools", tools, "--no-mcp", "--no-extensions", "--session-dir", "/run/ar-transcript",
+                   "--no-context-files", "--no-skills", "--no-approve")
+        assert "--no-session" not in inner
 
 
 @pytest.mark.parametrize("role", ROLES)
-@pytest.mark.parametrize("family", ["google", "openai", "anthropic"])
+@pytest.mark.parametrize("family", FAMILIES)
 def test_ephemeral_transcript_mount_and_command(tmp_path, role, family):
     args = config(tmp_path / "trust", family, role)
     home, evidence = tmp_path / "home", tmp_path / "evidence"
@@ -90,7 +100,7 @@ def test_ephemeral_transcript_mount_and_command(tmp_path, role, family):
     assert ("/out" in cmd) == (role == "drafter")
     inner = PC["command"](args, home, transcript)
     if family == "anthropic":
-        assert inner == PC["command"](args, home) and "/run/ar-transcript" not in cmd
+        assert inner == PC["command"](args, home, transcript) and "/run/ar-transcript" not in cmd
         settings, onboarding = private / "settings.json", private / "onboarding.json"
         assert mounts == ["--ro-bind", str(settings), str(home / AGY_DIR / "settings.json"),
                           "--ro-bind", str(onboarding), str(home / AGY_DIR / "cache/onboarding.json")]
@@ -110,12 +120,13 @@ def test_ephemeral_transcript_mount_and_command(tmp_path, role, family):
         assert "--no-session" not in inner
 
 
-def test_five_existing_keys_only(tmp_path):
+def test_six_existing_keys_only(tmp_path):
     trust = tmp_path / "trust"
     trust.mkdir(mode=0o700)
     keys = trust / "keys"
     keys.mkdir(mode=0o700)
-    roles = ("owner", "sweep", "redteam-google", "redteam-openai", "redteam-anthropic")
+    roles = ("owner", "sweep", "redteam-google", "redteam-openai", "redteam-anthropic", "redteam-deepseek")
+    assert PC["MODELS"]["deepseek"] == "deepseek-v4.1-flash" and set(PC["MODELS"]) == set(FAMILIES)
     expected = {keys / (name + ".ed25519") for name in roles}
     for path in expected:
         path.write_bytes(base64.b64encode(os.urandom(64)) + b"\n")
@@ -123,6 +134,15 @@ def test_five_existing_keys_only(tmp_path):
     before = {path: path.read_bytes() for path in expected}
     assert PC["key_paths"](trust) == expected
     assert before == {path: path.read_bytes() for path in keys.iterdir()}
+    new = keys / "redteam-deepseek.ed25519"
+    new.rename(tmp_path / "missing")
+    with pytest.raises(ValueError):
+        PC["key_paths"](trust)
+    (tmp_path / "missing").rename(new)
+    (keys / "extra").touch()
+    with pytest.raises(ValueError):
+        PC["key_paths"](trust)
+    (keys / "extra").unlink()
     path = keys / "redteam-openai.ed25519"
     path.chmod(0o644)
     with pytest.raises(ValueError):
@@ -187,11 +207,10 @@ def test_truncated_or_ambiguous_channel_rejected(damage):
 def oauth_fixture(home, family, value):
     if family == "anthropic":
         return home / AGY_DIR / "antigravity-oauth-token", {"access_token": value, "refresh_token": "offline-refresh"}
-    provider = "google-ai-ultra" if family == "google" else "openai"
-    return home / ".pi/agent/auth.json", {provider: {"access": value}}
+    return home / ".pi/agent/auth.json", {PROVIDERS[family]: {"key" if family == "deepseek" else "access": value}}
 
 
-@pytest.mark.parametrize("family", ["google", "openai", "anthropic"])
+@pytest.mark.parametrize("family", FAMILIES)
 def test_oauth_copy_filtered_and_echo_rejected_in_either_output(tmp_path, family):
     private = tmp_path / "private"
     private.mkdir(mode=0o700)
@@ -418,11 +437,14 @@ def write_transcript(directory, family, text, ignored="BEGIN-id"):
                    {"type": "message", "message": {"role": "assistant", "content": [
                        {"type": "thinking", "text": ignored}, {"type": "text", "text": text},
                        {"type": "text", "text": "footer"}]}}]
+        for item in records:
+            if item.get("message", {}).get("role") == "assistant":
+                item["message"].update(provider=PROVIDERS[family], model=PC["MODELS"][family])
     path.write_bytes(b"".join(PC["canonical"](record) + b"\n" for record in records))
     return path
 
 
-@pytest.mark.parametrize("family", ["google", "openai", "anthropic"])
+@pytest.mark.parametrize("family", FAMILIES)
 def test_exact_unwrapped_transcript(tmp_path, family):
     quote = "  **Lemma**   $a \\le b$ → `x  y`  " * 24
     assert len(quote) > 400
@@ -490,7 +512,7 @@ def test_agy_rejects_symlinked_directories(tmp_path, level):
         PC["transcript_text"](config(tmp_path, "anthropic"), directory)
 
 
-@pytest.mark.parametrize("family", ["google", "anthropic"])
+@pytest.mark.parametrize("family", ["google", "deepseek", "anthropic"])
 def test_transcript_pins_directory_before_leaf_open(tmp_path, monkeypatch, family):
     directory = tmp_path / "transcript"
     outside = tmp_path / "outside"
@@ -531,12 +553,38 @@ def test_agy_rejects_echo_in_any_record(tmp_path, kind, escaped):
       for content in ({}, [None], [{"type": "text"}], [{"type": "text", "text": 1}])),
 ])
 def test_pi_rejects_malformed_messages(tmp_path, record):
+    if isinstance(record, dict) and isinstance(record.get("message"), dict):
+        record["message"].update(provider=PROVIDERS["google"], model=PC["MODELS"]["google"])
     (tmp_path / "session.jsonl").write_bytes(PC["canonical"](record) + b"\n")
     with pytest.raises(ValueError):
         PC["transcript_text"](config(tmp_path), tmp_path)
 
 
-@pytest.mark.parametrize("family", ["google", "anthropic"])
+@pytest.mark.parametrize("family", PROVIDERS)
+@pytest.mark.parametrize("field", ["model", "provider"])
+@pytest.mark.parametrize("value", [None, "unexpected"])
+def test_pi_verifies_tool_only_turn_before_valid_answer(tmp_path, family, field, value):
+    path = write_transcript(tmp_path, family, frame(answer())["text"])
+    turn = dict(role="assistant", provider=PROVIDERS[family], model=PC["MODELS"][family], content=[{"type": "toolCall"}])
+    if value is None:
+        del turn[field]
+    else:
+        turn[field] = value
+    path.write_bytes(PC["canonical"](dict(type="message", message=turn)) + b"\n" + path.read_bytes())
+    with pytest.raises(PC["TransportFailure"], match="transcript-model"):
+        PC["transcript_text"](config(tmp_path, family), tmp_path)
+
+
+@pytest.mark.parametrize("record", [{"type": "custom", "role": "assistant"},
+                                    {"type": "custom", "message": {"role": "assistant"}}])
+def test_pi_cannot_bypass_identity_with_alternate_event_shape(tmp_path, record):
+    path = write_transcript(tmp_path, "deepseek", frame(answer())["text"])
+    path.write_bytes(PC["canonical"](record) + b"\n" + path.read_bytes())
+    with pytest.raises(ValueError):
+        PC["transcript_text"](config(tmp_path, "deepseek"), tmp_path)
+
+
+@pytest.mark.parametrize("family", ["google", "deepseek", "anthropic"])
 @pytest.mark.parametrize("damage", ["symlink", "hardlink", "directory", "fifo", "owner", "extra", "unexpected",
                                     "oversize", "malformed", "duplicate", "NaN", "Infinity", "echo", "escaped-echo"])
 def test_transcript_rejects_unsafe_channel(tmp_path, monkeypatch, family, damage):
@@ -588,10 +636,10 @@ def test_transcript_rejects_unsafe_channel(tmp_path, monkeypatch, family, damage
         PC["transcript_text"](config(tmp_path, family), directory, ("offline-only",))
 
 
-@pytest.mark.parametrize("family", ["google", "openai", "anthropic"])
+@pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("channel", ["empty", "transcript", "partial", "truncated", "partial-pty", "truncated-pty",
                                      "no-assistant", "duplicate", "original", "refreshed", "refreshed-pty",
-                                     "pty-echo", "pty-echo-refreshed"])
+                                     "pty-echo", "pty-echo-refreshed", "invalid-refresh"])
 def test_whole_turn_and_parent_owned_identity(monkeypatch, tmp_path, channel, family):
     args = config(tmp_path, family)
     private = tmp_path / "private"
@@ -620,7 +668,7 @@ def test_whole_turn_and_parent_owned_identity(monkeypatch, tmp_path, channel, fa
             # A real in-place refresh must neither invalidate clean answers nor
             # make either version of the credentials safe to echo.
             _, refreshed = oauth_fixture(tmp_path, family, "new-access")
-            (private / auth.name).write_bytes(PC["canonical"](refreshed))
+            (private / auth.name).write_bytes(PC["canonical"](None if channel == "invalid-refresh" else refreshed))
             if channel in ("partial", "partial-pty"):
                 result["complete"] = False
             elif channel in ("truncated", "truncated-pty"):
@@ -673,13 +721,16 @@ def test_whole_turn_and_parent_owned_identity(monkeypatch, tmp_path, channel, fa
     else:
         with pytest.raises(PC["TransportFailure"]) as failure:
             PC["review"](*review_args)
-        if channel in ("pty-echo", "pty-echo-refreshed", "refreshed-pty"):
+        if channel == "invalid-refresh":
+            assert failure.value.code == "oauth-reread"
+            expected.pop()
+        elif channel in ("pty-echo", "pty-echo-refreshed", "refreshed-pty"):
             assert failure.value.code == "pty-echo"
             expected.pop()  # Reject the PTY before consulting even a clean transcript.
         elif channel in ("empty", "partial-pty", "truncated-pty"):
-            assert failure.value.code == ("transcript-empty" if family == "anthropic" else "response-incomplete")
+            assert failure.value.code == ("transcript-empty" if family in ("deepseek", "anthropic") else "response-incomplete")
         elif channel == "no-assistant":
-            assert failure.value.code == ("transcript-empty" if family == "anthropic" else "response-frame")
+            assert failure.value.code == ("transcript-empty" if family in ("deepseek", "anthropic") else "response-frame")
         elif channel == "duplicate":
             assert failure.value.code == "response-json"
         else:

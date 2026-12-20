@@ -1,5 +1,6 @@
 """Offline Herdr protocol and opt-in host mount-namespace proof."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -27,18 +28,17 @@ ENV = {
 }
 INPUT = json.dumps({"public_search_terms": ["selection"], "evidence": [], "statement": "private-statement"})
 ANSWER = {"verdict": "NO_PRIOR_ART_FOUND", "summary": "checked", "killed_by_urls": []}
-TEMPLATES = {
-    "google": ("pi-neon-ro", "gemini-4-neon",
-               "/usr/local/bin/pi --provider google-ai-ultra --model gemini-4-neon --thinking high --tools read,grep,find,ls"),
-    "openai": ("codex-astra-ro", "gpt-6.3-astra",
-               "{home}/.local/bin/codex -m gpt-6.3-astra -c model_reasoning_effort=high -s read-only -a never"),
-    "anthropic": ("devin-opus-ro", "claude-opus-5-5-high",
-                  "{home}/.local/bin/devin --model claude-opus-5-5-high --permission-mode dangerous --respect-workspace-trust false"),
-}
+MODELS = {"google": "gemini-4-neon", "openai": "gpt-6.3-astra", "anthropic": "claude-opus-5-5-high",
+          "deepseek": "deepseek-v4.1-flash"}
+PI = {"google": "google-ai-ultra", "deepseek": "opencode-go"}
+PI_AUTH = {"google-ai-ultra": {"access": "private-ultra"}, "opencode-go": {"key": "private-deep"},
+           "openai": {"access": "private-other"}, "google": {}}
+AGY = ".gemini/antigravity-cli"
 AUTH = {
-    "google": (".pi/agent/auth.json", {"google-ai-ultra": {"access": "private-ultra"},
-                                     "openai": {"access": "private-other"}, "google": {}, "opencode-go": {}}),
+    "google": (".pi/agent/auth.json", PI_AUTH),
+    "deepseek": (".pi/agent/auth.json", PI_AUTH),
     "openai": (".codex/auth.json", {"tokens": {"access_token": "private-codex"}}),
+    "anthropic": (AGY + "/antigravity-oauth-token", {"access_token": "private-agy"}),
 }
 
 # The protocol tests exercise real subprocesses. Keep simple acknowledgement
@@ -88,21 +88,36 @@ if args[0] == 'Autoresearcher':
         sys.exit(8)
     if list(stage.iterdir()) != [src] or src.read_text() != case['request']:
         sys.exit(7)
-    if '--bind' in args:
-        auth = Path(args[args.index('--bind') + 1])
-        if auth.parent == stage or auth.parent.stat().st_mode & 0o777 != 0o700 or auth.stat().st_mode & 0o777 != 0o600:
+    for i, word in enumerate(args):
+        if word != '--bind':
+            continue
+        src = Path(args[i+1])
+        if src.parent == stage or src.parent.stat().st_mode & 0o777 != 0o700:
             sys.exit(10)
-        data = json.loads(auth.read_bytes())
-        if case['family'] == 'google' and data != {'google-ai-ultra': {'access': 'private-ultra'}}:
-            sys.exit(11)
-        if case['family'] == 'openai' and data != {'tokens': {'access_token': 'private-codex'}}:
+        if src.name == 'transcript':
+            if src.stat().st_mode & 0o777 != 0o700 or list(src.iterdir()):
+                sys.exit(11)
+            continue
+        auth = src
+        if auth.stat().st_mode & 0o777 != 0o600 or json.loads(auth.read_bytes()) != case['auth']:
             sys.exit(12)
+    if case['family'] == 'anthropic':
+        settings = auth.parent / 'settings.json'
+        onboarding = auth.parent / 'onboarding.json'
+        if json.loads(settings.read_bytes()) != {'useG1Credits': False, 'altScreenMode': 'never',
+                'toolPermission': 'always-proceed', 'trustedWorkspaces': [str(stage)]}:
+            sys.exit(14)
+        if json.loads(onboarding.read_bytes()) != {'consumerOnboardingComplete': True,
+                'enterpriseOnboardingComplete': False, 'onboardingComplete': True}:
+            sys.exit(15)
+        if any(p.stat().st_mode & 0o777 != 0o600 for p in (settings, onboarding)):
+            sys.exit(16)
     if case.get('probe'):
         import subprocess
         command = args[args.index('--') + 1:]
         command = command[:command.index('--') + 1] + ['/usr/bin/python3', '-I', '-B', '-c', case['probe'], base, case['family']]
         Path('probe-result').write_bytes(subprocess.check_output(command))
-        if auth.read_bytes() != b'refreshed':
+        if json.loads(auth.read_bytes()) != {'access_token': 'refreshed'}:
             sys.exit(13)
     print('private-launcher-output')
 elif args[0] == 'read':
@@ -112,7 +127,46 @@ elif args[0] == 'read':
     nonce = re.search(r'nonce=([a-f0-9]{32})', task).group(1)
     def wrap(text):
         return '\n'.join('  ' + line[i:i+98] for line in text.splitlines() for i in range(0, len(line), 98))
-    screen = wrap(task + '\nprivate-diagnostic\nBEGIN-' + nonce + '\n' + case['answer'] + '\nEND-' + nonce)
+    from pathlib import Path
+    family = case['family']
+    launch = events[0].split('\0')
+    mounts = {Path(launch[i+1]).name: Path(launch[i+1]) for i, word in enumerate(launch) if word == '--bind'}
+    if case.get('refresh'):
+        copy = mounts['antigravity-oauth-token' if family == 'anthropic' else 'auth.json']
+        copy.write_text(json.dumps({'credentials': [{'refresh_token': 'private-refreshed'}]}))
+    frame = 'BEGIN-' + nonce + '\n' + case['answer'] + '\nEND-' + nonce
+    screen = wrap(task + '\nprivate-diagnostic\n' + frame)
+    channel = case.get('channel', 'valid' if family in ('deepseek', 'anthropic') else 'missing')
+    if channel != 'missing':
+        directory = mounts['transcript']
+        if channel == 'unframed':
+            frame = case['answer']
+        if family == 'anthropic':
+            path = directory / 'session/.system_generated/logs/transcript_full.jsonl'
+            path.parent.mkdir(parents=True)
+            turn = dict(type='PLANNER_RESPONSE', source='MODEL', model='claude-opus-5-5-high')
+            records = [dict(turn, tool_calls=[{'name':'read'}]), dict(turn, content=frame)]
+            if channel == 'wrong-provider':
+                records[0]['source'] = 'USER'
+        else:
+            path = directory / 'session.jsonl'
+            turn = dict(role='assistant', model=case['model'], provider=case['provider'])
+            records = [dict(type='message', message=dict(turn, content=[{'type':'toolCall'}])),
+                       dict(type='message', message=dict(turn, content=[{'type':'text','text':frame}]))]
+            if channel == 'wrong-provider':
+                records[0]['message']['provider'] = 'other'
+        if channel == 'wrong-model':
+            records[0].get('message', records[0])['model'] = 'other'
+        if channel == 'no-assistant':
+            records = [{'type':'session'}]
+        if channel == 'echo':
+            records.append(dict(type='GENERIC', text='private-refreshed'))
+        data = ''.join(json.dumps(item) + '\n' for item in records)
+        path.write_text('' if channel == 'empty' else data)
+        if channel == 'extra':
+            (directory/'extra.jsonl').write_text(data)
+        if channel == 'symlink':
+            path.symlink_to(path.rename(Path(base) / 'outside'))
     if case.get('bad_utf8'):
         sys.stdout.buffer.write(b'\xff')
     if case.get('overflow'):
@@ -129,6 +183,10 @@ def root():
     with tempfile.TemporaryDirectory(dir=os.environ.get("GOTMPDIR")) as tmp:
         base = Path(tmp)
         (base / "keys").mkdir(mode=0o700)
+        for role in ("owner", "sweep", *("redteam-" + f for f in MODELS)):
+            key = base / "keys" / (role + ".ed25519")
+            key.write_bytes(base64.b64encode(os.urandom(64)) + b"\n")
+            key.chmod(0o600)
         (base / "credentials.env").write_text("private-credential")
         home = base / "owner"
         for path, data in [*AUTH.values(), (".local/state/ar-observer/observer.token", "private-observer")]:
@@ -139,18 +197,17 @@ def root():
         for name, script in (("hc-space", FAKE_CORE), ("hc", FAKE_HC)):
             (base / name).write_text(script)
             (base / name).chmod(0o700)
-        for template, _, command in TEMPLATES.values():
-            path = base / (template + ".md")
-            path.write_text(f"---\nname: {template}\ndescription: offline\ncommand: {command.format(home=home)}\n---\n")
-            path.chmod(0o600)
         yield base
 
 
-def launch(root, *, family="google", timeout=480, bwrap="/bin/false", templates=None, **case):
-    template, model, _ = TEMPLATES[family]
+def launch(root, *, family="google", timeout=480, bwrap="/bin/false", extra=(), model=None, **case):
+    model = model or MODELS[family]
     case.setdefault("request", INPUT)
     case.setdefault("answer", json.dumps(ANSWER))
-    (root / "case").write_text(json.dumps({**case, "family": family}))
+    auth = AUTH[family][1]
+    if family in PI:
+        auth = {PI[family]: auth[PI[family]]}
+    (root / "case").write_text(json.dumps(dict(case, family=family, model=model, provider=PI.get(family), auth=auth)))
     done = {"ended": case.get("ended", True), "reason": case.get("reason", "status"), "status": case.get("status", "done")}
     (root / "send.reply").write_text(json.dumps({"started": case.get("started", True), "wait": done}) + "\n")
     (root / "keep.reply").write_text(json.dumps({"keep": case.get("keep", False)}) + "\n")
@@ -162,11 +219,11 @@ def launch(root, *, family="google", timeout=480, bwrap="/bin/false", templates=
     python = [sys.executable, "-I", "-B"] + (["-O"] if sys.flags.optimize else [])
     python += ["-c", "import pwd,runpy,sys,types; "
                f"pwd.getpwuid=lambda uid:types.SimpleNamespace(pw_dir={str(root / 'owner')!r}); "
+               "sys.addaudithook(lambda event, args: sys.exit(99) if event=='open' and '/herdr-core/templates' in str(args[0]) else None); "
                f"sys.exit(runpy.run_path({str(RUNNER)!r})['main']({timeout}))"]
     return subprocess.Popen([
         *python, "--hc-space-bin", root / "hc-space", "--hc-bin", root / "hc", "--bwrap-bin", bwrap,
-        "--templates-dir", templates or root, "--trust-dir", root, "--family", family, "--template", template,
-        "--model", model,
+        "--trust-dir", root, "--family", family, "--model", model, *extra,
     ], env=ENV, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
@@ -188,17 +245,18 @@ def cleaned(root):
     assert stage.parent == Path("/tmp") and stage.name.startswith("ar-l3-") and not stage.exists()
     assert events[1] == ["keep", "--off", "--json", name]
     assert events[-3:] == [["keep", "--off", name], ["kill", name], ["rm", name]]
-    if "--bind" in launch_args:
-        copy = Path(launch_args[launch_args.index("--bind") + 1])
-        assert copy.parent != stage and copy.parent.name.startswith("ar-l3-auth-") and not copy.parent.exists()
+    for i, word in enumerate(launch_args):
+        if word == "--bind":
+            copy = Path(launch_args[i+1])
+            assert copy.parent != stage and copy.parent.name.startswith("ar-l3-auth-") and not copy.parent.exists()
     assert "private-" not in json.dumps(events)
     return events
 
 
-@pytest.mark.parametrize("family", TEMPLATES)
+@pytest.mark.parametrize("family", MODELS)
 def test_scrubbed_env_uses_authoritative_model_and_sandbox_inside_herdr(root, family):
     result = collect(launch(root, family=family), ok=True)
-    assert result == {**ANSWER, "served_model": TEMPLATES[family][1]}
+    assert result == {**ANSWER, "served_model": MODELS[family]}
     events = cleaned(root)
     assert [e[0] for e in events] == ["Autoresearcher", "keep", "wait", "send", "read", "keep", "kill", "rm"]
     task, name = events[3][-1], events[3][-2]
@@ -221,14 +279,31 @@ def test_scrubbed_env_uses_authoritative_model_and_sandbox_inside_herdr(root, fa
         assert sandbox[i - 2:i] == ["--ro-bind", "/dev/null"]
     inner = sandbox[sandbox.index("--") + 1:]
     assert result["served_model"] in inner
-    if family == "google":
-        assert inner[inner.index("--tools") + 1] == "read,grep,find,ls"
-        assert "--no-mcp" in inner and "--no-extensions" in inner
+    assert all("template" not in word for word in args)
+    home = root / "owner"
+    if family != "openai":
         assert "--disable-userns" in sandbox and "--unshare-user" in sandbox
+        target = str(home / AGY / "brain") if family == "anthropic" else "/run/ar-transcript"
+        i = sandbox.index(target)
+        assert sandbox[i-2] == "--bind" and Path(sandbox[i-1]).name == "transcript"
+    if family in PI:
+        assert inner == ["/usr/local/bin/pi", "--provider", PI[family], "--model", MODELS[family], "--thinking", "high",
+                         "--tools", "read,grep,find,ls", "--no-mcp", "--no-extensions", "--session-dir", "/run/ar-transcript",
+                         "--no-context-files", "--no-skills", "--no-approve"]
+        assert "--no-session" not in inner
     elif family == "openai":
-        assert "read-only" in inner and "--no-daemon" in inner
+        assert inner == [str(home / ".local/bin/codex"), "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=high",
+                         "-s", "read-only", "-a", "never", "--no-daemon"]
+        assert "exec" not in inner and sandbox.count("--bind") == 1
+        i = sandbox.index("--symlink")
+        assert sandbox[i+1:i+3] == [str(home / ".npm-global/bin/codex"), inner[0]]
     else:
-        assert "dangerous" not in inner and "in-process" in inner
+        assert inner == [str(home / ".local/bin/agy"), "--no-server", "--dangerously-skip-permissions",
+                         "--model", "claude-opus-5-5-high"]
+        assert not any("devin" in arg for arg in sandbox)
+        for name in ("settings.json", "cache/onboarding.json"):
+            i = sandbox.index(str(home / AGY / name))
+            assert sandbox[i-2] == "--ro-bind" and Path(sandbox[i-1]).name == Path(name).name
 
 
 @pytest.mark.parametrize("answer", [
@@ -252,18 +327,22 @@ def test_bad_request_never_launches(root, request_body):
 
 
 def test_template_cannot_enable_extra_tools(root):
-    path = root / "pi-neon-ro.md"
-    path.write_text(path.read_text().replace("read,grep,find,ls", "read,grep,find,ls,bash"))
-    collect(launch(root))
+    path = root / "owner/.config/herdr-core/templates/pi-neon-ro.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("---\nname: pi-neon-ro\ncommand: /usr/local/bin/pi --tools read,grep,find,ls,bash\n---\n")
+    collect(launch(root, extra=("--template", "pi-neon-ro")))
     assert not (root / "events").exists()
+    collect(launch(root), ok=True)
+    args = cleaned(root)[0]
+    assert args[args.index("--tools") + 1] == "read,grep,find,ls"
 
 
 @pytest.mark.parametrize("damage", ["mode", "symlink", "oversize", "fifo"])
-@pytest.mark.parametrize("target", ["owner/.pi/agent/auth.json", "owner/.codex/auth.json", "pi-neon-ro.md"])
-def test_unsafe_auth_or_template_never_launches(root, target, damage):
-    path = root / target
+@pytest.mark.parametrize("family", MODELS)
+def test_unsafe_auth_never_launches(root, family, damage):
+    path = root / "owner" / AUTH[family][0]
     if damage == "mode":
-        path.chmod(0o666 if target.endswith(".md") else 0o644)
+        path.chmod(0o644)
     elif damage == "oversize":
         path.write_bytes(b" " * ((2 << 20) + 1))
     else:
@@ -272,7 +351,7 @@ def test_unsafe_auth_or_template_never_launches(root, target, damage):
             path.symlink_to(original.name)
         else:
             os.mkfifo(path, 0o600)
-    collect(launch(root, family="openai" if "codex" in target else "google"))
+    collect(launch(root, family=family))
     assert not (root / "events").exists()
 
 
@@ -280,23 +359,79 @@ def test_reject_directory_binary_and_symlinked_template_parent(root):
     collect(launch(root, bwrap=root))
     alias = root / "alias"
     alias.symlink_to(root)
-    collect(launch(root, templates=alias))
+    collect(launch(root, extra=("--templates-dir", alias)))
+    collect(launch(root, family="deepseek", model="gemini-helium"))
     assert not (root / "events").exists()
 
 
 @pytest.mark.parametrize("family, fields", [
     ("google", {"summary": "echo private-ultra"}),
+    ("deepseek", {"summary": "echo private-deep"}),
+    ("anthropic", {"summary": "echo private-agy"}),
     ("openai", {"verdict": "PRIOR_ART_FOUND", "killed_by_urls": ["https://example.org/private-%63odex"]}),
 ])
 def test_reject_oauth_echo(root, family, fields):
-    collect(launch(root, family=family, answer=json.dumps({**ANSWER, **fields})))
+    collect(launch(root, family=family, refresh=True, answer=json.dumps({**ANSWER, **fields})))
     assert any(event[0] == "read" for event in cleaned(root))
 
 
 def test_no_host_oauth_file_is_optional(root):
     (root / "owner/.pi/agent/auth.json").unlink()
     collect(launch(root), ok=True)
-    assert "--bind" not in cleaned(root)[0]
+    launch_args = cleaned(root)[0]
+    assert launch_args.count("--bind") == 1 and launch_args[launch_args.index("--bind") + 2] == "/run/ar-transcript"
+    assert str(root / "owner/.pi/agent/auth.json") not in launch_args
+
+
+@pytest.mark.parametrize("family", MODELS)
+@pytest.mark.parametrize("damaged", [False, True])
+def test_reread_disposable_auth_after_cleanup(root, family, damaged):
+    auth = root / "owner" / AUTH[family][0]
+    original = auth.read_bytes()
+    answer = {**ANSWER, "summary": "private-%72efreshed" if damaged else "checked"}
+    collect(launch(root, family=family, refresh=True, answer=json.dumps(answer)), ok=not damaged)
+    assert auth.read_bytes() == original
+    cleaned(root)
+
+
+@pytest.mark.parametrize("family", ["google", "deepseek", "anthropic"])
+@pytest.mark.parametrize("channel", ["valid", "missing", "wrong-provider", "wrong-model", "symlink", "extra", "echo",
+                                     "empty", "unframed", "no-assistant"])
+def test_transcript_identity_and_no_unverified_fallback(root, family, channel):
+    # A *valid* PTY answer may never rescue a corrupt or mandatory transcript.
+    options = {"text": "rotated scrollback"} if channel == "valid" else {}
+    ok = channel == "valid" or (family == "google" and channel == "missing")
+    result = collect(launch(root, family=family, refresh=True, channel=channel, **options), ok=ok)
+    if ok:
+        assert result == {**ANSWER, "served_model": MODELS[family]}
+    cleaned(root)
+
+
+@pytest.mark.parametrize("family", ["google", "deepseek", "anthropic"])
+def test_clean_transcript_cannot_mask_refreshed_pty_echo(root, family):
+    collect(launch(root, family=family, channel="valid", refresh=True, text="private-refreshed"))
+    cleaned(root)
+
+
+@pytest.mark.parametrize("damage", ["extra", "missing", "symlink", "mode", "hardlink", "truncated"])
+def test_six_key_inventory_checked_before_launch(root, damage):
+    keys = root / "keys"
+    path = keys / "redteam-deepseek.ed25519"
+    assert TRANSPORT["key_paths"](root) == set(keys.iterdir()) and len(list(keys.iterdir())) == 6
+    if damage == "extra":
+        (keys / "extra.ed25519").write_bytes(path.read_bytes())
+    elif damage == "missing":
+        path.unlink()
+    elif damage == "symlink":
+        path.symlink_to(path.rename(root / "alias"))
+    elif damage == "hardlink":
+        os.link(path, root / "alias")
+    elif damage == "mode":
+        path.chmod(0o644)
+    else:
+        path.write_bytes(path.read_bytes()[:-1])
+    collect(launch(root))
+    assert not (root / "events").exists()
 
 
 @pytest.mark.parametrize("case", [{"early_keep_error": True}, {"keep": True}, {"keep": 0}])
@@ -373,19 +508,19 @@ def test_signal_cleanup(root, sig):
 
 
 if os.environ.get("AR_RUN_HOST_BWRAP_TEST") == "1":
-    @pytest.mark.parametrize("family", ["google", "openai"])
+    @pytest.mark.parametrize("family", MODELS)
     def test_real_bwrap_sentinel_enoent(root, family):
         bwrap = shutil.which("bwrap")
         assert bwrap is not None
-        sentinel = root / "keys/sentinel.ed25519"
-        sentinel.write_bytes(b"private-sentinel")
+        sentinel = root / "keys/redteam-deepseek.ed25519"
+        sentinel_bytes = sentinel.read_bytes()
         probe = r'''
 import errno, json, os, pathlib, sys
 root, family = pathlib.Path(sys.argv[1]), sys.argv[2]
 if not pathlib.Path("input.json").is_file() or not (root / "keys").is_dir():
     sys.exit(1)
 try:
-    (root / "keys/sentinel.ed25519").read_bytes()
+    (root / "keys/redteam-deepseek.ed25519").read_bytes()
 except OSError as exc:
     if exc.errno != errno.ENOENT:
         sys.exit(2)
@@ -394,12 +529,13 @@ else:
 for path in [root / "credentials.env", pathlib.Path.home() / ".local/state/ar-observer/observer.token"]:
     if not path.is_char_device() or path.stat().st_rdev != os.stat("/dev/null").st_rdev:
         sys.exit(4)
-rel = ".pi/agent/auth.json" if family == "google" else ".codex/auth.json"
+rel = {"openai": ".codex/auth.json", "anthropic": ".gemini/antigravity-cli/antigravity-oauth-token"}.get(family, ".pi/agent/auth.json")
 auth = pathlib.Path.home() / rel
-expected = {"google-ai-ultra": {"access": "private-ultra"}} if family == "google" else {"tokens": {"access_token": "private-codex"}}
+expected = {"google": {"google-ai-ultra": {"access": "private-ultra"}}, "openai": {"tokens": {"access_token": "private-codex"}},
+            "deepseek": {"opencode-go": {"key": "private-deep"}}, "anthropic": {"access_token": "private-agy"}}[family]
 if auth.stat().st_mode & 0o777 != 0o600 or json.loads(auth.read_bytes()) != expected:
     sys.exit(5)
-auth.write_bytes(b"refreshed")
+auth.write_text(json.dumps({"access_token": "refreshed"}))
 print("ENOENT")
 '''
         path = root / "owner" / AUTH[family][0]
@@ -407,5 +543,5 @@ print("ENOENT")
         collect(launch(root, family=family, bwrap=bwrap, probe=probe), ok=True)
         assert path.read_bytes() == before
         assert (root / "probe-result").read_text() == "ENOENT\n"
-        assert sentinel.read_bytes() == b"private-sentinel"
+        assert sentinel.read_bytes() == sentinel_bytes
         cleaned(root)

@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/novelty/testdata/testkeys"
 	"autoresearcher/internal/paper"
 	"autoresearcher/internal/proof"
 	"autoresearcher/internal/v6/tracks"
@@ -60,11 +62,17 @@ func checkTrust(t *testing.T, dir, output string) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.SchemaVersion != 2 || !p.RequireAlphaXiv || !p.RequireCrossref || !p.RequireSemanticScholar ||
-		!p.RequireOpenAlexKey || !p.AllowPrivate || !slices.Equal(p.AllowedRedTeamFamilies, []string{"google", "openai"}) {
+	if p.SchemaVersion != 3 || !p.RequireAlphaXiv || !p.RequireCrossref || !p.RequireSemanticScholar ||
+		!p.RequireOpenAlexKey || !p.AllowPrivate || !slices.Equal(p.AllowedRedTeamFamilies, []string{"google", "openai", "deepseek"}) {
 		t.Fatal("not the production policy")
 	}
+	for _, model := range []string{"gemini-helium", "google-ai-ultra/gemini-helium"} {
+		if family, ok := p.AllowsAuxModel(model); !ok || family != "google" || p.ModelToFamily(model) != "" || len(p.AuxModelFamilyMap) != 2 {
+			t.Fatalf("invalid auxiliary policy for %s", model)
+		}
+	}
 	for model, family := range map[string]string{"gemini-4-neon": "google", "gpt-6.3-astra": "openai",
+		"deepseek-v4.1-flash": "deepseek", "opencode-go/deepseek-v4.1-flash": "deepseek",
 		"gpt-6.3-astra-persistent": "openai", "claude-opus-5-5-high": "anthropic"} {
 		if p.ModelToFamily(model) != family {
 			t.Fatalf("missing %s binding", model)
@@ -72,15 +80,19 @@ func checkTrust(t *testing.T, dir, output string) map[string]string {
 	}
 	keys := map[string]string{}
 	files, err := os.ReadDir(filepath.Join(dir, "keys"))
-	if err != nil || len(files) != 5 {
-		t.Fatal("expected exactly five signing keys")
+	if err != nil || len(files) != 6 {
+		t.Fatal("expected exactly six signing keys")
 	}
 	for name, pub := range map[string][]byte{"owner": p.OwnerPub, "sweep": p.SweepPub,
 		"redteam-google": p.RedTeamPubs["google"], "redteam-openai": p.RedTeamPubs["openai"],
-		"redteam-anthropic": p.RedTeamPubs["anthropic"]} {
+		"redteam-anthropic": p.RedTeamPubs["anthropic"], "redteam-deepseek": p.RedTeamPubs["deepseek"]} {
 		file := filepath.Join(dir, "keys", name+".ed25519")
 		trustMode(t, file, 0600)
-		keys[name] = strings.TrimSpace(trustRead(t, file))
+		raw := trustRead(t, file)
+		keys[name] = strings.TrimSpace(raw)
+		if len(raw) != 89 || raw != keys[name]+"\n" {
+			t.Fatal("noncanonical signing key", name)
+		}
 		key, err := base64.StdEncoding.Strict().DecodeString(keys[name])
 		if err != nil || len(key) != ed25519.PrivateKeySize || !bytes.Equal(ed25519.NewKeyFromSeed(key[:32]), key) ||
 			!bytes.Equal(key[32:], pub) || strings.Contains(output+trustRead(t, path), keys[name]) {
@@ -95,12 +107,8 @@ func TestTrustInitPolicyPreservationAndRotation(t *testing.T) {
 	templates := filepath.Join(t.TempDir(), "templates")
 	args := trustArgs(dir, templates)
 	keys := checkTrust(t, dir, runTrust(t, 0, args...))
-	pi := filepath.Join(templates, "pi-neon-ro.md")
-	trustMode(t, pi, 0600)
-	text := trustRead(t, pi)
-	if !strings.Contains(text, "command: /usr/local/bin/pi --provider google-ai-ultra --model gemini-4-neon --thinking high --tools read,grep,find,ls") ||
-		strings.Contains(text, "bash") || strings.Contains(text, "write") || strings.Contains(text, "edit") {
-		t.Fatal("unsafe or missing pi-neon-ro template")
+	if _, err := os.Lstat(templates); !os.IsNotExist(err) {
+		t.Fatal("created deprecated templates directory")
 	}
 	repo, err := tracks.FindRepoRoot("")
 	if err != nil {
@@ -111,20 +119,28 @@ func TestTrustInitPolicyPreservationAndRotation(t *testing.T) {
 	if trustRead(t, copyPath) != trustRead(t, filepath.Join(repo, "scripts/ar-redteam-runner.py")) {
 		t.Fatal("runner snapshot differs from installation source")
 	}
-	for family, template := range map[string]string{"google": "pi-neon-ro", "openai": "codex-astra-ro", "anthropic": "devin-opus-ro"} {
+	for family, model := range map[string]string{"google": "gemini-4-neon", "openai": "gpt-6.3-astra",
+		"anthropic": "claude-opus-5-5-high", "deepseek": "deepseek-v4.1-flash"} {
 		path := filepath.Join(dir, "runners", "redteam-"+family)
 		trustMode(t, path, 0700)
 		shim := trustRead(t, path)
 		if !strings.HasPrefix(shim, "#!/bin/sh\nexec python3 -I -B '"+copyPath+"' ") ||
-			!strings.Contains(shim, template) || strings.Contains(shim, repo+"/scripts/") {
+			!strings.Contains(shim, "'--family' '"+family+"' '--model' '"+model+"'") ||
+			strings.Contains(shim, "--template") || strings.Contains(shim, templates) || strings.Contains(shim, repo+"/scripts/") {
 			t.Fatalf("unisolated %s route", family)
 		}
 	}
-	if err := os.Remove(pi); err != nil {
+	if err := os.Mkdir(templates, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pi := filepath.Join(templates, "pi-neon-ro.md")
+	if err := os.WriteFile(pi, []byte("owner-managed"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	preserved := checkTrust(t, dir, runTrust(t, 0, args...))
-	trustMode(t, pi, 0600)
+	if trustRead(t, pi) != "owner-managed" {
+		t.Fatal("overwrote owner template")
+	}
 	for role, key := range keys {
 		if key != preserved[role] {
 			t.Fatal("reinstall unexpectedly rotated", role)
@@ -211,8 +227,12 @@ func TestTrustInitDirectoryBoundaries(t *testing.T) {
 	if err := os.Chmod(templates, 0777); err != nil {
 		t.Fatal(err)
 	}
+	// Even a symlink, a checkout path or an unsafe directory must be ignored.
 	for _, path := range []string{templates, repo, filepath.Join(repo, "templates"), link, filepath.Join(link, "templates")} {
-		runTrust(t, 2, trustArgs(dir, path)...)
+		runTrust(t, 0, trustArgs(dir, path)...)
+	}
+	if names, err := os.ReadDir(templates); err != nil || len(names) != 0 {
+		t.Fatal("deprecated templates flag caused a write")
 	}
 	if err := os.Chmod(templates, 0775); err != nil {
 		t.Fatal(err)
@@ -253,6 +273,332 @@ func TestTrustInitRejectsAliasedPrivateFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			runTrust(t, 2, args...)
+		})
+	}
+}
+
+func trustOK(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Create the exact on-disk v2 state, optionally past the DeepSeek rename.
+// Use a non-default policy: replay must retain every historical field.
+func legacyTrust(t *testing.T, partial bool) (string, novelty.Policy) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "trust")
+	for _, child := range []string{"keys", "runners"} {
+		trustOK(t, os.MkdirAll(filepath.Join(dir, child), 0700))
+	}
+	k := testkeys.New(t)
+	k.P.ArchiveManifestSHA256 = strings.Repeat("b", 64)
+	k.P.AlphaXivToolNames = []string{"lookup", "fulltext"}
+	k.P.RequireAlphaXiv, k.P.RequireCrossref = true, true
+	k.P.RequireSemanticScholar, k.P.RequireOpenAlexKey = true, true
+	k.P.AllowedRedTeamFamilies = []string{"anthropic", "google"}
+	k.P.AllowPrivate, k.P.MaxTTLHours = true, 21
+	testkeys.Write(t, filepath.Join(dir, policyFile), k.P)
+	if partial {
+		_, key, err := ed25519.GenerateKey(nil)
+		trustOK(t, err)
+		k.Priv["deepseek"] = key
+	}
+	for role, key := range k.Priv {
+		if role != "owner" && role != "sweep" {
+			role = "redteam-" + role
+		}
+		trustOK(t, os.WriteFile(filepath.Join(dir, "keys", role+".ed25519"), []byte(base64.StdEncoding.EncodeToString(key)+"\n"), 0600))
+	}
+	return dir, k.P
+}
+
+// Check inode identity as well as bytes: reinstall must not rewrite a key
+// even if it would be re-encoded to precisely the same bytes.
+func pinnedTrust(t *testing.T, dir string, includePolicy bool) func() {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "keys", "*.ed25519"))
+	trustOK(t, err)
+	if includePolicy {
+		paths = append(paths, filepath.Join(dir, policyFile))
+	}
+	var checks []func()
+	for _, path := range paths {
+		before, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		trustOK(t, err)
+		var data string
+		if before.Mode().IsRegular() {
+			data = trustRead(t, path)
+		}
+		checks = append(checks, func() {
+			after, err := os.Lstat(path)
+			if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() || before.Mode().IsRegular() && trustRead(t, path) != data {
+				t.Fatal("changed trust material", path)
+			}
+		})
+	}
+	return func() {
+		for _, check := range checks {
+			check()
+		}
+	}
+}
+
+func staleTrustFiles(t *testing.T, dir string) func() {
+	t.Helper()
+	stale := map[string]os.FileMode{".init-policy": 0600, "keys/.init-secret": 0600,
+		"runners/.init-script": 0600, "runners/.init-shim": 0700}
+	for path, mode := range stale {
+		trustOK(t, os.WriteFile(filepath.Join(dir, path), []byte("interrupted"), mode))
+	}
+	return func() {
+		for path := range stale {
+			if _, err := os.Lstat(filepath.Join(dir, path)); !os.IsNotExist(err) {
+				t.Fatal("stale staging file", path)
+			}
+		}
+	}
+}
+
+func TestTrustInitAdditiveCrashRecovery(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sixth-key-installed=%t", partial), func(t *testing.T) {
+			dir, active := legacyTrust(t, partial)
+			plain := trustArgs(dir, filepath.Join(t.TempDir(), "unused"))
+			unchanged := pinnedTrust(t, dir, false)
+			if msg := runTrust(t, 2, plain...); !strings.Contains(msg, "--upgrade-additive") || strings.Contains(msg, "--force") {
+				t.Fatal("missing safe recovery advice", msg)
+			}
+			args := append(slices.Clone(plain), "--upgrade-additive")
+			policies := []novelty.Policy{active}
+			for i, path := range []string{filepath.Join(dir, "clearance-policy-18.json"), filepath.Join(t.TempDir(), "outside.json")} {
+				prior := active
+				prior.MaxTTLHours = 18 - i
+				prior.AlphaXivToolNames = []string{"archived"}
+				prior.ArchiveManifestSHA256 = strings.Repeat("f", 64)
+				prior.ModelFamilyMap = map[string]string{"retired": "anthropic"}
+				testkeys.Write(t, path, prior)
+				policies = append(policies, prior)
+				args = append(args, "--import-prior-policy", path)
+			}
+			clean := staleTrustFiles(t, dir)
+			checkTrust(t, dir, runTrust(t, 0, args...))
+			clean()
+			unchanged()
+			p, err := novelty.LoadPolicy(filepath.Join(dir, policyFile))
+			trustOK(t, err)
+			if p.ArchiveManifestSHA256 != active.ArchiveManifestSHA256 || !slices.Equal(p.AlphaXivToolNames, active.AlphaXivToolNames) ||
+				len(p.PriorPolicies) != len(policies) || p.ModelToFamily("retired") != "" || p.MaxTTLHours != 24 {
+				t.Fatal("lost history or leaked archival privileges")
+			}
+			for i, prior := range policies {
+				var b novelty.ClearanceBundle
+				b.Sweep.PolicySHA256, b.Vote.PolicySHA256 = prior.Digest(), prior.Digest()
+				resolved, err := p.ResolveArchivalPolicy(b)
+				if err != nil || resolved.Digest() != prior.Digest() || p.PriorPolicies[i].MaxTTLHours != prior.MaxTTLHours {
+					t.Fatalf("prior %d did not reconstruct: %v", i, err)
+				}
+			}
+			// Crash after policy publication: shims are incomplete, not authority.
+			unchanged = pinnedTrust(t, dir, true)
+			for _, retry := range [][]string{args, plain} {
+				shim := filepath.Join(dir, "runners", "pc-router-deepseek")
+				trustOK(t, os.Remove(shim))
+				clean := staleTrustFiles(t, dir)
+				checkTrust(t, dir, runTrust(t, 0, retry...))
+				unchanged()
+				clean()
+				trustMode(t, shim, 0700)
+				entries, err := os.ReadDir(filepath.Join(dir, "runners"))
+				if err != nil || len(entries) != 4+4+20+8 {
+					t.Fatal("incorrect installed runner inventory")
+				}
+			}
+		})
+	}
+}
+
+func TestTrustInitUpgradeFlagsAndLock(t *testing.T) {
+	dir, _ := legacyTrust(t, false)
+	args := trustArgs(dir, "ignored")
+	upgrade := append(slices.Clone(args), "--upgrade-additive")
+	unchanged := pinnedTrust(t, dir, true)
+	runTrust(t, 2, append(args, "--import-prior-policy", filepath.Join(dir, policyFile))...)
+	runTrust(t, 2, append(upgrade, "--force")...)
+	empty := filepath.Join(t.TempDir(), "absent")
+	runTrust(t, 2, append(trustArgs(empty, "ignored"), "--upgrade-additive")...)
+	if _, err := os.Lstat(empty); !os.IsNotExist(err) {
+		t.Fatal("upgrade created a fresh root")
+	}
+	lock, err := os.Open(dir)
+	trustOK(t, err)
+	defer lock.Close()
+	trustOK(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
+	clean := staleTrustFiles(t, dir)
+	runTrust(t, 2, upgrade...)
+	trustMode(t, filepath.Join(dir, ".init-policy"), 0600)
+	trustMode(t, filepath.Join(dir, "keys/.init-secret"), 0600)
+	trustMode(t, filepath.Join(dir, "runners/.init-shim"), 0700)
+	unchanged()
+	trustOK(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_UN))
+	checkTrust(t, dir, runTrust(t, 0, upgrade...))
+	clean()
+}
+
+func TestTrustInitRejectsInvalidImportsBeforePublication(t *testing.T) {
+	dir, active := legacyTrust(t, false)
+	args := append(trustArgs(dir, "ignored"), "--upgrade-additive")
+	unchanged := pinnedTrust(t, dir, true)
+	fixtureRunner(t, t.TempDir())
+	for _, damage := range []string{"missing", "mode", "symlink", "hardlink", "local", "invalid", "v3", "duplicate", "too-many", "owner", "sweep", "google", "openai", "anthropic"} {
+		t.Run(damage, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "prior.json")
+			p, err := novelty.LoadPolicy(filepath.Join(dir, policyFile))
+			trustOK(t, err)
+			p.MaxTTLHours = 18
+			testkeys.Write(t, path, p)
+			cmd := slices.Clone(args)
+			switch damage {
+			case "missing":
+				trustOK(t, os.Remove(path))
+			case "mode":
+				trustOK(t, os.Chmod(path, 0644))
+			case "symlink":
+				trustOK(t, os.Symlink(path, path+".alias"))
+				path += ".alias"
+			case "hardlink":
+				trustOK(t, os.Link(path, path+".alias"))
+			case "local":
+				path = "local-policy.json"
+				testkeys.Write(t, path, p)
+			case "invalid":
+				trustOK(t, os.WriteFile(path, []byte("{}"), 0600))
+			case "v3":
+				other := filepath.Join(t.TempDir(), "other")
+				runTrust(t, 0, trustArgs(other, "ignored")...)
+				path = filepath.Join(other, policyFile)
+			case "duplicate":
+				testkeys.Write(t, path, active)
+			case "too-many":
+				for i := range 7 {
+					p.MaxTTLHours = i + 1
+					other := filepath.Join(t.TempDir(), "other.json")
+					testkeys.Write(t, other, p)
+					cmd = append(cmd, "--import-prior-policy", other)
+				}
+			default:
+				pub, _, err := ed25519.GenerateKey(nil)
+				trustOK(t, err)
+				switch damage {
+				case "owner":
+					p.OwnerPub = pub
+				case "sweep":
+					p.SweepPub = pub
+				default:
+					p.RedTeamPubs[damage] = pub
+				}
+				testkeys.Write(t, path, p)
+			}
+			runTrust(t, 2, append(cmd, "--import-prior-policy", path)...)
+			unchanged()
+			if _, err := os.Lstat(filepath.Join(dir, "keys/redteam-deepseek.ed25519")); !os.IsNotExist(err) {
+				t.Fatal("installed a key despite invalid import")
+			}
+		})
+	}
+}
+
+func TestTrustInitAdditiveRejectsCorruption(t *testing.T) {
+	for _, damage := range []string{"missing-policy", "short", "trailing", "base64", "bad-seed", "duplicate-key", "key-symlink", "missing-key", "wrong-key", "v3-key", "v3-history", "v3-routes"} {
+		t.Run(damage, func(t *testing.T) {
+			dir, _ := legacyTrust(t, true)
+			args := append(trustArgs(dir, "ignored"), "--upgrade-additive")
+			policy := filepath.Join(dir, policyFile)
+			key := filepath.Join(dir, "keys/redteam-deepseek.ed25519")
+			owner := filepath.Join(dir, "keys/owner.ed25519")
+			raw := trustRead(t, key)
+			switch damage {
+			case "missing-policy":
+				trustOK(t, os.Remove(policy))
+			case "short":
+				trustOK(t, os.WriteFile(key, []byte(raw[:88]), 0600))
+			case "trailing":
+				trustOK(t, os.WriteFile(key, []byte(raw+"\n"), 0600))
+			case "base64":
+				trustOK(t, os.WriteFile(key, []byte("!"+raw[1:]), 0600))
+			case "bad-seed":
+				data, err := base64.StdEncoding.DecodeString(raw)
+				trustOK(t, err)
+				data[0] ^= 1 // The public half is still correct and independent.
+				trustOK(t, os.WriteFile(key, []byte(base64.StdEncoding.EncodeToString(data)+"\n"), 0600))
+			case "duplicate-key":
+				trustOK(t, os.WriteFile(key, []byte(trustRead(t, owner)), 0600))
+			case "key-symlink":
+				trustOK(t, os.Remove(key))
+				trustOK(t, os.Symlink("owner.ed25519", key))
+			case "missing-key":
+				trustOK(t, os.Remove(owner))
+			case "wrong-key":
+				trustOK(t, os.WriteFile(owner, []byte(raw), 0600))
+			default:
+				runTrust(t, 0, args...)
+				p, err := novelty.LoadPolicy(policy)
+				trustOK(t, err)
+				switch damage {
+				case "v3-key":
+					p.RedTeamPubs["deepseek"] = testkeys.New(t).P.OwnerPub
+				case "v3-history":
+					p.PriorPolicies[0].Families = []string{"anthropic", "deepseek", "google"}
+				case "v3-routes":
+					p.AllowedRedTeamFamilies = append(p.AllowedRedTeamFamilies, "anthropic")
+				}
+				testkeys.Write(t, policy, p)
+			}
+			unchanged := pinnedTrust(t, dir, true)
+			runTrust(t, 2, args...)
+			unchanged()
+		})
+	}
+}
+
+func TestTrustInitRejectsUnsafeCrashDebris(t *testing.T) {
+	for _, path := range []string{"extra", "keys/extra", "runners/extra", ".init-exec", "keys/.init-exec", "runners/.init-wide", "runners/.init-dir", "keys/.init-link", ".init-alias", "runners/redteam-google"} {
+		t.Run(path, func(t *testing.T) {
+			dir, _ := legacyTrust(t, false)
+			file := filepath.Join(dir, path)
+			target := filepath.Join(t.TempDir(), "target")
+			trustOK(t, os.WriteFile(target, []byte("untouched"), 0600))
+			switch filepath.Base(path) {
+			case ".init-exec":
+				trustOK(t, os.WriteFile(file, nil, 0700))
+			case ".init-wide":
+				trustOK(t, os.WriteFile(file, nil, 0600))
+				trustOK(t, os.Chmod(file, 0644))
+			case ".init-dir":
+				trustOK(t, os.Mkdir(file, 0700))
+			case ".init-link", "redteam-google":
+				trustOK(t, os.Symlink(target, file))
+			case ".init-alias":
+				trustOK(t, os.Link(target, file))
+			default:
+				trustOK(t, os.WriteFile(file, []byte("unexpected"), 0600))
+			}
+			before, err := os.Lstat(file)
+			trustOK(t, err)
+			unchanged := pinnedTrust(t, dir, true)
+			runTrust(t, 2, append(trustArgs(dir, "ignored"), "--upgrade-additive")...)
+			unchanged()
+			after, err := os.Lstat(file)
+			if err != nil || !os.SameFile(before, after) || trustRead(t, target) != "untouched" {
+				t.Fatal("removed or changed unrecognized file")
+			}
+			if _, err := os.Lstat(filepath.Join(dir, "keys/redteam-deepseek.ed25519")); !os.IsNotExist(err) {
+				t.Fatal("published a partial upgrade despite unsafe debris")
+			}
 		})
 	}
 }
@@ -308,15 +654,38 @@ func fixtureRunner(t *testing.T, home string) string {
 	return filepath.Join(fixture, "scripts", runnerFile)
 }
 
+// Both installed L3 and PC shims must consume a verified DeepSeek session,
+// even with unusable PTY scrollback. The Google leg still exercises the PTY.
+const installedSessionFixture = `#!/usr/bin/python3 -B
+import json, os, pathlib, re, sys
+home = pathlib.Path(os.environ['HOME'])
+if sys.argv[1] == 'Autoresearcher':
+    if '--raw' not in sys.argv or '--no-session' in sys.argv or '--template' in sys.argv:
+        sys.exit(1)
+    if sys.argv[sys.argv.index('--tools')+1] != 'read,grep,find,ls' or '--no-skills' not in sys.argv:
+        sys.exit(1)
+    provider = sys.argv[sys.argv.index('--provider')+1]
+    path = sys.argv[sys.argv.index('/run/ar-transcript')-1]
+    if not pathlib.Path(path).is_dir() or sys.argv[sys.argv.index('--session-dir')+1] != '/run/ar-transcript':
+        sys.exit(1)
+    (home/'session').write_text(path if provider == 'opencode-go' else '')
+def record(text):
+    session = (home/'session').read_text()
+    if not session:
+        return text
+    msg = dict(role='assistant', provider='opencode-go', model='deepseek-v4.1-flash', content=[dict(type='text', text=text)])
+    (pathlib.Path(session)/'run.jsonl').write_text(json.dumps(dict(type='message', message=msg))+'\n')
+    return 'scrollback rotated'
+`
+
 func TestTrustInitRunnerWithScrubbedEnvironment(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	source := fixtureRunner(t, home)
 	dir := filepath.Join(home, "owner's trust $HOME")
 	bin := filepath.Join(home, "mock core")
-	const core = `#!/usr/bin/python3 -B
-import json, os, pathlib, re, sys
-nonce = pathlib.Path(os.environ['HOME']) / 'nonce'
+	const core = installedSessionFixture + `
+nonce = home / 'nonce'
 cmd = sys.argv[1]
 if cmd == 'keep':
     print('{"keep":false}')
@@ -327,7 +696,7 @@ elif cmd == 'send':
     print('{"started":true,"wait":{"ended":true,"status":"done","reason":"status"}}')
 elif cmd == 'read':
     payload = '{"verdict":"INCONCLUSIVE","summary":"checked","killed_by_urls":[]}'
-    print(json.dumps(dict(complete=True, text=f'BEGIN-{nonce.read_text()}\n{payload}\nEND-{nonce.read_text()}')))
+    print(json.dumps(dict(complete=True, text=record(f'BEGIN-{nonce.read_text()}\n{payload}\nEND-{nonce.read_text()}'))))
 elif cmd not in ('Autoresearcher', 'kill', 'rm'):
     sys.exit(1)
 `
@@ -335,7 +704,9 @@ elif cmd not in ('Autoresearcher', 'kill', 'rm'):
 		t.Fatal(err)
 	}
 	runTrust(t, 0, "trust-init", "--dir", dir, "--hc-space-bin", bin, "--hc-bin", bin, "--bwrap-bin", "/bin/false")
-	trustMode(t, filepath.Join(home, ".config/herdr-core/templates/pi-neon-ro.md"), 0600)
+	if _, err := os.Lstat(filepath.Join(home, ".config/herdr-core/templates")); !os.IsNotExist(err) {
+		t.Fatal("trust-init created global templates")
+	}
 	runners := filepath.Join(dir, "runners")
 	// Neither a changed/missing source nor a sibling stdlib shadow may affect
 	// the installed shim. Run it under the real Go transport environment.
@@ -356,9 +727,7 @@ func TestPCInstallUpgradeAndSignatureInterop(t *testing.T) {
 	t.Setenv("HOME", home)
 	fixtureRunner(t, home)
 	dir, bin := filepath.Join(home, "external trust"), filepath.Join(home, "fake core")
-	const core = `#!/usr/bin/python3 -B
-import json, os, pathlib, re, sys
-home = pathlib.Path(os.environ['HOME'])
+	const core = installedSessionFixture + `
 cmd = sys.argv[1]
 if cmd == 'keep':
     print('{"keep":false}')
@@ -375,7 +744,7 @@ elif cmd == 'read':
     else:
         audit = dict(mode='full_proof',proof_allocation=dict(main_text=['Solution.main'],appendix=[],blueprint=[]))
     payload = json.dumps(dict(report='A short proof of α < β.\n',structured=audit))
-    print(json.dumps(dict(complete=True, text=f'BEGIN-{nonce}\n{payload}\nEND-{nonce}')))
+    print(json.dumps(dict(complete=True, text=record(f'BEGIN-{nonce}\n{payload}\nEND-{nonce}'))))
 elif cmd not in ('Autoresearcher','kill','rm'):
     sys.exit(1)
 `
@@ -446,10 +815,12 @@ elif cmd not in ('Autoresearcher','kill','rm'):
 			}
 		}
 	}
-	verifyInstalledPC(t, runners, p)
+	for _, family := range []string{"google", "deepseek"} {
+		t.Run(family, func(t *testing.T) { verifyInstalledPC(t, runners, p, family) })
+	}
 }
 
-func verifyInstalledPC(t *testing.T, runners string, p novelty.Policy) {
+func verifyInstalledPC(t *testing.T, runners string, p novelty.Policy, family string) {
 	hash := func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
 	run := func(role string, bindings any, files map[string][]byte, env any) (string, string) {
 		t.Helper()
@@ -457,7 +828,7 @@ func verifyInstalledPC(t *testing.T, runners string, p novelty.Policy) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := novelty.RunCommand(t.Context(), runners, filepath.Join(runners, "pc-"+role+"-google"), nil, input, nil)
+		out, err := novelty.RunCommand(t.Context(), runners, filepath.Join(runners, "pc-"+role+"-"+family), nil, input, nil)
 		if err != nil {
 			t.Fatal("installed PC shim", role, err)
 		}
@@ -475,7 +846,8 @@ func verifyInstalledPC(t *testing.T, runners string, p novelty.Policy) {
 	files := map[string][]byte{"06_paper/proof_profile.json": []byte("{}")}
 	var router paper.ModeDecisionEnvelope
 	report, structured := run("router", map[string]string{"venue_profile": "formal-math", "proof_profile_sha256": hash("{}")}, files, &router)
-	if router.Decision.Rationale != report || !novelty.VerifyV3(p, novelty.V3ModeDecision, router.Decision, router.Signature) || paper.ValidateModeDecision(router.Decision) != nil {
+	if router.Decision.Family != family || p.ModelToFamily(router.Decision.Model) != family || router.Decision.Rationale != report ||
+		!novelty.VerifyV3(p, novelty.V3ModeDecision, router.Decision, router.Signature) || paper.ValidateModeDecision(router.Decision) != nil {
 		t.Fatal("invalid router signature")
 	}
 	raw, err := novelty.Canonical(router.Decision)
@@ -492,7 +864,8 @@ func verifyInstalledPC(t *testing.T, runners string, p novelty.Policy) {
 	bindings := paper.ReviewBindingsV2{RunID: "test", Round: 1, VenueProfile: "formal-math", ChallengeSHA256: h, PaperTeXSHA256: h, ReferencesBibSHA256: h, PaperPDFSHA256: h, ClaimMapSHA256: h, TableMetricsSHA256: h, DefenseRUSHA256: h, SourceExtractsSHA256: h, ProofProfileSHA256: h, ModeDecisionSHA256: h, BibVerificationSHA256: h, ExplorerDraftSHA256: h, Contour0ReceiptSHA256: h, AuditReceiptSHA256: hash(string(files["05_verify/audit-receipt.json"])), BuildMetaSHA256: hash(string(files["06_paper/build_meta.json"])), PDFVisualLintSHA256: hash(string(files["06_paper/pdf_visual_lint.json"]))}
 	var review paper.PCReviewEnvelope
 	report, structured = run("editor", bindings, files, &review)
-	if review.Bindings != bindings || review.ReportSHA256 != hash(report) || review.StructuredOutputSHA256 != hash(structured) || !novelty.VerifyV3(p, novelty.V3PCReview, review, review.Signature) {
+	if review.Family != family || p.ModelToFamily(review.Model) != family || review.Bindings != bindings ||
+		review.ReportSHA256 != hash(report) || review.StructuredOutputSHA256 != hash(structured) || !novelty.VerifyV3(p, novelty.V3PCReview, review, review.Signature) {
 		t.Fatal("policy did not authenticate installed PC shim")
 	}
 	files["04_proof/citations_trace.json"] = []byte(`{"entries":[]}`)
@@ -664,14 +1037,16 @@ elif cmd not in ('kill','rm'): sys.exit(1)
 func runInstalledShim(t *testing.T, runners string) {
 	t.Helper()
 	input := []byte(`{"public_search_terms":["selection"],"evidence":[]}`)
-	out, err := novelty.RunCommand(t.Context(), runners, filepath.Join(runners, "redteam-google"), nil, input, nil)
-	var result struct {
-		Model   string   `json:"served_model"`
-		Verdict string   `json:"verdict"`
-		Summary string   `json:"summary"`
-		URLs    []string `json:"killed_by_urls"`
-	}
-	if err != nil || novelty.Decode(out, &result) != nil || result.Model != "gemini-4-neon" || result.Verdict != "INCONCLUSIVE" {
-		t.Fatalf("shim failed under novelty.RunCommand: %v", err)
+	for family, model := range map[string]string{"google": "gemini-4-neon", "deepseek": "deepseek-v4.1-flash"} {
+		out, err := novelty.RunCommand(t.Context(), runners, filepath.Join(runners, "redteam-"+family), nil, input, nil)
+		var result struct {
+			Model   string   `json:"served_model"`
+			Verdict string   `json:"verdict"`
+			Summary string   `json:"summary"`
+			URLs    []string `json:"killed_by_urls"`
+		}
+		if err != nil || novelty.Decode(out, &result) != nil || result.Model != model || result.Verdict != "INCONCLUSIVE" {
+			t.Fatalf("%s shim failed under novelty.RunCommand: %v", family, err)
+		}
 	}
 }
