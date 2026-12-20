@@ -68,6 +68,7 @@ func nestedIndexFixture(t *testing.T) (trust, lean string, manifest []byte) {
 	pkg := filepath.Join(lean, ".lake/packages/mathlib")
 	writeTest(t, filepath.Join(pkg, "Mathlib/A.lean"), []byte("theorem alpha (n : Nat) : n = n := rfl\n"))
 	writeTest(t, filepath.Join(pkg, "Mathlib/A/B.lean"), []byte("theorem beta (n : Nat) : n = n := rfl\n"))
+	writeTest(t, filepath.Join(pkg, "Mathlib/Sub/Deep/C.lean"), []byte("theorem gamma (n : Nat) : n = n := rfl\n"))
 	rev := commitGitFixture(t, pkg, "nested")
 	manifest = []byte(`{"packages":[{"name":"mathlib","rev":"` + rev + `"}]}`)
 	writeTest(t, filepath.Join(lean, "lake-manifest.json"), manifest)
@@ -754,6 +755,44 @@ func TestSemanticQueryRequiresExactCandidateInventory(t *testing.T) {
 	}
 }
 
+func TestSemanticQueryRejectsDuplicateCandidateIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		hybrid bool
+		limit  int
+	}{
+		{"dense_exact_length_duplicate", false, 10},
+		{"hybrid_exact_length_duplicate", true, 10},
+		{"dense_limit_duplicate", false, 3},
+		{"hybrid_limit_duplicate", true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := buildSemanticFixture(t)
+			withSemanticStub(t, func(ctx context.Context, deps semanticQueryDeps) ([]semanticCandidate, error) {
+				out := make([]semanticCandidate, 0, min(deps.Limit, len(f.hits)))
+				for i, hit := range f.hits {
+					if i >= deps.Limit {
+						break
+					}
+					out = append(out, semanticCandidate{Name: hit.Name, Module: hit.Module, Signature: hit.Signature, Line: hit.Line, Score: 0.9 - float64(i)*0.1})
+				}
+				if len(out) < 2 {
+					t.Fatalf("fixture too small for duplicate identity: %+v", out)
+				}
+				dup := out[0]
+				dup.Score = 0.01
+				out[len(out)-1] = dup
+				return out, nil
+			})
+			hits, err := querySemanticMathlib(t.Context(), ToolRuntime{}, f.trust, f.lean, mapPattern, tc.limit, tc.hybrid, f.spec)
+			if err == nil || len(hits) != 0 || !errors.Is(err, ErrInvalid) ||
+				!strings.Contains(err.Error(), "duplicate semantic candidate identity") {
+				t.Fatalf("duplicate candidate identity accepted: hits=%v err=%v", hits, err)
+			}
+		})
+	}
+}
+
 func TestSemanticModelMutationBetweenVerificationAndConsumption(t *testing.T) {
 	t.Run("build", func(t *testing.T) {
 		f := prepareSemanticFixture(t, false)
@@ -959,7 +998,9 @@ func TestProvisionEmbedModelHTTPSAndVerification(t *testing.T) {
 		entries, err := os.ReadDir(filepath.Join(badTrust, indexDir, "models"))
 		if err == nil {
 			for _, ent := range entries {
-				if strings.HasPrefix(ent.Name(), ".provision-") {
+				name := ent.Name()
+				if strings.HasPrefix(name, ".stage-") || strings.HasPrefix(name, ".trash-") ||
+					strings.HasPrefix(name, ".provision-") {
 					t.Fatal("provision temp file leaked")
 				}
 			}

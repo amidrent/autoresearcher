@@ -2,7 +2,9 @@ package proof
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -250,6 +252,154 @@ func TestReadPinnedDeclarationsIgnoresHostileGitConfig(t *testing.T) {
 			t.Fatalf("hostile repo config executed %s: %v", path, err)
 		}
 	}
+}
+
+func gitFixtureRaw(t *testing.T, dir string, env []string, args ...string) []byte {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return out
+}
+
+func replaceTreeBlobOID(t *testing.T, raw []byte, name, oid string) []byte {
+	t.Helper()
+	oidBytes, err := hex.DecodeString(oid)
+	if err != nil || len(oidBytes) != 20 {
+		t.Fatalf("invalid replacement oid %q: %v", oid, err)
+	}
+	var out []byte
+	replaced := false
+	for len(raw) > 0 {
+		space := bytes.IndexByte(raw, ' ')
+		if space <= 0 {
+			t.Fatal("malformed fixture tree")
+		}
+		mode := raw[:space]
+		raw = raw[space+1:]
+		nul := bytes.IndexByte(raw, 0)
+		if nul <= 0 {
+			t.Fatal("malformed fixture tree")
+		}
+		entryName := string(raw[:nul])
+		raw = raw[nul+1:]
+		if len(raw) < 20 {
+			t.Fatal("truncated fixture tree")
+		}
+		entryOID := raw[:20]
+		raw = raw[20:]
+		out = append(out, mode...)
+		out = append(out, ' ')
+		out = append(out, entryName...)
+		out = append(out, 0)
+		if entryName == name {
+			out = append(out, oidBytes...)
+			replaced = true
+		} else {
+			out = append(out, entryOID...)
+		}
+	}
+	if !replaced {
+		t.Fatalf("tree entry %q not found", name)
+	}
+	return out
+}
+
+func TestReadPinnedDeclarationsAuthenticatesIntermediateTrees(t *testing.T) {
+	t.Run("nested_extraction", func(t *testing.T) {
+		_, lean, _ := nestedIndexFixture(t)
+		decls, err := ReadPinnedDeclarations(t.Context(), lean)
+		must(t, err)
+		want := map[string]string{
+			"alpha": "Mathlib.A",
+			"beta":  "Mathlib.A.B",
+			"gamma": "Mathlib.Sub.Deep.C",
+		}
+		for name, module := range want {
+			found := false
+			for _, hit := range decls.Hits {
+				if hit.Name == name {
+					if hit.Module != module {
+						t.Fatalf("%s module = %s, want %s", name, hit.Module, module)
+					}
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("missing nested declaration %s (%s) in %+v", name, module, decls.Hits)
+			}
+		}
+	})
+	t.Run("replace_ref_cannot_spoof_intermediate_tree", func(t *testing.T) {
+		_, lean, _ := nestedIndexFixture(t)
+		base, err := ReadPinnedDeclarations(t.Context(), lean)
+		must(t, err)
+		pkg := filepath.Join(lean, ".lake/packages/mathlib")
+		env := fixtureGitEnv()
+		orig := gitFixtureRun(t, pkg, env, "rev-parse", "HEAD")
+		branch := gitFixtureRun(t, pkg, env, "rev-parse", "--abbrev-ref", "HEAD")
+		origSubtree := gitFixtureRun(t, pkg, env, "rev-parse", "HEAD:Mathlib/Sub")
+		gitFixtureRun(t, pkg, env, "checkout", "-q", "-b", "evil-subtree")
+		writeTest(t, filepath.Join(pkg, "Mathlib/Sub/Deep/Spoof.lean"), []byte("theorem spoof_subtree : True := trivial\n"))
+		commitGitFixture(t, pkg, "spoof subtree")
+		evilSubtree := gitFixtureRun(t, pkg, env, "rev-parse", "HEAD:Mathlib/Sub")
+		gitFixtureRun(t, pkg, env, "checkout", "-q", branch)
+		if now := gitFixtureRun(t, pkg, env, "rev-parse", "HEAD"); now != orig {
+			t.Fatalf("fixture head changed: %s != %s", now, orig)
+		}
+		gitFixtureRun(t, pkg, env, "replace", origSubtree, evilSubtree)
+		if got := gitFixtureRun(t, pkg, env, "rev-parse", "refs/replace/"+origSubtree); got != evilSubtree {
+			t.Fatalf("replace ref missing: %s", got)
+		}
+		decls, err := ReadPinnedDeclarations(t.Context(), lean)
+		must(t, err)
+		if decls.DeclarationsSHA256 != base.DeclarationsSHA256 || len(decls.Hits) != len(base.Hits) {
+			t.Fatalf("intermediate replace object changed declarations: %+v vs %+v", decls, base)
+		}
+		for _, hit := range decls.Hits {
+			if strings.Contains(hit.Name, "spoof") {
+				t.Fatalf("intermediate replace object leaked spoof declaration: %+v", hit)
+			}
+		}
+	})
+	t.Run("tampered_intermediate_tree_object_cannot_spoof", func(t *testing.T) {
+		_, lean, _ := nestedIndexFixture(t)
+		pkg := filepath.Join(lean, ".lake/packages/mathlib")
+		env := fixtureGitEnv()
+		spoof := []byte("theorem spoof_tree : True := trivial\n")
+		writeTest(t, filepath.Join(pkg, "Mathlib/A/B.lean"), spoof)
+		gitFixtureRun(t, pkg, env, "add", "Mathlib/A/B.lean")
+		spoofOID := gitFixtureRun(t, pkg, env, "hash-object", "Mathlib/A/B.lean")
+		subtreeOID := gitFixtureRun(t, pkg, env, "rev-parse", "HEAD:Mathlib/A")
+		rawTree := gitFixtureRaw(t, pkg, env, "cat-file", "tree", subtreeOID)
+		tampered := replaceTreeBlobOID(t, rawTree, "B.lean", spoofOID)
+		var compressed bytes.Buffer
+		zw := zlib.NewWriter(&compressed)
+		_, err := zw.Write([]byte(fmt.Sprintf("tree %d\x00", len(tampered))))
+		must(t, err)
+		_, err = zw.Write(tampered)
+		must(t, err)
+		must(t, zw.Close())
+		objPath := filepath.Join(pkg, ".git/objects", subtreeOID[:2], subtreeOID[2:])
+		must(t, os.MkdirAll(filepath.Dir(objPath), 0700))
+		if err = os.Remove(objPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		must(t, os.WriteFile(objPath, compressed.Bytes(), 0600))
+		decls, err := ReadPinnedDeclarations(t.Context(), lean)
+		if err == nil {
+			t.Fatalf("tampered intermediate tree accepted: %+v", decls.Hits)
+		}
+		if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "tree SHA-1 mismatch") {
+			t.Fatalf("tampered intermediate tree wrong error: %v", err)
+		}
+		if strings.Contains(fmt.Sprint(decls.Hits), "spoof") {
+			t.Fatalf("tampered intermediate tree leaked spoof declaration: %+v", decls.Hits)
+		}
+	})
 }
 
 func TestReadPinnedDeclarationsReapsGitBatchOnCancel(t *testing.T) {

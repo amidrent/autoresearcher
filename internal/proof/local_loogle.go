@@ -410,60 +410,241 @@ func commitRootTree(raw []byte) (string, error) {
 
 // verifyGitCommitTree independently binds the pinned revision to its raw
 // commit object bytes and exact root tree object before any blob is read.
-func verifyGitCommitTree(ctx context.Context, dir, rev string) (string, error) {
+func verifyGitCommitTree(ctx context.Context, dir, rev string) (string, []byte, error) {
 	if !gitRevision.MatchString(rev) {
-		return "", fmt.Errorf("%w: invalid pinned commit", ErrInvalid)
+		return "", nil, fmt.Errorf("%w: invalid pinned commit", ErrInvalid)
 	}
 	rawCommit, err := gitCombined(ctx, dir, "cat-file", "commit", rev)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if gitObjectOID("commit", rawCommit) != rev {
-		return "", fmt.Errorf("%w: pinned Mathlib commit digest mismatch", ErrInvalid)
+		return "", nil, fmt.Errorf("%w: pinned Mathlib commit digest mismatch", ErrInvalid)
 	}
 	tree, err := commitRootTree(rawCommit)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	rawTree, err := gitCombined(ctx, dir, "cat-file", "tree", tree)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if gitObjectOID("tree", rawTree) != tree {
-		return "", fmt.Errorf("%w: pinned Mathlib tree digest mismatch", ErrInvalid)
+		return "", nil, fmt.Errorf("%w: pinned Mathlib tree digest mismatch", ErrInvalid)
 	}
-	return tree, nil
+	return tree, rawTree, nil
 }
 
 type gitTreeEntry struct {
 	mode, oid, path string
 }
 
-func parseTreeEntries(raw []byte) ([]gitTreeEntry, error) {
-	var entries []gitTreeEntry
+type rawTreeEntry struct {
+	mode, name, oid string
+}
+
+func parseRawGitTree(raw []byte) ([]rawTreeEntry, error) {
+	var entries []rawTreeEntry
 	for len(raw) > 0 {
-		record, rest, found := bytes.Cut(raw, []byte{0})
-		if !found {
-			return nil, fmt.Errorf("%w: malformed git tree", ErrInvalid)
-		}
-		raw = rest
-		if len(record) == 0 {
-			continue
-		}
-		meta, path, ok := bytes.Cut(record, []byte{'\t'})
-		fields := strings.Fields(string(meta))
-		if !ok || len(fields) != 3 {
+		space := bytes.IndexByte(raw, ' ')
+		if space <= 0 {
 			return nil, fmt.Errorf("%w: malformed git tree entry", ErrInvalid)
 		}
-		mode, kind, oid := fields[0], fields[1], fields[2]
-		rel := string(path)
-		if !local(rel) || !strings.HasPrefix(rel, "Mathlib/") || !strings.HasSuffix(rel, ".lean") {
-			continue
+		mode := string(raw[:space])
+		for _, ch := range mode {
+			if ch < '0' || ch > '7' {
+				return nil, fmt.Errorf("%w: malformed git tree mode", ErrInvalid)
+			}
 		}
-		if kind != "blob" || (mode != "100644" && mode != "100755") || !gitRevision.MatchString(oid) {
+		raw = raw[space+1:]
+		nul := bytes.IndexByte(raw, 0)
+		if nul <= 0 {
+			return nil, fmt.Errorf("%w: malformed git tree entry", ErrInvalid)
+		}
+		name := string(raw[:nul])
+		raw = raw[nul+1:]
+		if len(raw) < 20 {
+			return nil, fmt.Errorf("%w: truncated git tree entry", ErrInvalid)
+		}
+		oid := fmt.Sprintf("%x", raw[:20])
+		raw = raw[20:]
+		if name == "" || name == "." || name == ".." || strings.Contains(name, "/") || !local(name) {
 			return nil, fmt.Errorf("%w: unsafe Mathlib tree entry", ErrInvalid)
 		}
-		entries = append(entries, gitTreeEntry{mode, oid, rel})
+		entries = append(entries, rawTreeEntry{mode, name, oid})
+	}
+	return entries, nil
+}
+
+// gitBatch reads git objects through one authenticated `cat-file --batch`
+// process and verifies every returned object's kind and SHA-1 digest.
+type gitBatch struct {
+	ctx    context.Context
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	reader *bufio.Reader
+	reaped bool
+}
+
+func startGitBatch(ctx context.Context, dir string) (*gitBatch, error) {
+	cat := gitCmd(ctx, dir, "cat-file", "--batch")
+	stdin, err := cat.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cat.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cat.Stderr = &stderr
+	if err = cat.Start(); err != nil {
+		return nil, fmt.Errorf("%w: git cat-file unavailable", ErrInvalid)
+	}
+	return &gitBatch{ctx: ctx, cmd: cat, stdin: stdin, reader: bufio.NewReaderSize(stdout, 1<<20)}, nil
+}
+
+func (b *gitBatch) finish() error {
+	if b.reaped {
+		return nil
+	}
+	b.reaped = true
+	if b.stdin != nil {
+		_ = b.stdin.Close()
+	}
+	return b.cmd.Wait()
+}
+
+func (b *gitBatch) abort() {
+	if b.reaped {
+		return
+	}
+	b.reaped = true
+	if b.stdin != nil {
+		_ = b.stdin.Close()
+	}
+	if b.cmd.Process != nil {
+		_ = b.cmd.Process.Kill()
+	}
+	_ = b.cmd.Wait()
+}
+
+func (b *gitBatch) readObject(oid, kind string) ([]byte, error) {
+	if b.ctx.Err() != nil {
+		return nil, b.ctx.Err()
+	}
+	if !gitRevision.MatchString(oid) {
+		return nil, fmt.Errorf("%w: invalid git object id", ErrInvalid)
+	}
+	if _, err := io.WriteString(b.stdin, oid+"\n"); err != nil {
+		if b.ctx.Err() != nil {
+			return nil, b.ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: git batch write failed", ErrInvalid)
+	}
+	header, err := b.reader.ReadString('\n')
+	if err != nil {
+		if b.ctx.Err() != nil {
+			return nil, b.ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: truncated git batch", ErrInvalid)
+	}
+	fields := strings.Fields(header)
+	if len(fields) != 3 || fields[0] != oid || fields[1] != kind {
+		return nil, fmt.Errorf("%w: git %s header mismatch", ErrInvalid, kind)
+	}
+	size, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil || size < 0 || size > maxArtifact {
+		return nil, fmt.Errorf("%w: invalid git %s size", ErrInvalid, kind)
+	}
+	content := make([]byte, size)
+	if _, err = io.ReadFull(b.reader, content); err != nil {
+		if b.ctx.Err() != nil {
+			return nil, b.ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: truncated git %s", ErrInvalid, kind)
+	}
+	if sep, err := b.reader.ReadByte(); err != nil || sep != '\n' {
+		if b.ctx.Err() != nil {
+			return nil, b.ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: malformed git %s terminator", ErrInvalid, kind)
+	}
+	if gitObjectOID(kind, content) != oid {
+		return nil, fmt.Errorf("%w: git %s SHA-1 mismatch", ErrInvalid, kind)
+	}
+	return content, nil
+}
+
+func readMathlibTreeEntries(ctx context.Context, dir string, rawRootTree []byte) ([]gitTreeEntry, error) {
+	rootEntries, err := parseRawGitTree(rawRootTree)
+	if err != nil {
+		return nil, err
+	}
+	mathlibOID := ""
+	for _, entry := range rootEntries {
+		if entry.name != "Mathlib" {
+			continue
+		}
+		if mathlibOID != "" || entry.mode != "40000" {
+			return nil, fmt.Errorf("%w: unsafe Mathlib root entry", ErrInvalid)
+		}
+		mathlibOID = entry.oid
+	}
+	if mathlibOID == "" {
+		return nil, nil
+	}
+	batch, err := startGitBatch(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	defer batch.abort()
+	type pendingTree struct{ prefix, oid string }
+	queue := []pendingTree{{"Mathlib/", mathlibOID}}
+	seen := map[string]bool{}
+	var entries []gitTreeEntry
+	for len(queue) > 0 {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		current := queue[0]
+		queue = queue[1:]
+		rawTree, err := batch.readObject(current.oid, "tree")
+		if err != nil {
+			return nil, err
+		}
+		treeEntries, err := parseRawGitTree(rawTree)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range treeEntries {
+			rel := current.prefix + entry.name
+			if !local(rel) || seen[rel] {
+				return nil, fmt.Errorf("%w: unsafe Mathlib tree entry", ErrInvalid)
+			}
+			seen[rel] = true
+			switch entry.mode {
+			case "40000":
+				queue = append(queue, pendingTree{rel + "/", entry.oid})
+			case "120000", "160000":
+				return nil, fmt.Errorf("%w: unsafe Mathlib tree entry", ErrInvalid)
+			case "100644", "100755":
+				if strings.HasSuffix(entry.name, ".lean") {
+					entries = append(entries, gitTreeEntry{entry.mode, entry.oid, rel})
+				}
+			default:
+				return nil, fmt.Errorf("%w: unsafe Mathlib tree entry", ErrInvalid)
+			}
+		}
+	}
+	if err = batch.finish(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: git cat-file failed", ErrInvalid)
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
 	return entries, nil
@@ -499,15 +680,11 @@ func ReadPinnedDeclarations(ctx context.Context, leanRoot string) (PinnedDeclara
 	if err = verifyMathlibClean(ctx, lean, pkg, pin); err != nil {
 		return out, err
 	}
-	treeSHA, err := verifyGitCommitTree(ctx, pkg.path, pin.rev)
+	_, rawRootTree, err := verifyGitCommitTree(ctx, pkg.path, pin.rev)
 	if err != nil {
 		return out, err
 	}
-	treeRaw, err := gitCombined(ctx, pkg.path, "ls-tree", "-r", "-z", treeSHA, "--", "Mathlib")
-	if err != nil {
-		return out, err
-	}
-	entries, err := parseTreeEntries(treeRaw)
+	entries, err := readMathlibTreeEntries(ctx, pkg.path, rawRootTree)
 	if err != nil {
 		return out, err
 	}
@@ -517,80 +694,32 @@ func ReadPinnedDeclarations(ctx context.Context, leanRoot string) (PinnedDeclara
 	}
 	preludeCount := len(hits)
 	if len(entries) > 0 {
-		var oids strings.Builder
-		for _, entry := range entries {
-			oids.WriteString(entry.oid)
-			oids.WriteByte('\n')
-		}
-		cat := gitCmd(ctx, pkg.path, "cat-file", "--batch")
-		cat.Stdin = strings.NewReader(oids.String())
-		var stderr bytes.Buffer
-		cat.Stderr = &stderr
-		stdout, err := cat.StdoutPipe()
+		batch, err := startGitBatch(ctx, pkg.path)
 		if err != nil {
 			return out, err
 		}
-		if err = cat.Start(); err != nil {
-			return out, fmt.Errorf("%w: git cat-file unavailable", ErrInvalid)
-		}
-		reaped := false
-		defer func() {
-			if reaped {
-				return
-			}
-			if cat.Process != nil {
-				_ = cat.Process.Kill()
-			}
-			_ = cat.Wait()
-		}()
-		reader := bufio.NewReaderSize(stdout, 1<<20)
+		defer batch.abort()
 		for _, entry := range entries {
 			if err = ctx.Err(); err != nil {
 				return out, err
 			}
-			header, err := reader.ReadString('\n')
+			content, err := batch.readObject(entry.oid, "blob")
 			if err != nil {
-				if ctx.Err() != nil {
-					return out, ctx.Err()
-				}
-				return out, fmt.Errorf("%w: truncated git batch", ErrInvalid)
-			}
-			fields := strings.Fields(header)
-			if len(fields) != 3 || fields[0] != entry.oid || fields[1] != "blob" {
-				return out, fmt.Errorf("%w: git blob header mismatch", ErrInvalid)
-			}
-			size, err := strconv.ParseInt(fields[2], 10, 64)
-			if err != nil || size < 0 || size > maxArtifact {
-				return out, fmt.Errorf("%w: invalid git blob size", ErrInvalid)
-			}
-			content := make([]byte, size)
-			if _, err = io.ReadFull(reader, content); err != nil {
-				if ctx.Err() != nil {
-					return out, ctx.Err()
-				}
-				return out, fmt.Errorf("%w: truncated git blob", ErrInvalid)
-			}
-			if sep, err := reader.ReadByte(); err != nil || sep != '\n' {
-				if ctx.Err() != nil {
-					return out, ctx.Err()
-				}
-				return out, fmt.Errorf("%w: malformed git blob terminator", ErrInvalid)
-			}
-			if gitBlobOID(content) != entry.oid {
-				return out, fmt.Errorf("%w: git blob SHA-1 mismatch", ErrInvalid)
+				return out, err
 			}
 			module := strings.ReplaceAll(strings.TrimSuffix(entry.path, ".lean"), "/", ".")
 			for _, hit := range declarations(module, content) {
 				hits = append(hits, hit)
 			}
 		}
-		waitErr := cat.Wait()
-		reaped = true
+		if waitErr := batch.finish(); waitErr != nil {
+			if ctx.Err() != nil {
+				return out, ctx.Err()
+			}
+			return out, fmt.Errorf("%w: git cat-file failed", ErrInvalid)
+		}
 		if ctx.Err() != nil {
 			return out, ctx.Err()
-		}
-		if waitErr != nil {
-			return out, fmt.Errorf("%w: git cat-file failed", ErrInvalid)
 		}
 		if err = pkg.Verify(); err != nil {
 			return out, err

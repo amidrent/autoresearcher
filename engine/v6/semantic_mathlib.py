@@ -175,7 +175,20 @@ QUERY_CHUNK_SIZE = 8192
 
 
 def _quantize_many(vectors: list[list[float]]) -> list[bytes]:
-    import numpy as np
+    try:
+        import numpy as np
+    except ModuleNotFoundError:
+        if not vectors:
+            raise ValueError("invalid embedding matrix")
+        dims = len(vectors[0])
+        if dims == 0:
+            raise ValueError("invalid embedding matrix")
+        out: list[bytes] = []
+        for vec in vectors:
+            if len(vec) != dims:
+                raise ValueError("invalid embedding matrix")
+            out.append(quantize_unit_vector(vec))
+        return out
     arr = np.asarray(vectors, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
         raise ValueError("invalid embedding matrix")
@@ -292,7 +305,18 @@ def _cosine_int8(query: bytes, query_norm: float, vec: bytes) -> float:
 
 
 def _score_rows_chunk(query_vec: bytes, rows: list[tuple[Any, ...]]) -> list[float]:
-    import numpy as np
+    try:
+        import numpy as np
+    except ModuleNotFoundError:
+        dims = len(query_vec)
+        q_norm = math.sqrt(sum(float(v) * float(v) for v in _int8_values(query_vec)))
+        out: list[float] = []
+        for row in rows:
+            blob = row[4]
+            if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != dims:
+                raise ValueError("vector dimension mismatch")
+            out.append(_cosine_int8(query_vec, q_norm, bytes(blob)))
+        return out
     dims = len(query_vec)
     q = np.frombuffer(query_vec, dtype=np.int8).astype(np.float32)
     q_norm = float(np.linalg.norm(q))

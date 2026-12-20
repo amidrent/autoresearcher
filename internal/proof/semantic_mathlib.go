@@ -748,6 +748,13 @@ type semanticCandidate struct {
 	Score     float64 `json:"score"`
 }
 
+type semanticDeclKey struct {
+	Name      string
+	Module    string
+	Line      int
+	Signature string
+}
+
 func (c semanticCandidate) valid() bool {
 	return nonempty(c.Name) && nonempty(c.Module) && nonempty(c.Signature) &&
 		c.Line >= 1 && validSemanticScore(c.Score)
@@ -1040,11 +1047,17 @@ func hybridSemanticHits(semantic []semanticCandidate, lexical []LoogleHit, limit
 }
 
 func validateSemanticHits(hits []SemanticHit) error {
+	seenIdentities := map[semanticDeclKey]bool{}
 	for _, hit := range hits {
-		if !nonempty(hit.Name) || !nonempty(hit.Module) || hit.Line < 1 || !validSemanticScore(hit.Score) ||
-			len(hit.Sources) == 0 || len(hit.Sources) > 2 {
+		if !nonempty(hit.Name) || !nonempty(hit.Module) || !nonempty(hit.Signature) || hit.Line < 1 ||
+			!validSemanticScore(hit.Score) || len(hit.Sources) == 0 || len(hit.Sources) > 2 {
 			return ErrInvalid
 		}
+		key := semanticDeclKey{hit.Name, hit.Module, hit.Line, hit.Signature}
+		if seenIdentities[key] {
+			return ErrInvalid
+		}
+		seenIdentities[key] = true
 		seen := map[string]bool{}
 		for _, src := range hit.Sources {
 			if (src != "semantic" && src != "loogle") || seen[src] {
@@ -1653,10 +1666,16 @@ func runSemanticQueryCandidates(ctx context.Context, rt ToolRuntime, st *semanti
 	if len(candidates) != want {
 		return nil, fmt.Errorf("%w: incomplete semantic candidate inventory", ErrInvalid)
 	}
+	seen := make(map[semanticDeclKey]bool, len(candidates))
 	for _, c := range candidates {
 		if !c.valid() {
 			return nil, fmt.Errorf("%w: invalid semantic candidate", ErrInvalid)
 		}
+		key := semanticDeclKey{c.Name, c.Module, c.Line, c.Signature}
+		if seen[key] {
+			return nil, fmt.Errorf("%w: duplicate semantic candidate identity", ErrInvalid)
+		}
+		seen[key] = true
 		ok, err := semanticEntryExists(ctx, st.semDB, c.Name, c.Module, c.Signature, c.Line)
 		if err != nil || !ok {
 			return nil, fmt.Errorf("%w: semantic candidate not in signed entries", ErrInvalid)
@@ -1712,11 +1731,18 @@ func querySemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoo
 	if err != nil {
 		return nil, err
 	}
+	want := min(limit, st.receipt.RowCount)
 	var out []SemanticHit
 	if !hybrid || lexIneligible || len(lexHits) == 0 {
 		out = denseSemanticHits(candidates, limit)
+		if len(out) != want {
+			return nil, fmt.Errorf("%w: incomplete semantic result inventory", ErrInvalid)
+		}
 	} else {
 		out = hybridSemanticHits(candidates, lexHits, limit)
+		if len(out) < want || len(out) > limit {
+			return nil, fmt.Errorf("%w: incomplete semantic result inventory", ErrInvalid)
+		}
 	}
 	if out == nil {
 		out = []SemanticHit{}
