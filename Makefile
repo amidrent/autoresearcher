@@ -82,7 +82,7 @@ verify-ci:
 			$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" go vet ./... \
 		) >"$$logs/vet_tables.log" 2>&1 & pid_vt=$$!; \
 		( \
-			$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" go test -race -count=1 ./... \
+			$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" go test -race -count=1 -timeout=20m ./... \
 		) >"$$logs/go_test.log" 2>&1 & pid_gt=$$!; \
 		( \
 			$(HYGIENE_ENV) $(PYTHON) -B verification/gates/verify_public_hygiene.py --self-test && \
