@@ -52,14 +52,16 @@ def domain(*, site=False, mounts=None, env=None, status=0):
     return ["/usr/bin/bwrap", *args]
 
 
-def solver_command(status=0):
+def solver_command(status=0, *, prlimit=False):
     modules = {
         f"/opt/{name}": REPO / "engine/v6" / name
         for name in ("lean_to_falsify.py", "sublemma_falsifier.py")
     }
     return [
         *domain(site=True, mounts=modules, status=status),
-        "--chdir", "/opt", "--", "/usr/bin/python3", "-B", "-s",
+        "--chdir", "/opt", "--",
+        *(["/usr/bin/prlimit", "--cpu=6:6", "--as=2147483648:2147483648", "--"] if prlimit else []),
+        "/usr/bin/python3", "-B", "-s",
     ]
 
 
@@ -79,13 +81,25 @@ def test_real_counterexample_and_exact_replay(kind, backend):
 
 
 def test_solver_hard_cpu_kill():
+    direct = """
+import resource, sublemma_falsifier as checker
+assert checker.MAX_SECONDS == 5
+cpu, mem = resource.RLIMIT_CPU, resource.RLIMIT_AS
+hard = [resource.getrlimit(which)[1] for which in (cpu, mem)]
+checker.clamp_limits(checker.MAX_SECONDS)
+assert resource.getrlimit(cpu) == (5, hard[0])
+assert resource.getrlimit(mem) == (2 << 30, hard[1])
+"""
+    subprocess.run([*solver_command(), "-c", direct], timeout=10, check=True)
     # Stall at the real backend entry, after main has installed both rlimits.
     # No parent-side kill or probabilistically expensive SAT instance as evidence.
     stall = """
-import resource, sys, sublemma_falsifier as checker
+import resource, signal, sys, sublemma_falsifier as checker
+# Survive the soft warning so only the inherited hard limit ends this process.
+signal.signal(signal.SIGXCPU, signal.SIG_IGN)
 def on_call(frame, event, arg):
     if event == 'call' and frame.f_code is checker._z3.__code__:
-        assert resource.getrlimit(resource.RLIMIT_CPU) == (15, 15)
+        assert resource.getrlimit(resource.RLIMIT_CPU) == (5, 6)
         assert resource.getrlimit(resource.RLIMIT_AS) == (2 << 30, 2 << 30)
         print('entered solver', file=sys.stderr, flush=True)
         while True: pass
@@ -95,7 +109,7 @@ checker.main()
     with tempfile.TemporaryFile() as receipt:
         fd = receipt.fileno()
         proc = subprocess.run(
-            [*solver_command(fd), "-c", stall], pass_fds=(fd,), input=json.dumps(spec(STATEMENT)),
+            [*solver_command(fd, prlimit=True), "-c", stall], pass_fds=(fd,), input=json.dumps(spec(STATEMENT)),
             capture_output=True, text=True, timeout=90,
         )
         receipt.seek(0)

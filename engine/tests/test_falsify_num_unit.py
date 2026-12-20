@@ -1,8 +1,11 @@
 """No numerical libraries or process/network access needed for this suite."""
 
+import itertools
+import random
 import runpy
 from pathlib import Path
 
+from engine.tests.test_sublemma_falsifier import spec
 from engine.v6 import lean_to_falsify as lean
 
 num = runpy.run_path(str(Path(__file__).parents[2] / "scripts/ar-falsify-num.py"))
@@ -38,6 +41,28 @@ def test_warning_precedence_and_strict_thresholds():
     assert classify([bad] * 31, recourse=True) is None
     assert classify([ok, bad] * 16, recourse=True) == "general_numeric_violation"
     assert classify([ok] * 32, recourse=True) is None
+
+
+def test_independent_discrete_points_and_recourse():
+    statement = "∀ (a b : Bool), a = true → b = false → ∃ y : ℝ, y = 0"
+    ir = lean.translate_lean_statement(statement)
+    out = num["falsify"](spec(statement, "numeric"), lean.canonical_hash(ir))
+    assert out["verdict"] == "inconclusive_unknown" and "diagnostic" not in out
+    assert out["evaluated_feasible_points"] >= 32
+    ir = lean.translate_lean_statement("∀ (a b : Fin 16), a = b")
+    points = itertools.islice(num["points"](ir, random.Random(42)), 256)
+    assert {(p["a"], p["b"]) for p in points} == set(itertools.product(range(16), repeat=2))
+
+
+def test_partial_discrete_search_cannot_claim_phase1():
+    statement = "∀ (a b c : Fin 16), a = b → a ≠ b → ∃ y : ℝ, y = 0"
+    ir = lean.translate_lean_statement(statement)
+    points = list(num["points"](ir, random.Random(42)))
+    assert points == list(num["points"](ir, random.Random(42)))
+    assert any(len(set(p.values())) == 3 for p in points)
+    out = num["falsify"](spec(statement, "numeric"), lean.canonical_hash(ir))
+    assert out["verdict"] == "inconclusive_unknown" and "diagnostic" not in out
+    assert out["evaluated_feasible_points"] == 0
 
 
 def test_exact_rationalization():

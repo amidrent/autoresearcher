@@ -28,6 +28,15 @@ func TestRefutationKernel(t *testing.T) {
 		prefix := "import Mathlib.Data.Nat.Notation\n\n"
 		ty := "¬ (" + tc.statement + ")"
 		o := RefutationOptions{Slug: slug, Decl: decl, StatementSHA256: sha, LeanRoot: os.Getenv("AR_V6_TEST_LEAN_ROOT"), Timeout: 30 * time.Second, MaxCPUSeconds: 30, MaxASBytes: 32 << 30, ExpectedType: []byte(prefix + "def V6Expected : Prop := " + ty + "\n"), Source: []byte(prefix + "theorem " + decl + " : " + ty + " := " + tc.proof + "\n")}
+		if tc.pass {
+			for _, module := range []string{prefix + "def V6Expected : Prop := True\n-- def V6Expected : Prop := " + ty + "\n", string(o.ExpectedType) + "def extra := True\n"} {
+				bad := o
+				bad.ExpectedType = []byte(module)
+				if r, err := VerifyRefutation(t.Context(), bad); err == nil || r.FailureCode != "STATEMENT_DRIFT" {
+					t.Fatalf("expected module bypass: %+v %v", r, err)
+				}
+			}
+		}
 		r, err := VerifyRefutation(t.Context(), o)
 		if (err == nil) != tc.pass || tc.pass && (!r.LeancheckerPass || !r.ComparatorPass || !r.SandboxEnforced || r.ExpectedTypeSHA256 != sha256Hex(o.ExpectedType) || r.ChallengeSHA256 != sha256Hex([]byte(RefutationChallenge))) {
 			t.Fatalf("%+v %v", r, err)

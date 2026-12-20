@@ -33,6 +33,23 @@ func verifyControl(t *testing.T, ctx context.Context, o Options) (Receipt, error
 	return Verify(ctx, o)
 }
 
+func TestRefutationExpectedModuleGrammar(t *testing.T) {
+	const header = "import Init\nimport Mathlib.Data.Nat.Notation\n\n"
+	const decl = "def V6Expected : Prop := ¬ (False)\n"
+	if got, ok := refutationStatement(header + decl); !ok || got != "False" {
+		t.Fatal(got, ok)
+	}
+	for _, bad := range []string{decl, header + "-- " + decl, header + "/- " + decl + "-/\n", header + decl + decl,
+		header + decl + "-- trailing\n", header + decl + "\n", header + "\n" + decl,
+		"import Init -- comment\n\n" + decl, "import A..B\n\n" + decl, "import Init; import A\n\n" + decl,
+		"import Init\naxiom fake : False\n\n" + decl, header + "@[simp] " + decl,
+		strings.Replace(header+decl, "False", "False) def other := (True", 1)} {
+		if _, ok := refutationStatement(bad); ok {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
 func TestRefutationLimits(t *testing.T) {
 	args := strings.Join(buildBwrapArgs(sandboxSpec{StatusFD: 3, limits: replayLimits{19, 8 << 30}}, "/opt/lean/bin/leanchecker", "Challenge"), " ")
 	for _, want := range []string{"--unshare-net", "--unshare-pid", "--new-session", "--die-with-parent", "--json-status-fd 3", "-- /usr/bin/prlimit --cpu=19:19 --as=8589934592:8589934592 -- /opt/lean/bin/leanchecker Challenge"} {

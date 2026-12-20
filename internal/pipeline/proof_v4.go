@@ -366,7 +366,36 @@ func (e *proofEngine) runPortfolioTurns(ctx context.Context) ([]*branch, error) 
 	return branches, nil
 }
 
+// Bind every sibling consequence to the exact direct obstruction, including
+// helper revisions that differ from the Strategist's planned statement.
+func (e *proofEngine) pruneCause(b *branch) (string, error) {
+	events, err := readEvidenceLog[proof.ObstructionEvent](e.root, obstructionPath, "")
+	if err != nil {
+		return "", err
+	}
+	for _, event := range slices.Backward(events) {
+		if event.BranchID != b.id() || event.Reason != "falsified" {
+			continue
+		}
+		n := graphNode(&e.graph, event.NodeID)
+		if n != nil && n.Critical && n.Status == "falsified" && n.StatementRef() == event.StatementRef && slices.Contains(n.ObstructionIDs, event.ObstructionID) {
+			if _, ok := nodeByID(b.plan.Nodes, n.BlueprintID); ok {
+				return event.ObstructionID, nil
+			}
+		}
+	}
+	return "", errors.New("missing critical refutation")
+}
+
 func (e *proofEngine) prune(b *branch, reason string) error {
+	var cause string
+	if derivedRefutation(reason) {
+		var err error
+		cause, err = e.pruneCause(b)
+		if err != nil {
+			return err
+		}
+	}
 	b.pruneReason = reason
 	delete(e.schedule.active, b.id())
 	for _, n := range b.plan.Nodes {
@@ -380,6 +409,13 @@ func (e *proofEngine) prune(b *branch, reason string) error {
 		}
 		obs := proof.ObstructionEvent{SchemaVersion: proof.ObstructionSchema, StatementRef: ref, ObstructionID: fmt.Sprintf("prune-%s-%d-%s", b.id(), e.guard.WavesCompleted, n.NodeID),
 			BranchID: b.id(), Reason: reason, Detail: fmt.Sprintf("score=%d; stalled_checks=%d; total_vault_credit=%d", b.score, b.stalled, b.credit), TimestampUTC: timestamp()}
+		if cause != "" {
+			obs.Detail += "; refutation=" + cause
+			obs.ObstructionID += "-" + digest([]byte(cause))[:16]
+			if slices.Contains(node.ObstructionIDs, obs.ObstructionID) {
+				continue // recovery may have already projected part of this batch
+			}
+		}
 		if err := proof.AppendObstruction(e.root.Name(), obs); err != nil {
 			return err
 		}
@@ -744,7 +780,14 @@ func (e *proofEngine) restoreCheckpoint(epochs int) error {
 			}
 		}
 	}
-	return e.absorbObstructions()
+	if err := e.absorbObstructions(); err != nil {
+		return err
+	}
+	if err := e.rescreenLegacy(screens); err != nil {
+		return err
+	}
+	// Validate the resulting links before signing an interrupted generation.
+	return e.checkNodeEvidence(e.graph, proof.ProofProvenance{EngineVersion: version.BaseVersion()})
 }
 
 // Keep a descriptor-bound inventory (including ctime) around the entire

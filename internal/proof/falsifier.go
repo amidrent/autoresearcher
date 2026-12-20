@@ -681,8 +681,8 @@ func (c cascade) route(ctx context.Context, searchEnd, deadline time.Time, s Sub
 			return r, nil, nil
 		case "falsified":
 			record.Verdict = "inconclusive_unreplayed"
-			sawCandidate = true
-			if ir.IsHardPrunable() && r.WitnessReplayed && r.Witness != nil && witnessTypedV2(ir, r.Witness) {
+			sawCandidate = ir.IsHardPrunable()
+			if sawCandidate && r.WitnessReplayed && r.Witness != nil && witnessTypedV2(ir, r.Witness) {
 				receipt, replayErr := c.replay(ctx, s, ir, r.Witness)
 				if ctx.Err() != nil || !c.now().Before(deadline) || errors.Is(replayErr, context.DeadlineExceeded) {
 					record.Verdict = "inconclusive_timeout"
@@ -694,7 +694,7 @@ func (c cascade) route(ctx context.Context, searchEnd, deadline time.Time, s Sub
 				}
 			}
 		case "inconclusive_unreplayed":
-			sawCandidate = true
+			sawCandidate = ir.IsHardPrunable()
 		case "inconclusive_timeout", "inconclusive_unknown", "inconclusive_error":
 			if sawCandidate && backend == "numeric" {
 				record.Verdict = "inconclusive_unreplayed"

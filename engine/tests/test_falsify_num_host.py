@@ -103,6 +103,9 @@ def test_sandbox_recourse_and_replay():
     assert out["evaluated_feasible_points"] >= 32 and not out["witness_replayed"]
     out = sandbox(D5)
     assert "diagnostic" not in out and out["verdict"] == "inconclusive_unknown"
+    out = sandbox("∀ (a b : Bool), a = true → b = false → ∃ y : ℝ, y = 0")
+    assert out["evaluated_feasible_points"] >= 32
+    assert "diagnostic" not in out and out["verdict"] == "inconclusive_unknown"
     out = sandbox(F5)
     assert out["witness_replayed"] and exact.replay_witness(
         lean.translate_lean_statement(F5), out["witness"]

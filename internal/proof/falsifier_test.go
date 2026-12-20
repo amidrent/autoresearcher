@@ -342,6 +342,23 @@ func TestSolverBridgeRejectsFalseAuthority(t *testing.T) {
 	}
 }
 
+func TestInterleavedReplayArguments(t *testing.T) {
+	for statement, want := range map[string]string{
+		"∀ (x : ℕ) (hx : x = 0) (y : ℕ), y = 0":                   " (0) (by decide) (1)",
+		"∀ (x y : ℕ) (hx : (x = 0)) (hy : y = 1), ∀ z : ℕ, z = 0": " (0) (1) (by decide) (by decide) (2)",
+		"∀ x : ℕ, ∀ y : ℕ, x = 0 → y = 0":                         " (0) (1)",
+	} {
+		s := checkSpec(statement)
+		ir, err := TranslateSubLemma(s)
+		must(t, err)
+		before := ir.SHA256()
+		o := replaySources(s, ir, map[string]string{"x": "0", "y": "1", "z": "2"})
+		if !strings.Contains(string(o.Source), "have bad := h"+want+"\n") || ir.SHA256() != before {
+			t.Fatal(string(o.Source))
+		}
+	}
+}
+
 func TestFalsifierTotalRouting(t *testing.T) {
 	const discrete = "∀ n : ℕ, n = 0"
 	const continuous = "∀ x : ℝ, x = 0"
@@ -373,6 +390,8 @@ func TestFalsifierTotalRouting(t *testing.T) {
 		{"auto", continuous, "--", "z3 numeric", "inconclusive_unreplayed", "numerical_violation"},
 		{"auto", continuous, "EU", "z3 numeric", "inconclusive_empty_domain", "numerical_phase1"},
 		{"auto", soft, "??", "z3 numeric", "inconclusive_unknown", ""},
+		{"auto", soft, "+?", "z3 numeric", "inconclusive_unknown", ""},
+		{"auto", soft, "PT", "z3 numeric", "inconclusive_timeout", ""},
 		{"auto", soft, "?P", "z3 numeric", "inconclusive_unreplayed", "numerical_violation"},
 		{"numeric", soft, "+", "numeric", "inconclusive_unreplayed", "numerical_violation"},
 		{"numeric", discrete, "U", "numeric", "inconclusive_empty_domain", "numerical_phase1"},

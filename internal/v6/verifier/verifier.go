@@ -1986,15 +1986,47 @@ func VerifyHelper(ctx context.Context, h HelperOptions) (Receipt, error) {
 	return verifyHelper(ctx, h, false)
 }
 
+// Only the canonical, single-declaration module is an expected type. Never
+// locate the declaration by searching arbitrary Lean text (including comments).
+func refutationStatement(module string) (string, bool) {
+	header, decl, ok := strings.Cut(module, "\n\n")
+	if !ok {
+		return "", false
+	}
+	for line := range strings.SplitSeq(header, "\n") {
+		name, ok := strings.CutPrefix(line, "import ")
+		if !ok || !validTargetDeclRe.MatchString(name) {
+			return "", false
+		}
+	}
+	body, ok := strings.CutPrefix(decl, "def V6Expected : Prop := ¬ (")
+	statement, closed := strings.CutSuffix(body, ")\n")
+	if !ok || !closed || strings.TrimSpace(statement) == "" || strings.ContainsAny(statement, "\r\n;\"`«»#@\x00") || strings.Contains(statement, "--") || strings.Contains(statement, "/-") || strings.Contains(statement, ":=") {
+		return "", false
+	}
+	depth := 0
+	for _, c := range statement {
+		switch c {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return "", false
+			}
+		}
+	}
+	return statement, depth == 0
+}
+
 // VerifyRefutation audits a standalone negation in a fresh, fixed challenge.
 func VerifyRefutation(ctx context.Context, o RefutationOptions) (Receipt, error) {
 	if len(o.Source) > 64<<10 || len(o.ExpectedType) > 64<<10 {
 		return Receipt{Status: "rejected", FailureCode: "COMPILE_ERROR"}, errors.New("oversized replay source")
 	}
 	o.ExpectedType = bytes.Clone(o.ExpectedType)
-	_, body, ok := strings.Cut(string(o.ExpectedType), "def V6Expected : Prop := ¬ (")
-	statement, closed := strings.CutSuffix(body, ")\n")
-	if !ok || !closed || sha256Hex([]byte(statement)) != o.StatementSHA256 || o.Slug != "ar_refute_"+o.StatementSHA256[:8] || o.Decl != "Solution.Vault."+o.Slug+".refutation" || o.Timeout <= 0 || o.MaxCPUSeconds <= 0 || o.MaxASBytes <= 0 {
+	statement, ok := refutationStatement(string(o.ExpectedType))
+	if !ok || sha256Hex([]byte(statement)) != o.StatementSHA256 || o.Slug != "ar_refute_"+o.StatementSHA256[:8] || o.Decl != "Solution.Vault."+o.Slug+".refutation" || o.Timeout <= 0 || o.MaxCPUSeconds <= 0 || o.MaxASBytes <= 0 {
 		return Receipt{Status: "rejected", FailureCode: "STATEMENT_DRIFT"}, errors.New("invalid refutation identity, size or limits")
 	}
 	ctx = context.WithValue(ctx, replayLimitsKey{}, replayLimits{o.MaxCPUSeconds, o.MaxASBytes})

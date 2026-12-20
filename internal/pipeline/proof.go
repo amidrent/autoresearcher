@@ -576,29 +576,76 @@ func (r *run) checkNodeEvidence(g proof.ProofGraph, p proof.ProofProvenance) err
 	if err != nil {
 		return err
 	}
-	for _, s := range screens {
-		if s.Verdict == "falsified" && s.SchemaVersion == proof.SubLemmaScreenSchema {
-			if err := proof.VerifyScreenReplay(r.root.Name(), r.policy, s); err != nil {
-				return err
-			}
-		}
-	}
-	events := map[string]proof.ObstructionEvent{}
-	for _, e := range obs {
-		s, ok := screens[screenKey{e.BranchID, e.StatementRef}]
-		if !ok || e.Validate() != nil || events[e.ObstructionID].ObstructionID != "" || e.Reason == "falsified" && s.Verdict != "falsified" {
-			return errors.New("unbound or duplicate obstruction revision")
-		}
-		events[e.ObstructionID] = e
-	}
 	version := strings.TrimPrefix(p.EngineVersion, "v")
 	archive := strings.HasPrefix(version, "0.4.") || strings.HasPrefix(version, "0.3.") || strings.HasPrefix(version, "0.2.")
+	events, err := r.authorizedObstructions(g, screens, obs, archive)
+	if err != nil {
+		return err
+	}
 	for _, n := range g.Nodes {
 		if err := resolveObstructions(n, screens, events, archive); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func derivedRefutation(reason string) bool {
+	return reason == "critical_node_falsified" || reason == "recursive_child_falsified"
+}
+
+// Derived events name the affected node, not the cause. New events bind the
+// direct obstruction explicitly. Old, unlinked batches cannot inherit authority
+// from a later replay (or an unrelated refutation in a mixed legacy branch).
+func (r *run) authorizedObstructions(g proof.ProofGraph, screens map[screenKey]proof.SubLemmaScreenRecord, obs []proof.ObstructionEvent, archive bool) (map[string]proof.ObstructionEvent, error) {
+	legacy := map[string]bool{}
+	for _, s := range screens {
+		if s.Verdict != "falsified" {
+			continue
+		}
+		if s.SchemaVersion == proof.SubLemmaScreenSchemaV1 {
+			legacy[s.BranchID] = true
+		} else if err := proof.VerifyScreenReplay(r.root.Name(), r.policy, s); err != nil {
+			return nil, err
+		}
+	}
+	seen := map[string]bool{}
+	legacyDirect := map[string]string{}
+	critical := map[string]bool{}
+	events := map[string]proof.ObstructionEvent{}
+	for _, e := range obs {
+		s, ok := screens[screenKey{e.BranchID, e.StatementRef}]
+		if !ok || e.Validate() != nil || seen[e.ObstructionID] || e.Reason == "falsified" && s.Verdict != "falsified" {
+			return nil, errors.New("unbound or duplicate obstruction revision")
+		}
+		seen[e.ObstructionID] = true
+		if !archive && e.Reason == "falsified" {
+			if s.SchemaVersion == proof.SubLemmaScreenSchemaV1 {
+				legacyDirect[e.ObstructionID] = e.BranchID
+				continue
+			}
+			n := graphNode(&g, e.NodeID)
+			if n != nil && n.Critical && n.BranchID == e.BranchID && n.StatementRef() == e.StatementRef {
+				critical[e.BranchID] = true
+			}
+		}
+		if !archive && derivedRefutation(e.Reason) {
+			_, id, linked := strings.Cut(e.Detail, "; refutation=")
+			if linked {
+				if legacyDirect[id] == e.BranchID {
+					continue
+				}
+				cause := events[id]
+				if cause.BranchID != e.BranchID || cause.Reason != "falsified" {
+					return nil, errors.New("invalid branch refutation link")
+				}
+			} else if legacy[e.BranchID] || !critical[e.BranchID] {
+				continue
+			}
+		}
+		events[e.ObstructionID] = e
+	}
+	return events, nil
 }
 
 func indexScreens(records []proof.SubLemmaScreenRecord) (map[screenKey]proof.SubLemmaScreenRecord, error) {

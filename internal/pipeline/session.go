@@ -399,6 +399,86 @@ func (e *proofEngine) detachSplit(p proof.BlueprintPlan, prior proof.BlueprintBr
 	return errReviseSplit
 }
 
+// Recovery never launches a planner or a worker. Only a persisted, hash-bound
+// obligation can replace a legacy refutation. Reuse an already published r+1
+// screen if recovery itself was interrupted before the blueprint checkpoint.
+func (e *proofEngine) rescreenLegacy(screens map[screenKey]proof.SubLemmaScreenRecord) error {
+	legacy := map[screenKey]bool{}
+	for k, s := range screens {
+		if s.SchemaVersion == proof.SubLemmaScreenSchemaV1 && s.Verdict == "falsified" {
+			legacy[k] = true
+		}
+	}
+	if len(legacy) == 0 || !present(e.root, blueprintPath) {
+		return nil
+	}
+	raw, err := e.pin.ReadFile(blueprintPath, maxSource)
+	var plan proof.BlueprintPlan
+	if err != nil || proof.Decode(raw, &plan) != nil {
+		return proof.ErrInvalid
+	}
+	e.screened = map[screenKey]proof.SubLemmaScreenRecord{}
+	ctx, cancel := context.WithTimeout(context.Background(), e.limit)
+	defer cancel()
+	e.falsifier.Authority = e.auth
+	e.falsifier.Budget = e.tools.budget
+	changed := false
+	aligned := slices.Clone(plan.Branches)
+	if err := e.alignRevisions(aligned); err != nil {
+		return err
+	}
+	for i, prior := range plan.Branches {
+		b := newBranch(prior.BranchID)
+		migrate := false
+		for j, item := range aligned[i].Nodes {
+			old := plannedCheck(b.id(), prior.Nodes[j]).StatementRef
+			ref := plannedCheck(b.id(), item).StatementRef
+			n := graphNode(&e.graph, ref.NodeID)
+			if n == nil || n.BranchID != b.id() || n.BlueprintID != item.NodeID || n.Status == "pruned" || (n.StatementRef() != old && n.StatementRef() != ref) {
+				continue
+			}
+			if legacy[screenKey{b.id(), old}] {
+				if ref.NodeRevision != old.NodeRevision+1 || item.Critical != n.Critical {
+					return proof.ErrInvalid
+				}
+				n.NodeRevision = ref.NodeRevision
+				plan.Branches[i].Nodes[j] = item
+				migrate = true
+			} else if _, cached := e.screened[screenKey{b.id(), ref}]; !cached || n.StatementRef() != ref {
+				continue // never start a new, unrelated search on --recover
+			}
+			b.plan.Nodes = append(b.plan.Nodes, item)
+		}
+		if !migrate {
+			continue
+		}
+		changed = true
+		for _, item := range b.plan.Nodes {
+			n := graphNode(&e.graph, nodeID(b.id(), item.NodeID))
+			if n.Status == "superseded" {
+				n.Status, n.UpdatedUTC = "proposed", timestamp()
+			}
+		}
+		if e.tools.check == nil && e.falsifier.Budget == nil {
+			e.falsifier.Budget, err = proof.NewBudget()
+			if err != nil {
+				return err
+			}
+			defer e.falsifier.Budget.Close()
+		}
+		if err := e.screenPlan(ctx, b, nil); err != nil {
+			return err
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := e.checkpoint("legacy_rescreened"); err != nil {
+		return err
+	}
+	return e.writeJSON(blueprintPath, plan)
+}
+
 func (e *proofEngine) screenPlan(ctx context.Context, b *branch, split *splitRequest) error {
 	check := e.tools.check
 	if check == nil {

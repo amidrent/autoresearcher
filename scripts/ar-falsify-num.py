@@ -7,6 +7,7 @@ import random
 import sys
 import time
 from fractions import Fraction
+from itertools import islice
 from typing import NamedTuple
 
 if __name__ == "__main__":  # RO FD mounts in /opt
@@ -210,8 +211,6 @@ def _slack(t, p):
 
 def inner_margin(t, point):
     """Optimize only the existential variables, holding the outer point fixed."""
-    from scipy.optimize import minimize
-
     names = []
     while t["op"] == "exists":
         name, sort, *dims = t["value"].split(":")
@@ -234,6 +233,8 @@ def inner_margin(t, point):
         starts.append(outer[:size])
     best = min(map(objective, starts))
     if best > 1e-9:
+        from scipy.optimize import minimize
+
         for start in sorted(starts, key=objective)[:2]:
             result = minimize(objective, start, method="Nelder-Mead", options={"maxfev": 120})
             best = min(best, objective(result.x))
@@ -275,7 +276,34 @@ def _basis(ir, name, index):
     return ("fn:neg_" if "concave_on" in kinds else "fn:") + terms[index % len(terms)]
 
 
-def points(ir, rng):
+def discrete_grid(ir):
+    """Bounded product, including dependent Fin dimensions. Never expand a large grid."""
+    axes = [v for v in ir["variables"] if v["sort"] in ("Bool", "Fin", "Nat", "Int")]
+
+    def walk(i, p):
+        if i == len(axes):
+            yield p
+            return
+        v = axes[i]
+        name, sort = v["name"], v["sort"]
+        if sort == "Bool":
+            values = (False, True)
+        elif sort == "Fin":
+            values = range(_dim(v["dim_m"], p))
+        elif name in ir.get("dimensions", []):
+            values = range(1, 5)
+        else:
+            values = range(16) if sort == "Nat" else range(-15, 16)
+        for x in values:
+            yield from walk(i + 1, {**p, name: x})
+
+    grid = list(islice(walk(0, {}), 257))
+    return grid if len(grid) <= 256 else []
+
+
+def points(ir, rng, grid=None):
+    if grid is None:
+        grid = discrete_grid(ir)
     # Paired signs keep the two halves of symmetric uncertainty sets balanced.
     for strategy, count in (("random", 256), ("boundary", 64), ("ill", 32)):
         for i in range(count):
@@ -283,6 +311,7 @@ def points(ir, rng):
                 seed = rng.getrandbits(64)
             stream = random.Random(seed)
             sign = 1 if i % 2 else -1
+            discrete = grid[i % len(grid)] if grid else {}
             p = {}
             for v in ir["variables"]:
                 name, sort = v["name"], v["sort"]
@@ -295,14 +324,16 @@ def points(ir, rng):
                         return sign * 10 ** stream.uniform(-4, 4)
                     return sign * stream.random() * (1 if i < 128 else 4)
 
-                if name in ir.get("dimensions", []):
-                    x = i % 4 + 1
+                if name in discrete:
+                    x = discrete[name]
+                elif name in ir.get("dimensions", []):
+                    x = rng.randint(1, 4)
                 elif sort == "Bool":
-                    x = bool(i % 2)
+                    x = bool(rng.getrandbits(1))
                 elif sort == "Fin":
-                    x = i % m
+                    x = rng.randrange(m)
                 elif sort in ("Nat", "Int"):
-                    x = i % 16 if sort == "Nat" else sign * (i // 2 % 16)
+                    x = rng.randrange(16) if sort == "Nat" else rng.randint(-15, 15)
                 elif sort.endswith("Fun"):
                     x = _basis(ir, name, i)
                 elif sort in ("PiVec", "EuclidVec"):
@@ -456,9 +487,10 @@ def search(ir, deadline):
         if all(map(math.isfinite, (scale, residual, margin))):
             samples.append(Sample(p, scale, residual, margin, interior))
 
-    for p in points(ir, rng):
+    grid = discrete_grid(ir)
+    for i, p in enumerate(points(ir, rng, grid), 1):
         observe(p)
-        if recourse and sum(x.residual < 1e-9 for x in samples) >= 64:
+        if i >= len(grid) and recourse and sum(x.residual < 1e-9 for x in samples) >= 64:
             break
         if time.monotonic() >= deadline:
             raise TimeoutError
@@ -467,7 +499,16 @@ def search(ir, deadline):
             observe(p)
             if time.monotonic() >= deadline:
                 raise TimeoutError
-    return samples, classify(samples, recourse)
+    defect = classify(samples, recourse)
+    if defect == "infeasible_hypotheses":
+        # Large products, unbounded integer axes and non-finite observations
+        # leave holes. Missing a feasible assignment is not phase-I evidence.
+        if not grid or any(v["sort"] in ("Nat", "Int") for v in ir["variables"]):
+            return samples, None
+        keys = tuple(grid[0])
+        if len({tuple(s.point[k] for k in keys) for s in samples}) != len(grid):
+            return samples, None
+    return samples, defect
 
 
 def falsify(spec, ir_sha256, timeout=5):

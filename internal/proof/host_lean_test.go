@@ -101,6 +101,19 @@ func TestHostNumericWarning(t *testing.T) {
 	}
 }
 
+func TestHostInterleavedRefutation(t *testing.T) {
+	f := hostFalsifier(t)
+	f.Budget = hostBudget(t)
+	s := checkSpec("∀ (x : ℕ) (hx : x = 0) (y : ℕ), y = 0")
+	s.Kind = "smt2_structured"
+	d, err := f.CheckDiagnostics(t.Context(), "b01", s)
+	must(t, err)
+	if d.Screen.Verdict != "falsified" || !d.Screen.WitnessReplayed || d.Replay == nil || d.Replay.Validate() != nil || d.Screen.KernelReplaySHA256 != d.Replay.SHA256() || len(d.Warnings) != 0 {
+		t.Fatalf("expected kernel-verified HARD_PRUNE: %+v", d)
+	}
+	t.Logf("interleaved HARD_PRUNE: %v (%d ms)", d.Screen.Witness, d.Screen.ElapsedMS)
+}
+
 func TestHostPlausibleRefutation(t *testing.T) {
 	f := hostFalsifier(t)
 	f.Budget = hostBudget(t)

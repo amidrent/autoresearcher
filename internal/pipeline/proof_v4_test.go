@@ -222,7 +222,7 @@ func assertACK(t *testing.T, r *runfixture.Run, id, source string) {
 	}
 }
 
-func TestKernelReplayMigrationAndObstructionQuarantine(t *testing.T) {
+func TestV4KernelReplayMigrationAndObstructionQuarantine(t *testing.T) {
 	for _, schema := range []string{proof.SubLemmaScreenSchemaV1, proof.SubLemmaScreenSchema} {
 		t.Run(schema, func(t *testing.T) {
 			dir := t.TempDir()
@@ -242,9 +242,12 @@ func TestKernelReplayMigrationAndObstructionQuarantine(t *testing.T) {
 			must(t, proof.AppendFalsify(dir, r))
 			must(t, proof.AppendObstruction(dir, proof.ObstructionEvent{SchemaVersion: proof.ObstructionSchema, StatementRef: r.StatementRef, BranchID: r.BranchID, Reason: "falsified", ObstructionID: "stale", TimestampUTC: timestamp()}))
 			plans := []proof.BlueprintBranch{testBranch("b01", n)}
-			must(t, e.alignRevisions(plans))
+			err = e.alignRevisions(plans)
+			if (err != nil) != (schema == proof.SubLemmaScreenSchema) {
+				t.Fatal("unexpected replay verification", err)
+			}
 			got := plans[0].Nodes[0]
-			if got.NodeRevision != 2 || got.FalsifySpec.NodeRevision != 2 || len(e.screened) != 0 {
+			if schema == proof.SubLemmaScreenSchemaV1 && (got.NodeRevision != 2 || got.FalsifySpec.NodeRevision != 2) || len(e.screened) != 0 {
 				t.Fatal(got, e.screened)
 			}
 			err = e.absorbObstructions()
@@ -275,15 +278,162 @@ func TestKernelReplayMigrationAndObstructionQuarantine(t *testing.T) {
 	}
 }
 
-func TestFalsifyWarningRecoveryParity(t *testing.T) {
-	for _, withWarning := range []bool{false, true} {
-		dir := t.TempDir()
-		must(t, proof.InitProofLogs(dir))
-		root, err := os.OpenRoot(dir)
-		must(t, err)
-		defer root.Close()
-		e := proofEngine{controller: &controller{run: &run{root: root}}, screened: map[screenKey]proof.SubLemmaScreenRecord{}}
+// Interrupt an actual controller after the active blueprint checkpoint. Populate
+// its recursive split exactly as persisted by the old controller before restart.
+func interruptedBranch(t *testing.T, child proof.BlueprintNode, schema string) (*runfixture.Run, proof.ProofGraph) {
+	t.Helper()
+	r := sample(t)
+	moonshot(t, r)
+	svc := testServices(t, r)
+	base := testNode("base", "1 = 1")
+	svc.actor = func(_ context.Context, req runnerRequest) ([]byte, error) {
+		if req.Role != "strategist" {
+			return nil, errors.New("unexpected formalizer")
+		}
+		return novelty.Canonical(testPlan("blueprint", testBranch("b01", base)))
+	}
+	stop := errors.New("simulated interruption")
+	svc.published = func(event string) error {
+		if event == "strategist:blueprint" {
+			return stop
+		}
+		return nil
+	}
+	_, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
+	if !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	g := artifact[proof.ProofGraph](t, r, graphPath)
+	child.Depth, child.ParentNodeID = 2, base.NodeID
+	sibling := testChildren(base.NodeID, 2, "sibling")[0]
+	base.Deps = []string{child.NodeID, sibling.NodeID}
+	plan := testPlan("split_sorry", testBranch("b01", base, child, sibling))
+	must(t, plan.Validate())
+	testkeys.Write(t, r.Path(blueprintPath), plan)
+	for _, item := range plan.Branches[0].Nodes {
+		n := plannedNode("b01", item)
+		n.Status = "active"
+		setNode(&g, n)
+		if item.NodeID != child.NodeID {
+			ir, err := proof.TranslateSubLemma(plannedCheck("b01", item))
+			must(t, err)
+			must(t, proof.AppendFalsify(r.Dir, proof.SubLemmaScreenRecord{
+				SchemaVersion: schema, StatementRef: n.StatementRef(), BranchID: n.BranchID,
+				Verdict: "survived", SolverBackend: "z3", SandboxEnforced: true,
+				IRSHA256: ir.SHA256(), TimestampUTC: timestamp(),
+			}))
+		}
+	}
+	g.GraphVersion++
+	g.CheckpointEvent = "strategist:split_sorry"
+	must(t, g.Validate())
+	testkeys.Write(t, r.Path(graphPath), g)
+	return r, g
+}
+
+func recoverBranch(t *testing.T, r *runfixture.Run, svc engineServices) proof.ProofGraph {
+	t.Helper()
+	o := proofOptions(r, "")
+	o.Recover = true
+	m, err := runEngine(t.Context(), o, svc, time.Minute)
+	must(t, err)
+	if m.Status != interrupted || m.WavesUsed != 1 {
+		t.Fatal(m)
+	}
+	runCheck(t, r, 5, 5, "")
+	return artifact[proof.ProofGraph](t, r, graphPath)
+}
+
+func TestV4LegacyDerivedPruningRecovery(t *testing.T) {
+	for _, tc := range []struct{ reason, statement, verdict string }{
+		{"critical_node_falsified", "∀ (x : ℕ), x = x", "survived"},
+		{"recursive_child_falsified", "∀ (x : ℕ), x = x", "survived"},
+		{"critical_node_falsified", "∀ (x : ℕ), x < 0", "falsified"},
+	} {
+		t.Run(tc.reason+"/"+tc.verdict, func(t *testing.T) {
+			child := testNode("critical", tc.statement)
+			child.NodeRevision, child.FalsifySpec.NodeRevision = 3, 3
+			r, g := interruptedBranch(t, child, proof.SubLemmaScreenSchemaV1)
+			s := plannedCheck("b01", child)
+			ir, err := proof.TranslateSubLemma(s)
+			must(t, err)
+			legacy := proof.SubLemmaScreenRecord{SchemaVersion: proof.SubLemmaScreenSchemaV1, StatementRef: s.StatementRef, BranchID: "b01", TimestampUTC: timestamp(), Verdict: "falsified", SolverBackend: "z3", WitnessReplayed: true, Witness: map[string]string{"x": "1"}, SandboxEnforced: true, IRSHA256: ir.SHA256()}
+			must(t, proof.AppendFalsify(r.Dir, legacy))
+			appendEvent := func(n *proof.ProofNode, id, why string) {
+				must(t, proof.AppendObstruction(r.Dir, proof.ObstructionEvent{SchemaVersion: proof.ObstructionSchema, StatementRef: n.StatementRef(), BranchID: n.BranchID, Reason: why, ObstructionID: id, TimestampUTC: timestamp()}))
+				n.ObstructionIDs = append(n.ObstructionIDs, id)
+			}
+			appendEvent(graphNode(&g, s.NodeID), "direct", "falsified")
+			for i := range g.Nodes[1:] {
+				n := &g.Nodes[i+1]
+				appendEvent(n, "derived-"+n.ID, tc.reason)
+				n.Status = "pruned"
+				if n.ID == s.NodeID {
+					n.Status = "falsified"
+				}
+			}
+			testkeys.Write(t, r.Path(graphPath), g)
+			before := load(t, r.Path(obstructionPath))
+			root, err := os.OpenRoot(r.Dir)
+			must(t, err)
+			defer root.Close()
+			run := &run{root: root, policy: r.K.P}
+			sibling := proof.ProofGraph{Nodes: []proof.ProofNode{*graphNode(&g, "b01:sibling")}}
+			if run.checkNodeEvidence(sibling, proof.ProofProvenance{EngineVersion: "0.5.0"}) == nil {
+				t.Fatal("legacy sibling retained live authority")
+			}
+			for _, v := range []string{"v0.4.0", "v0.4.1"} {
+				must(t, run.checkNodeEvidence(g, proof.ProofProvenance{EngineVersion: v}))
+			}
+			svc := testServices(t, r)
+			check, calls := svc.check, 0
+			svc.check = func(ctx context.Context, dir, branch string, spec proof.SubLemmaCheckSpec) (proof.SubLemmaScreenRecord, error) {
+				calls++
+				if spec.NodeID != s.NodeID || spec.NodeRevision != 4 || spec.LeanStatement != s.LeanStatement {
+					t.Fatal(spec)
+				}
+				return check(ctx, dir, branch, spec)
+			}
+			g = recoverBranch(t, r, svc)
+			after := load(t, r.Path(obstructionPath))
+			if !bytes.HasPrefix(after, before) || tc.verdict == "survived" && !bytes.Equal(before, after) {
+				t.Fatal("legacy obstruction log changed")
+			}
+			for _, n := range g.Nodes[1:] {
+				want, count := "proposed", 0
+				if tc.verdict == "falsified" {
+					want, count = "pruned", 1
+					if n.ID == s.NodeID {
+						want, count = "falsified", 2
+					}
+				}
+				if n.Status != want || len(n.ObstructionIDs) != count || slices.Contains(n.ObstructionIDs, "derived-"+n.ID) || slices.Contains(n.ObstructionIDs, "direct") {
+					t.Fatal(n)
+				}
+			}
+			rows, err := readEvidenceLog[proof.SubLemmaScreenRecord](root, falsifyPath, "")
+			must(t, err)
+			if len(rows) != 4 || rows[3].SchemaVersion != proof.SubLemmaScreenSchema || rows[3].NodeRevision != 4 || rows[3].Verdict != tc.verdict || graphNode(&g, s.NodeID).NodeRevision != 4 || len(g.Nodes) != 4 {
+				t.Fatal(rows, g)
+			}
+			plan := artifact[proof.BlueprintPlan](t, r, blueprintPath)
+			must(t, plan.Validate())
+			if plan.Branches[0].Nodes[1].NodeRevision != 4 {
+				t.Fatal(plan)
+			}
+			recoverBranch(t, r, svc)
+			if calls != 1 || !bytes.Equal(after, load(t, r.Path(obstructionPath))) {
+				t.Fatal("non-idempotent migration", calls)
+			}
+		})
+	}
+}
+
+func TestV4WarningRestartParity(t *testing.T) {
+	measure := func(withWarning bool) (map[string]string, int) {
 		n := testNode("defect", "∀ x : ℝ, x ≤ 0 → 1 ≤ x → False")
+		fixture, _ := interruptedBranch(t, n, proof.SubLemmaScreenSchema)
+		dir := fixture.Dir
 		s := plannedCheck("b01", n)
 		ir, err := proof.TranslateSubLemma(s)
 		must(t, err)
@@ -297,13 +447,26 @@ func TestFalsifyWarningRecoveryParity(t *testing.T) {
 			must(t, os.WriteFile(filepath.Join(dir, warningPath), append(raw, '\n'), 0600))
 		}
 		must(t, proof.AppendFalsify(dir, r))
-		must(t, proof.InitProofLogs(dir))
-		plans := []proof.BlueprintBranch{testBranch("b01", n)}
-		must(t, e.alignRevisions(plans))
-		must(t, e.absorbObstructions())
-		if e.observed != 0 || len(e.graph.Nodes) != 0 || len(e.screened) != 1 || plans[0].Nodes[0].NodeRevision != 1 {
-			t.Fatal(withWarning)
+		g := recoverBranch(t, fixture, testServices(t, fixture))
+		statuses, pruned := map[string]string{}, 0
+		for _, node := range g.Nodes[1:] {
+			statuses[node.ID] = node.Status
+			if node.Status == "pruned" || node.Status == "falsified" {
+				pruned++
+			}
 		}
+		if len(statuses) != 3 || (len(load(t, fixture.Path(warningPath))) > 0) != withWarning {
+			t.Fatal(statuses)
+		}
+		return statuses, pruned
+	}
+	warning, pw := measure(true)
+	control, pc := measure(false)
+	raw, err := json.Marshal(map[string]any{"nodes_with_warning": warning, "nodes_control": control, "pruned_with_warning": pw, "pruned_control": pc})
+	must(t, err)
+	t.Logf("W1_RESTART_PARITY=%s", raw)
+	if pw != 0 || pc != 0 || !reflect.DeepEqual(warning, control) || warning["b01:defect"] != "active" {
+		t.Fatal(string(raw))
 	}
 }
 

@@ -430,6 +430,11 @@ func (e *proofEngine) alignRevisions(plans []proof.BlueprintBranch) error {
 		if r.Validate() != nil || r.NodeRevision <= latest[key].NodeRevision {
 			return errors.New("conflicting screen revision")
 		}
+		if r.Verdict == "falsified" && r.SchemaVersion == proof.SubLemmaScreenSchema {
+			if err := proof.VerifyScreenReplay(e.root.Name(), e.policy, r); err != nil {
+				return err
+			}
+		}
 		latest[key] = r
 	}
 	for i, b := range plans {
@@ -442,7 +447,7 @@ func (e *proofEngine) alignRevisions(plans []proof.BlueprintBranch) error {
 			}
 			rev := r.NodeRevision
 			key := screenKey{b.BranchID, r.StatementRef}
-			if n.FalsifySpec.LeanStatementSHA256 != r.LeanStatementSHA256 || r.Verdict == "falsified" && proof.VerifyScreenReplay(e.root.Name(), e.policy, r) != nil {
+			if n.FalsifySpec.LeanStatementSHA256 != r.LeanStatementSHA256 || r.Verdict == "falsified" && r.SchemaVersion == proof.SubLemmaScreenSchemaV1 {
 				delete(e.screened, key)
 				rev++
 			} else {
@@ -517,33 +522,34 @@ func (e *proofEngine) absorbObstructions() error {
 	if len(events) < e.observed {
 		return errors.New("obstruction history regressed")
 	}
-	var screens map[screenKey]proof.SubLemmaScreenRecord
+	if len(events) == e.observed {
+		return nil
+	}
+	rows, err := readEvidenceLog[proof.SubLemmaScreenRecord](e.root, falsifyPath, "")
+	if err != nil {
+		return err
+	}
+	screens, err := indexScreens(rows)
+	if err != nil {
+		return err
+	}
+	live, err := e.authorizedObstructions(e.graph, screens, events, false)
+	if err != nil {
+		return err
+	}
 	for _, event := range events[e.observed:] {
-		if err := event.Validate(); err != nil {
-			return err
-		}
-		if event.Reason == "falsified" {
-			if screens == nil {
-				rows, err := readEvidenceLog[proof.SubLemmaScreenRecord](e.root, falsifyPath, "")
-				if err != nil {
-					return err
-				}
-				screens, err = indexScreens(rows)
-				if err != nil {
-					return err
+		if _, ok := live[event.ObstructionID]; !ok {
+			// Undo only this event's durable projection. Independent stalls and
+			// authenticated refutations on the same node must survive recovery.
+			n := graphNode(&e.graph, event.NodeID)
+			if n != nil && n.BranchID == event.BranchID && n.StatementRef() == event.StatementRef {
+				n.ObstructionIDs = slices.DeleteFunc(n.ObstructionIDs, func(id string) bool { return id == event.ObstructionID })
+				if len(n.ObstructionIDs) == 0 && (n.Status == "pruned" || n.Status == "falsified") {
+					n.Status, n.UpdatedUTC = "superseded", timestamp()
 				}
 			}
-			r, ok := screens[screenKey{event.BranchID, event.StatementRef}]
-			if !ok || r.Verdict != "falsified" {
-				return errors.New("unbound refutation")
-			}
-			if r.SchemaVersion == proof.SubLemmaScreenSchemaV1 {
-				e.observed++
-				continue
-			}
-			if err := proof.VerifyScreenReplay(e.root.Name(), e.policy, r); err != nil {
-				return err
-			}
+			e.observed++
+			continue
 		}
 		n := graphNode(&e.graph, event.NodeID)
 		if n == nil {

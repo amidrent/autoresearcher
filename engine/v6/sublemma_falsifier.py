@@ -448,10 +448,13 @@ def _z3(ir: lean.Term, deadline: float) -> tuple[str, dict[str, str], int]:
         if op == "/":
             return z3.If(b == 0, 0, a / b)
         if op == "^":
+            if not z3.is_int_value(b):
+                raise Unknown
             power = b.as_long()
             if not 0 <= power <= 128:
                 raise Unknown
-            return math.prod([a] * power, start=z3.IntVal(1))
+            one = z3.RealVal(1) if z3.is_real(a) else z3.IntVal(1)
+            return math.prod([a] * power, start=one)
         return {
             "=": lambda: a == b,
             "≠": lambda: a != b,

@@ -192,25 +192,65 @@ func leanValue(v IRVariable, raw string) string {
 	}
 	return "(" + raw + ")"
 }
+
+// The canonical IR separates variables from assumptions. Recover only the
+// explicit outer binder order from the already translated Lean bytes; arrows
+// after the binder prefix remain implications in the specialized conclusion.
+func replayArguments(statement string, w map[string]string, tactic string) string {
+	p := newArithmetic(statement, nil)
+	tokens := p.tokens
+	p.binders()
+	p.tokens = tokens[:len(tokens)-len(p.tokens)]
+	var args strings.Builder
+	for p.take("∀") {
+		for {
+			grouped := p.take("(")
+			for !p.take(":") {
+				name := p.pop()
+				typ := p.names[name]
+				if typ.sort == "Prop" {
+					args.WriteString(" (by " + strings.ReplaceAll(tactic, "\n  ", "; ") + ")")
+				} else {
+					args.WriteString(" " + leanValue(IRVariable{name, typ.sort, typ.m, typ.n}, w[name]))
+				}
+			}
+			if !grouped {
+				p.annotation()
+			} else {
+				// Skip the whole type, including nested quantifiers and groups.
+				for depth := 1; depth > 0; {
+					switch p.pop() {
+					case "(":
+						depth++
+					case ")":
+						depth--
+					}
+				}
+			}
+			if p.take(",") {
+				break
+			}
+		}
+	}
+	return args.String()
+}
+
 func replaySources(s SubLemmaCheckSpec, ir SubLemmaIR, w map[string]string) verifier.RefutationOptions {
 	slug := "ar_refute_" + s.LeanStatementSHA256[:8]
 	decl := "Solution.Vault." + slug + ".refutation"
 	imports := CanonicalReplayImports(ir)
-	proof := "intro h\n  have bad := h"
-	for _, v := range ir.Variables {
-		proof += " " + leanValue(v, w[v.Name])
-	}
-	proof += "\n  revert bad\n  "
+	var tactic string
 	switch {
 	case slices.Contains(imports, "Mathlib.Analysis.InnerProductSpace.PiL2"):
-		proof += "try simp only [EuclideanSpace.norm_eq, Real.sqrt_le_iff]\n  norm_num [Fin.sum_univ_succ, Fin.forall_fin_succ, Real.norm_eq_abs]"
+		tactic = "try simp only [EuclideanSpace.norm_eq, Real.sqrt_le_iff]\n  norm_num [Fin.sum_univ_succ, Fin.forall_fin_succ, Real.norm_eq_abs]"
 	case slices.Contains(imports, "Mathlib.Analysis.Normed.Group.Constructions"):
-		proof += "norm_num [pi_norm_le_iff_of_nonempty, Fin.sum_univ_succ, Fin.forall_fin_succ, Real.norm_eq_abs]"
+		tactic = "norm_num [pi_norm_le_iff_of_nonempty, Fin.sum_univ_succ, Fin.forall_fin_succ, Real.norm_eq_abs]"
 	case slices.Contains(imports, "Mathlib.Tactic.NormNum"):
-		proof += "norm_num"
+		tactic = "norm_num"
 	default:
-		proof += "decide"
+		tactic = "decide"
 	}
+	proof := "intro h\n  have bad := h" + replayArguments(s.LeanStatement, w, tactic) + "\n  revert bad\n  " + tactic
 	source := fmt.Sprintf("%stheorem %s : ¬ (%s) := by\n  %s\n", replayHeader(imports), decl, s.LeanStatement, proof)
 	return verifier.RefutationOptions{Slug: slug, Decl: decl, StatementSHA256: s.LeanStatementSHA256, ExpectedType: []byte(CanonicalExpectedModule(imports, s.LeanStatement)), Source: []byte(source), MaxCPUSeconds: 30, MaxASBytes: 32 << 30}
 }

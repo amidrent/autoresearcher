@@ -1,6 +1,7 @@
 """Offline, dependency-free tests of the translation and authority boundary."""
 
 import hashlib
+import importlib.util
 import itertools
 import json
 from fractions import Fraction
@@ -38,6 +39,35 @@ def grid(statement, *axes):
         "finite_grid",
         variables=[{**v, "grid": axis} for v, axis in zip(variables, axes, strict=True)],
     )
+
+
+def test_z3_power_zero_preserves_exact_sort():
+    half = "(x ^ 0) / (x ^ 0 + x ^ 0)"
+    for statement, expected in (
+        (f"∀ x : ℝ, {half} = 0", "falsified"),
+        (f"∀ x : ℝ, {half} = 1 / 2 → False", "falsified"),
+        (f"∀ x : ℝ, {half} = 0 → False", "inconclusive_empty_domain"),
+        (f"∀ x : ℕ, {half} = 0", "survived"),
+        (f"∀ x : ℤ, {half} = 0", "survived"),
+    ):
+        exact = solver.falsify(grid(statement, ["0", "2"]))
+        assert exact["verdict"] == expected
+        # The stdlib-only CI lane runs the exact oracle; the host lane also
+        # compares real Z3, whose presence is mandatory in test_v4_host_tools.
+        if importlib.util.find_spec("z3") is not None:
+            out = solver.falsify(spec(statement, "smt2_structured"))
+            assert out["verdict"] == exact["verdict"]
+            if expected == "falsified":
+                assert solver.replay_witness(lean.translate_lean_statement(statement), out["witness"])
+
+
+def test_z3_nonliteral_power_is_unknown():
+    for exponent in ("n", "n + 1"):
+        statement = f"∀ (x : ℝ) (n : ℕ), x ^ ({exponent}) = 1"
+        assert solver.falsify(grid(statement, ["2"], ["1"]))["verdict"] == "falsified"
+        if importlib.util.find_spec("z3") is not None:
+            out = solver.falsify(spec(statement))
+            assert out["verdict"] == "inconclusive_unknown" and not out["witness_replayed"]
 
 
 def test_closed_typed_ir_go_parity():
