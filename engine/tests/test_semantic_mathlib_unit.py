@@ -149,12 +149,134 @@ class SemanticMathlibUnitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sm._quantize_many(bad)
 
-    def test_document_text_preserves_declaration_name_and_module_prefix(self):
+    def test_split_identifier_normalizes_lean_names(self):
+        self.assertEqual(sm.split_identifier("List.map"), "List map")
+        self.assertEqual(sm.split_identifier("Nat.succ_eq_add_one"), "Nat succ eq add one")
+        self.assertEqual(sm.split_identifier("Data.List.Basic'map"), "Data List Basic map")
+        self.assertEqual(sm.split_identifier("ListMap"), "List Map")
+        self.assertEqual(sm.split_identifier("HTMLParser"), "HTML Parser")
+        self.assertEqual(sm.split_identifier("fooBarBaz"), "foo Bar Baz")
+        self.assertEqual(sm.split_identifier("  α_beta  "), "α beta")
+        self.assertEqual(sm.split_identifier(""), "")
+
+    def test_document_text_includes_docstring_without_changing_schema(self):
         self.assertEqual(
             sm.document_text("List.map", "Mathlib.Data.List.Basic", "(f : α → β) → List α → List β"),
-            "List.map Mathlib Data List Basic (f : α → β) → List α → List β",
+            "List map | Data List Basic | (f : α → β) → List α → List β",
+        )
+        self.assertEqual(
+            sm.document_text(
+                "List.map", "Mathlib.Data.List.Basic", "(f : α → β) → List α → List β",
+                "  The **map** function\n maps a list.  ",
+            ),
+            "List map | The **map** function maps a list. | Data List Basic | (f : α → β) → List α → List β",
+        )
+        self.assertEqual(
+            sm.document_text("List.map", "Init.Prelude", "S", " \n\t "),
+            "List map | Init Prelude | S",
         )
         self.assertEqual(sm.BUILD_BATCH_SIZE, 16)
+        self.assertEqual(sm.QUERY_PREFIX, "Represent this sentence for searching relevant passages: ")
+
+    def test_query_index_passes_bge_query_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "index.sqlite")
+            payload = {
+                "schema_version": sm.SEMANTIC_SCHEMA,
+                "manifest_sha256": "a" * 64,
+                "mathlib_rev": "b" * 40,
+                "prelude_sha256": "c" * 64,
+                "declarations_sha256": sm.canonical_declarations_sha256(PAYLOAD_DECLS),
+                "embed_model_id": sm.EMBED_MODEL_ID,
+                "embed_model_rev": sm.EMBED_MODEL_REV,
+                "embed_model_sha256": "d" * 64,
+                "dims": 4,
+                "quantization": sm.EMBED_MODEL_QUANTIZATION,
+                "declarations": PAYLOAD_DECLS,
+            }
+            summary = sm.build_index(payload, db, fake_embed)
+            expected = {
+                "schema_version": sm.SEMANTIC_SCHEMA,
+                "manifest_sha256": "a" * 64,
+                "mathlib_rev": "b" * 40,
+                "prelude_sha256": "c" * 64,
+                "declarations_sha256": payload["declarations_sha256"],
+                "embed_model_id": sm.EMBED_MODEL_ID,
+                "embed_model_rev": sm.EMBED_MODEL_REV,
+                "embed_model_sha256": "d" * 64,
+                "dims": 4,
+                "quantization": sm.EMBED_MODEL_QUANTIZATION,
+                "row_count": 3,
+                "vectors_sha256": summary["vectors_sha256"],
+            }
+            seen = []
+
+            def recording_embed(texts):
+                seen.append(list(texts))
+                return fake_embed(texts)
+
+            hits = sm.query_index("continuous function on compact set", db, recording_embed, expected, 1)
+            self.assertEqual(seen, [[sm.QUERY_PREFIX + "continuous function on compact set"]])
+            self.assertEqual(len(hits), 1)
+
+    def test_declaration_docstring_closed_validation_and_digest(self):
+        base = decl("List.map", "Init.Prelude", "(f : α → β) → List α → List β", 2)
+        with_doc = {**base, "docstring": "Map a function over a list."}
+        self.assertEqual(sm.canonical_declarations_sha256([base]), sm.canonical_declarations_sha256([with_doc]))
+        self.assertEqual(
+            sm.canonical_declarations_sha256([base]),
+            sm.canonical_declarations_sha256([{**base, "docstring": ""}]),
+        )
+        self.assertEqual(
+            sm.canonical_declarations_sha256([base]),
+            sm.canonical_declarations_sha256([{**base, "docstring": "é" * 512}]),
+        )
+        for bad in (
+            {**base, "docstring": 123},
+            {**base, "docstring": None},
+            {**base, "docstring": b"bytes"},
+            {**base, "docstring": ["x"]},
+            {**base, "docstring": "x" * 1025},
+            {**base, "docstring": "é" * 513},
+            {**base, "extra": "x"},
+            {**base, "docstring": "ok", "extra": "x"},
+        ):
+            with self.assertRaises(ValueError):
+                sm.canonical_declarations_sha256([bad])
+
+    def test_build_embeds_docstring_content(self):
+        declarations = [
+            decl("List.map", "Init.Prelude", "(f : α → β) → List α → List β", 2),
+            {**decl("Matrix.trace", "Mathlib.LinearAlgebra.Matrix", "(A : Matrix n n ℝ) → ℝ", 3),
+             "docstring": "Trace of a square matrix."},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "index.sqlite")
+            payload = {
+                "schema_version": sm.SEMANTIC_SCHEMA,
+                "manifest_sha256": "a" * 64,
+                "mathlib_rev": "b" * 40,
+                "prelude_sha256": "c" * 64,
+                "declarations_sha256": sm.canonical_declarations_sha256(declarations),
+                "embed_model_id": sm.EMBED_MODEL_ID,
+                "embed_model_rev": sm.EMBED_MODEL_REV,
+                "embed_model_sha256": "d" * 64,
+                "dims": 4,
+                "quantization": sm.EMBED_MODEL_QUANTIZATION,
+                "declarations": declarations,
+            }
+            embedded_texts = []
+
+            def recording_embed(texts):
+                embedded_texts.extend(texts)
+                return fake_embed(texts)
+
+            summary = sm.build_index(payload, db, recording_embed)
+            self.assertEqual(summary["row_count"], 2)
+            trace_texts = [t for t in embedded_texts if "Matrix trace" in t]
+            self.assertEqual(len(trace_texts), 1)
+            self.assertIn("Trace of a square matrix.", trace_texts[0])
+            self.assertIn(" | ", trace_texts[0])
 
     def test_length_bucketed_batches_preserve_canonical_order_and_digest(self):
         declarations = []

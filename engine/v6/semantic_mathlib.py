@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import selectors
 import signal
 import sqlite3
@@ -42,8 +43,12 @@ MAX_INPUT_BYTES = 512 << 20
 MAX_QUERY_BYTES = 1024
 MAX_EMBED_DIMS = 4096
 BUILD_BATCH_SIZE = 16
+MAX_DOCSTRING_BYTES = 1024
+QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 _MAX_BUILD_FRAME_BYTES = BUILD_BATCH_SIZE * MAX_EMBED_DIMS
 _FRAME_HEADER = struct.Struct(">II")
+_IDENTIFIER_SEPARATORS = re.compile(r"[._']")
+_CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 
 
 def canonical_json(value: Any) -> bytes:
@@ -59,14 +64,23 @@ def embed_manifest_sha256(manifest: dict[str, Any] | None = None) -> str:
 
 
 def canonical_declarations_sha256(declarations: Iterable[dict[str, Any]]) -> str:
+    required = {"name", "module", "signature", "line"}
+    allowed = required | {"docstring"}
     items = []
     for d in declarations:
-        if not isinstance(d, dict) or set(d) != {"name", "module", "signature", "line"}:
+        if not isinstance(d, dict):
+            raise ValueError("declaration must be a closed object")
+        keys = set(d)
+        if not required.issubset(keys) or not keys.issubset(allowed):
             raise ValueError("declaration must be a closed object")
         name, module, signature, line = d["name"], d["module"], d["signature"], d["line"]
         if (not isinstance(name, str) or not name or not isinstance(module, str) or not module or
                 not isinstance(signature, str) or not isinstance(line, int) or isinstance(line, bool) or line < 1):
             raise ValueError("invalid declaration record")
+        if "docstring" in d:
+            docstring = d["docstring"]
+            if not isinstance(docstring, str) or len(docstring.encode("utf-8")) > MAX_DOCSTRING_BYTES:
+                raise ValueError("invalid declaration docstring")
         items.append({"line": line, "module": module, "name": name, "signature": signature})
     items.sort(key=lambda x: (x["module"], x["line"], x["name"], x["signature"]))
     return sha256_hex(canonical_json(items))
@@ -115,8 +129,23 @@ def vectors_sha256(entries: Iterable[tuple[dict[str, Any], bytes]]) -> str:
     return h.hexdigest()
 
 
-def document_text(name: str, module: str, signature: str) -> str:
-    return f"{name} {module.replace('.', ' ')} {signature}"
+def split_identifier(text: str) -> str:
+    def split_camel(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return f"{match.group(1)} {match.group(2)}"
+        return f"{match.group(3)} {match.group(4)}"
+    text = _IDENTIFIER_SEPARATORS.sub(" ", text)
+    text = _CAMEL_BOUNDARY.sub(split_camel, text)
+    return " ".join(text.split())
+
+
+def document_text(name: str, module: str, signature: str, docstring: str = "") -> str:
+    parts = [split_identifier(name)]
+    if docstring.strip():
+        parts.append(" ".join(docstring.split()))
+    parts.append(split_identifier(module.removeprefix("Mathlib.")))
+    parts.append(signature)
+    return " | ".join(parts)
 
 
 def load_embedder(model_dir: str) -> Callable[[list[str]], list[list[float]]]:
@@ -506,7 +535,10 @@ def _prepare_build(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], list[
     if not isinstance(dims, int) or isinstance(dims, bool) or dims < 1 or dims > MAX_EMBED_DIMS:
         raise ValueError("invalid embedding dimensions")
     ordered = sorted(declarations, key=lambda d: (d["module"], d["line"], d["name"], d["signature"]))
-    texts = [document_text(d["name"], d["module"], d["signature"]) for d in ordered]
+    texts = [
+        document_text(d["name"], d["module"], d["signature"], d.get("docstring", ""))
+        for d in ordered
+    ]
     return ordered, _build_batches(texts), dims
 
 
@@ -669,7 +701,7 @@ def query_index(query: str, db_path: str, embed_fn: Callable[[list[str]], list[l
         fts_count = connection.execute("SELECT COUNT(*) FROM declarations").fetchone()[0]
         if row_count != expected["row_count"] or fts_count != expected["row_count"]:
             raise ValueError("entry inventory mismatch")
-        embedded = embed_fn([query])
+        embedded = embed_fn([QUERY_PREFIX + query])
         if len(embedded) != 1:
             raise ValueError("query embedding count mismatch")
         query_vec = quantize_unit_vector(embedded[0])

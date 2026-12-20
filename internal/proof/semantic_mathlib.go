@@ -660,18 +660,38 @@ func provisionEmbedModel(ctx context.Context, trustDir string, spec embedModelSp
 	return nil
 }
 
+type semanticBuildDeclaration struct {
+	Name      string `json:"name"`
+	Module    string `json:"module"`
+	Signature string `json:"signature"`
+	Line      int    `json:"line"`
+	Docstring string `json:"docstring,omitempty"`
+}
+
 type semanticBuildInput struct {
-	SchemaVersion      string      `json:"schema_version"`
-	ManifestSHA256     string      `json:"manifest_sha256"`
-	MathlibRev         string      `json:"mathlib_rev"`
-	PreludeSHA256      string      `json:"prelude_sha256"`
-	DeclarationsSHA256 string      `json:"declarations_sha256"`
-	EmbedModelID       string      `json:"embed_model_id"`
-	EmbedModelRev      string      `json:"embed_model_rev"`
-	EmbedModelSHA256   string      `json:"embed_model_sha256"`
-	Dims               int         `json:"dims"`
-	Quantization       string      `json:"quantization"`
-	Declarations       []LoogleHit `json:"declarations"`
+	SchemaVersion      string                     `json:"schema_version"`
+	ManifestSHA256     string                     `json:"manifest_sha256"`
+	MathlibRev         string                     `json:"mathlib_rev"`
+	PreludeSHA256      string                     `json:"prelude_sha256"`
+	DeclarationsSHA256 string                     `json:"declarations_sha256"`
+	EmbedModelID       string                     `json:"embed_model_id"`
+	EmbedModelRev      string                     `json:"embed_model_rev"`
+	EmbedModelSHA256   string                     `json:"embed_model_sha256"`
+	Dims               int                        `json:"dims"`
+	Quantization       string                     `json:"quantization"`
+	Declarations       []semanticBuildDeclaration `json:"declarations"`
+}
+
+func semanticBuildDeclarations(decls PinnedDeclarations) ([]semanticBuildDeclaration, error) {
+	if len(decls.Docstrings) != len(decls.Hits) {
+		return nil, fmt.Errorf("%w: declaration docstring mismatch", ErrInvalid)
+	}
+	out := make([]semanticBuildDeclaration, len(decls.Hits))
+	for i, hit := range decls.Hits {
+		out[i] = semanticBuildDeclaration{Name: hit.Name, Module: hit.Module, Signature: hit.Signature,
+			Line: hit.Line, Docstring: decls.Docstrings[i]}
+	}
+	return out, nil
 }
 
 type semanticBuildSummary struct {
@@ -1116,6 +1136,9 @@ func openSemanticBuildState(ctx context.Context, trustDir, leanRoot string, spec
 	if err != nil {
 		return nil, err
 	}
+	if len(decls.Docstrings) != len(decls.Hits) {
+		return nil, fmt.Errorf("%w: declaration docstring mismatch", ErrInvalid)
+	}
 	pin := mathlibPin{decls.ManifestSHA256, decls.MathlibRev}
 	lean, err := PinDir(leanRoot)
 	if err != nil {
@@ -1365,12 +1388,16 @@ func buildSemanticMathlib(ctx context.Context, rt ToolRuntime, trustDir, leanRoo
 		return out, err
 	}
 	defer func() { semF.Close(); _ = st.root.root.Remove(semName) }()
+	declarations, err := semanticBuildDeclarations(st.decls)
+	if err != nil {
+		return out, err
+	}
 	body := semanticBuildInput{
 		SchemaVersion: SemanticIndexDBSchema, ManifestSHA256: st.decls.ManifestSHA256,
 		MathlibRev: st.decls.MathlibRev, PreludeSHA256: st.decls.PreludeSHA256,
 		DeclarationsSHA256: st.decls.DeclarationsSHA256, EmbedModelID: spec.ID,
 		EmbedModelRev: spec.Revision, EmbedModelSHA256: spec.SHA256,
-		Dims: spec.Dims, Quantization: spec.Quantization, Declarations: st.decls.Hits,
+		Dims: spec.Dims, Quantization: spec.Quantization, Declarations: declarations,
 	}
 	input, err := novelty.Canonical(body)
 	if err != nil {

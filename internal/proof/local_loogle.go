@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/v6/verifier"
@@ -38,11 +39,15 @@ type LoogleHit struct {
 	Line      int    `json:"line"`
 }
 
+const maxDocstringBytes = 512
+
 var (
-	declHeader  = regexp.MustCompile(`^(?:@\[[^\]]*\]\s*)*(?:(?:protected|noncomputable|public|nonrec|unsafe|partial)\s+)*(?:theorem|lemma|def|abbrev|opaque|axiom)\s+([\pL_][\pL\pM\pN_']*(?:\.[\pL_][\pL\pM\pN_']*)*)`)
-	leanScope   = regexp.MustCompile(`^(?:(?:public|noncomputable)\s+)*(namespace|section|end)(?:\s+([\pL_][\pL\pM\pN_'.]*))?\s*$`)
-	gitRevision = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	ftsWord     = regexp.MustCompile(`[\pL\pN]+`)
+	declHeader   = regexp.MustCompile(`^(?:@\[[^\]]*\]\s*)*(?:(?:protected|noncomputable|public|nonrec|unsafe|partial)\s+)*(?:theorem|lemma|def|abbrev|opaque|axiom)\s+([\pL_][\pL\pM\pN_']*(?:\.[\pL_][\pL\pM\pN_']*)*)`)
+	leanScope    = regexp.MustCompile(`^(?:(?:public|noncomputable)\s+)*(namespace|section|end)(?:\s+([\pL_][\pL\pM\pN_'.]*))?\s*$`)
+	gitRevision  = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	ftsWord      = regexp.MustCompile(`[\pL\pN]+`)
+	leanCharLit  = regexp.MustCompile(`^'(?:\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|.)|[^'\\\n])'`)
+	leanModifier = regexp.MustCompile(`^(?:(?:private|protected|noncomputable|scoped|local|unsafe|partial)\s*)+$`)
 )
 
 // ErrLoogleSyntaxIneligible marks a pattern that parseType cannot interpret as
@@ -115,12 +120,260 @@ func readHeader(lines []string, i, start int) string {
 	return declarationType(strings.TrimSuffix(strings.TrimSpace(b.String()), " where"))
 }
 
-func declarations(module string, src []byte) []LoogleHit {
-	lines := strings.Split(verifier.StripLeanCommentsAndStrings(string(src)), "\n")
+type docLineEvent struct {
+	present bool
+	text    string
+}
+
+func isLeanIdentByte(b byte) bool {
+	return b == '_' || b == '\'' || b == '!' ||
+		b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+}
+
+func scanLeanBlockComment(raw string, pos, line int, collect bool) (string, int, int) {
+	depth := 1
+	var b strings.Builder
+	for pos < len(raw) {
+		if strings.HasPrefix(raw[pos:], "/-") {
+			depth++
+			pos += 2
+			continue
+		}
+		if strings.HasPrefix(raw[pos:], "-/") {
+			depth--
+			pos += 2
+			if depth == 0 {
+				return b.String(), pos, line
+			}
+			continue
+		}
+		if raw[pos] == '\n' {
+			line++
+		}
+		if collect {
+			b.WriteByte(raw[pos])
+		}
+		pos++
+	}
+	return b.String(), pos, line
+}
+
+func skipLeanString(raw string, pos, line int) (int, int) {
+	pos++
+	for pos < len(raw) {
+		switch raw[pos] {
+		case '\\':
+			if pos+1 < len(raw) && raw[pos+1] == '\n' {
+				line++
+			}
+			pos += 2
+		case '"':
+			return pos + 1, line
+		case '\n':
+			line++
+			pos++
+		default:
+			pos++
+		}
+	}
+	return pos, line
+}
+
+func skipLeanRawString(raw string, pos, line int) (int, bool, int) {
+	if raw[pos] != 'r' || pos > 0 && isLeanIdentByte(raw[pos-1]) {
+		return pos, false, line
+	}
+	j := pos + 1
+	for j < len(raw) && raw[j] == '#' {
+		j++
+	}
+	if j >= len(raw) || raw[j] != '"' {
+		return pos, false, line
+	}
+	hashes := j - (pos + 1)
+	j++
+	for j < len(raw) {
+		if raw[j] == '\n' {
+			line++
+		}
+		if raw[j] == '"' {
+			k := j + 1
+			matched := true
+			for h := 0; h < hashes; h++ {
+				if k >= len(raw) || raw[k] != '#' {
+					matched = false
+					break
+				}
+				k++
+			}
+			if matched {
+				return k, true, line
+			}
+		}
+		j++
+	}
+	return j, true, line
+}
+
+func skipLeanGuillemet(raw string, pos, line int) (int, int) {
+	pos += len("«")
+	for pos < len(raw) {
+		if strings.HasPrefix(raw[pos:], "»") {
+			return pos + len("»"), line
+		}
+		if raw[pos] == '\n' {
+			line++
+		}
+		pos++
+	}
+	return pos, line
+}
+
+func scanDocstringLines(raw string) []docLineEvent {
+	events := make([]docLineEvent, strings.Count(raw, "\n")+1)
+	line := 0
+	for i := 0; i < len(raw); {
+		switch {
+		case raw[i] == '\n':
+			line++
+			i++
+		case strings.HasPrefix(raw[i:], "--"):
+			for i < len(raw) && raw[i] != '\n' {
+				i++
+			}
+		case strings.HasPrefix(raw[i:], "/-!"):
+			_, next, nextLine := scanLeanBlockComment(raw, i+3, line, false)
+			i, line = next, nextLine
+		case strings.HasPrefix(raw[i:], "/--"):
+			content, next, nextLine := scanLeanBlockComment(raw, i+3, line, true)
+			if nextLine >= len(events) {
+				events = append(events, make([]docLineEvent, nextLine-len(events)+1)...)
+			}
+			events[nextLine] = docLineEvent{present: true, text: cleanDocstring(content)}
+			i, line = next, nextLine
+		case strings.HasPrefix(raw[i:], "/-"):
+			_, next, nextLine := scanLeanBlockComment(raw, i+2, line, false)
+			i, line = next, nextLine
+		case raw[i] == '"':
+			next, nextLine := skipLeanString(raw, i, line)
+			i, line = next, nextLine
+		case raw[i] == '\'':
+			if i == 0 || !isLeanIdentByte(raw[i-1]) {
+				if loc := leanCharLit.FindStringIndex(raw[i:]); loc != nil {
+					i += loc[1]
+					continue
+				}
+			}
+			i++
+		case raw[i] == 'r':
+			if next, ok, nextLine := skipLeanRawString(raw, i, line); ok {
+				i, line = next, nextLine
+			} else {
+				i++
+			}
+		case raw[i] == 0xC2 && i+1 < len(raw) && raw[i+1] == 0xAB:
+			next, nextLine := skipLeanGuillemet(raw, i, line)
+			i, line = next, nextLine
+		default:
+			i++
+		}
+	}
+	return events
+}
+
+func cleanDocstring(text string) string {
+	r := strings.NewReplacer("/--", "", "-/", "", "**", "", "`", "")
+	s := strings.Join(strings.Fields(strings.ToValidUTF8(r.Replace(text), "")), " ")
+	if len(s) <= maxDocstringBytes {
+		return s
+	}
+	cut := maxDocstringBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func bracketBalance(line string) int {
+	depth := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+		}
+	}
+	return depth
+}
+
+func stripLeadingAttributes(line string) (string, bool) {
+	rest := strings.TrimSpace(line)
+	for strings.HasPrefix(rest, "@[") {
+		depth, end := 0, -1
+		for i := 1; i < len(rest); i++ {
+			switch rest[i] {
+			case '[':
+				depth++
+			case ']':
+				depth--
+				if depth == 0 {
+					end = i
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return "", false
+		}
+		rest = strings.TrimSpace(rest[end+1:])
+	}
+	return rest, true
+}
+
+func leanModifierOnly(line string) bool {
+	if line == "" || !leanModifier.MatchString(line) {
+		return false
+	}
+	return len(strings.Fields(line)) > 0
+}
+
+func leanBridgeLine(line string) bool {
+	rest, ok := stripLeadingAttributes(line)
+	if !ok {
+		return false
+	}
+	return rest == "" || leanModifierOnly(rest)
+}
+
+// declarationsWithDocs extracts declarations and their immediately preceding
+// `/-- ... -/` docstrings in one deterministic pass over the raw blob bytes.
+func declarationsWithDocs(module string, src []byte) ([]LoogleHit, []string) {
+	raw := string(src)
+	lines := strings.Split(verifier.StripLeanCommentsAndStrings(raw), "\n")
+	docEvents := scanDocstringLines(raw)
 	var scopes []string
 	var out []LoogleHit
-	for i, raw := range lines {
-		line := strings.TrimSpace(raw)
+	var docs []string
+	pendingDoc := ""
+	attrDepth := 0
+	for i, rawLine := range lines {
+		if i < len(docEvents) && docEvents[i].present {
+			pendingDoc = docEvents[i].text
+		}
+		line := strings.TrimSpace(rawLine)
+		if attrDepth > 0 {
+			attrDepth = max(0, attrDepth+bracketBalance(line))
+			continue
+		}
+		if strings.HasPrefix(line, "@[") {
+			if balance := bracketBalance(line); balance > 0 {
+				attrDepth = balance
+				continue
+			}
+		}
 		if scope := leanScope.FindStringSubmatch(line); scope != nil {
 			switch scope[1] {
 			case "namespace":
@@ -132,26 +385,36 @@ func declarations(module string, src []byte) []LoogleHit {
 					scopes = scopes[:len(scopes)-1]
 				}
 			}
+			pendingDoc = ""
 			continue
 		}
-		match := declHeader.FindStringSubmatch(line)
-		if match == nil {
-			continue
-		}
-		sig := readHeader(lines, i, len(match[0]))
-		if sig == "" {
-			continue
-		}
-		name, global := strings.CutPrefix(match[1], "_root_.")
-		if !global {
-			for j := len(scopes) - 1; j >= 0; j-- {
-				if scopes[j] != "" {
-					name = scopes[j] + "." + name
+		if match := declHeader.FindStringSubmatch(line); match != nil {
+			sig := readHeader(lines, i, len(match[0]))
+			if sig != "" {
+				name, global := strings.CutPrefix(match[1], "_root_.")
+				if !global {
+					for j := len(scopes) - 1; j >= 0; j-- {
+						if scopes[j] != "" {
+							name = scopes[j] + "." + name
+						}
+					}
 				}
+				out = append(out, LoogleHit{Name: name, Module: module, Signature: sig, Line: i + 1})
+				docs = append(docs, pendingDoc)
 			}
+			pendingDoc = ""
+			continue
 		}
-		out = append(out, LoogleHit{Name: name, Module: module, Signature: sig, Line: i + 1})
+		if line == "" || leanBridgeLine(line) {
+			continue
+		}
+		pendingDoc = ""
 	}
+	return out, docs
+}
+
+func declarations(module string, src []byte) []LoogleHit {
+	out, _ := declarationsWithDocs(module, src)
 	return out
 }
 
@@ -256,6 +519,7 @@ type PinnedDeclarations struct {
 	PreludeSHA256      string
 	DeclarationsSHA256 string
 	Hits               []LoogleHit
+	Docstrings         []string
 }
 
 type canonicalDeclaration struct {
@@ -280,6 +544,27 @@ func canonicalHitLess(a, b LoogleHit) bool {
 
 func sortCanonicalHits(hits []LoogleHit) {
 	sort.Slice(hits, func(i, j int) bool { return canonicalHitLess(hits[i], hits[j]) })
+}
+
+func sortCanonicalDeclarations(hits []LoogleHit, docs []string) {
+	if len(hits) != len(docs) || len(hits) < 2 {
+		return
+	}
+	order := make([]int, len(hits))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		return canonicalHitLess(hits[order[a]], hits[order[b]])
+	})
+	sortedHits := make([]LoogleHit, len(hits))
+	sortedDocs := make([]string, len(docs))
+	for newIdx, oldIdx := range order {
+		sortedHits[newIdx] = hits[oldIdx]
+		sortedDocs[newIdx] = docs[oldIdx]
+	}
+	copy(hits, sortedHits)
+	copy(docs, sortedDocs)
 }
 
 func declarationsSHA256(hits []LoogleHit) (string, error) {
@@ -688,10 +973,9 @@ func ReadPinnedDeclarations(ctx context.Context, leanRoot string) (PinnedDeclara
 	if err != nil {
 		return out, err
 	}
-	var hits []LoogleHit
-	for _, hit := range declarations("Init.Prelude", preludeRaw) {
-		hits = append(hits, hit)
-	}
+	preludeHits, preludeDocs := declarationsWithDocs("Init.Prelude", preludeRaw)
+	hits := append([]LoogleHit{}, preludeHits...)
+	docs := append([]string{}, preludeDocs...)
 	preludeCount := len(hits)
 	if len(entries) > 0 {
 		batch, err := startGitBatch(ctx, pkg.path)
@@ -708,9 +992,9 @@ func ReadPinnedDeclarations(ctx context.Context, leanRoot string) (PinnedDeclara
 				return out, err
 			}
 			module := strings.ReplaceAll(strings.TrimSuffix(entry.path, ".lean"), "/", ".")
-			for _, hit := range declarations(module, content) {
-				hits = append(hits, hit)
-			}
+			entryHits, entryDocs := declarationsWithDocs(module, content)
+			hits = append(hits, entryHits...)
+			docs = append(docs, entryDocs...)
 		}
 		if waitErr := batch.finish(); waitErr != nil {
 			if ctx.Err() != nil {
@@ -731,7 +1015,10 @@ func ReadPinnedDeclarations(ctx context.Context, leanRoot string) (PinnedDeclara
 	if len(hits) == preludeCount {
 		return out, fmt.Errorf("%w: empty Mathlib index", ErrInvalid)
 	}
-	sortCanonicalHits(hits)
+	if len(docs) != len(hits) {
+		return out, fmt.Errorf("%w: declaration docstring mismatch", ErrInvalid)
+	}
+	sortCanonicalDeclarations(hits, docs)
 	declHash, err := declarationsSHA256(hits)
 	if err != nil {
 		return out, err
@@ -742,6 +1029,7 @@ func ReadPinnedDeclarations(ctx context.Context, leanRoot string) (PinnedDeclara
 		PreludeSHA256:      digest(preludeRaw),
 		DeclarationsSHA256: declHash,
 		Hits:               hits,
+		Docstrings:         docs,
 	}, nil
 }
 
@@ -809,25 +1097,25 @@ func legacyNonGitFixture(leanRoot string) bool {
 	return true
 }
 
-func legacyWorktreeDeclarations(ctx context.Context, leanRoot string, pin mathlibPin) ([]LoogleHit, error) {
+func legacyWorktreeDeclarations(ctx context.Context, leanRoot string, pin mathlibPin) ([]LoogleHit, []string, error) {
 	lean, err := PinDir(leanRoot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer lean.Close()
 	raw, err := prelude(lean)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	hits := declarations("Init.Prelude", raw)
+	hits, docs := declarationsWithDocs("Init.Prelude", raw)
 	lake := filepath.Join(lean.path, ".lake")
 	pkg, err := PinRuntimeRoot(filepath.Join(lake, "packages/mathlib"), lake)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer pkg.Close()
 	if err = checkRevision(pkg, pin.rev); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	core := len(hits)
 	err = fs.WalkDir(pkg.root.FS(), "Mathlib", func(path string, d fs.DirEntry, err error) error {
@@ -848,17 +1136,22 @@ func legacyWorktreeDeclarations(ctx context.Context, leanRoot string, pin mathli
 			return err
 		}
 		module := strings.ReplaceAll(strings.TrimSuffix(path, ".lean"), "/", ".")
-		hits = append(hits, declarations(module, data)...)
+		entryHits, entryDocs := declarationsWithDocs(module, data)
+		hits = append(hits, entryHits...)
+		docs = append(docs, entryDocs...)
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(hits) == core {
-		return nil, fmt.Errorf("%w: empty Mathlib index", ErrInvalid)
+		return nil, nil, fmt.Errorf("%w: empty Mathlib index", ErrInvalid)
 	}
-	sortCanonicalHits(hits)
-	return hits, checkRevision(pkg, pin.rev)
+	if len(docs) != len(hits) {
+		return nil, nil, fmt.Errorf("%w: declaration docstring mismatch", ErrInvalid)
+	}
+	sortCanonicalDeclarations(hits, docs)
+	return hits, docs, checkRevision(pkg, pin.rev)
 }
 
 // BuildLocalLoogle reads the same git-authenticated canonical declaration
@@ -880,11 +1173,11 @@ func BuildLocalLoogle(ctx context.Context, trustDir, leanRoot string) (int, erro
 		if pinErr != nil {
 			return 0, err
 		}
-		hits, legacyErr := legacyWorktreeDeclarations(ctx, leanRoot, pin)
+		hits, docs, legacyErr := legacyWorktreeDeclarations(ctx, leanRoot, pin)
 		if legacyErr != nil {
 			return 0, err
 		}
-		decls = PinnedDeclarations{ManifestSHA256: pin.hash, MathlibRev: pin.rev, Hits: hits}
+		decls = PinnedDeclarations{ManifestSHA256: pin.hash, MathlibRev: pin.rev, Hits: hits, Docstrings: docs}
 	}
 	pin := mathlibPin{decls.ManifestSHA256, decls.MathlibRev}
 	if len(decls.Hits) == 0 {

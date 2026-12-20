@@ -883,6 +883,42 @@ func TestSemanticVectorsSHA256MatchesPythonAlgorithm(t *testing.T) {
 	}
 }
 
+func TestSemanticBuildInputCarriesAuthenticatedDocstrings(t *testing.T) {
+	f := prepareSemanticFixture(t, false)
+	if len(f.decls.Docstrings) != len(f.decls.Hits) {
+		t.Fatalf("fixture docstrings=%d hits=%d", len(f.decls.Docstrings), len(f.decls.Hits))
+	}
+	var captured semanticBuildInput
+	withSemanticBuildStub(t, func(ctx context.Context, rt ToolRuntime, out *os.File, model *verifiedEmbedModel, input []byte) ([]byte, error) {
+		must(t, novelty.Decode(input, &captured))
+		return writeStubSemanticDB(t, out, input, "valid"), nil
+	})
+	_, err := buildSemanticMathlib(t.Context(), ToolRuntime{}, f.trust, f.lean, f.spec)
+	must(t, err)
+	if len(captured.Declarations) != len(f.decls.Hits) {
+		t.Fatalf("build input declarations=%d hits=%d", len(captured.Declarations), len(f.decls.Hits))
+	}
+	found := false
+	for i, decl := range captured.Declarations {
+		hit := f.decls.Hits[i]
+		if decl.Name != hit.Name || decl.Module != hit.Module || decl.Signature != hit.Signature || decl.Line != hit.Line {
+			t.Fatalf("build declaration %d identity mismatch: %+v vs %+v", i, decl, hit)
+		}
+		if decl.Docstring != f.decls.Docstrings[i] {
+			t.Fatalf("build declaration %d docstring = %q, want %q", i, decl.Docstring, f.decls.Docstrings[i])
+		}
+		if decl.Name == "Example.identity" {
+			found = true
+			if decl.Docstring != "Identity keeps a list unchanged with bold and code docs." {
+				t.Fatalf("Example.identity build docstring = %q", decl.Docstring)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("Example.identity missing from semantic build input")
+	}
+}
+
 func TestBuildSemanticTrustInitHybridCompatibility(t *testing.T) {
 	f := prepareSemanticFixture(t, true)
 	withSemanticBuildStub(t, func(ctx context.Context, rt ToolRuntime, out *os.File, model *verifiedEmbedModel, input []byte) ([]byte, error) {

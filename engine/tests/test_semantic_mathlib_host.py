@@ -161,6 +161,11 @@ def run_bwrap(
     )
 
 
+def payload_declarations_digest_ignores_docstrings(declarations: list[dict]) -> bool:
+    stripped = [{k: v for k, v in d.items() if k != "docstring"} for d in declarations]
+    return sm.canonical_declarations_sha256(declarations) == sm.canonical_declarations_sha256(stripped)
+
+
 def test_real_onnxruntime_and_tokenizer_inside_bwrap_offline(tmp_path: Path) -> None:
     assert ort.__version__ == "1.32.0"
     assert tokenizers.__version__ == "0.23.3"
@@ -169,10 +174,13 @@ def test_real_onnxruntime_and_tokenizer_inside_bwrap_offline(tmp_path: Path) -> 
     shutil.copyfile(REPO_ROOT / "engine/v6/semantic_mathlib.py", work / "semantic_mathlib.py")
     model_dir = make_tiny_model_dir(work)
     declarations = [
-        {"name": "List.map", "module": "Init.Prelude", "signature": "(f : α → β) → List α → List β", "line": 2},
+        {"name": "List.map", "module": "Init.Prelude", "signature": "(f : α → β) → List α → List β", "line": 2,
+         "docstring": "Map a function over a list."},
         {"name": "Norm.norm", "module": "Mathlib.Analysis.Norm", "signature": "(x : ℝ) → ℝ", "line": 7},
-        {"name": "Matrix.trace", "module": "Mathlib.LinearAlgebra.Matrix", "signature": "(A : Matrix n n ℝ) → ℝ", "line": 3},
+        {"name": "Matrix.trace", "module": "Mathlib.LinearAlgebra.Matrix", "signature": "(A : Matrix n n ℝ) → ℝ", "line": 3,
+         "docstring": "Trace of a square matrix."},
     ]
+    assert payload_declarations_digest_ignores_docstrings(declarations)
     payload = {
         "schema_version": sm.SEMANTIC_SCHEMA,
         "manifest_sha256": "a" * 64,
@@ -316,8 +324,13 @@ def test_real_pinned_model_parallel_matches_serial_without_dev_shm(tmp_path: Pat
             "module": module,
             "signature": signature,
             "line": 1 + ((i * 37) % 997),
+            "docstring": (
+                f"Performance docstring {i}: computes the measured value with additional context "
+                f"for CamelCase splitting and token truncation checks."
+            ),
         })
     declarations = list(reversed(declarations))
+    assert payload_declarations_digest_ignores_docstrings(declarations)
     payload = {
         "schema_version": sm.SEMANTIC_SCHEMA,
         "manifest_sha256": "a" * 64,

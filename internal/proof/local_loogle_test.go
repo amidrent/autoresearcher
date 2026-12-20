@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const mapPattern = "(?a → ?b) → List ?a → List ?b"
@@ -122,17 +123,18 @@ func indexFixture(t *testing.T) (trust, lean string, manifest []byte) {
   | cons a as => cons (f a) (map f as)
 `))
 	pkg := filepath.Join(lean, ".lake/packages/mathlib")
-	writeTest(t, filepath.Join(pkg, "Mathlib/Data/Example.lean"), []byte(`
+	writeTest(t, filepath.Join(pkg, "Mathlib/Data/Example.lean"), []byte(strings.ReplaceAll(`
 namespace Example
 section
 -- theorem comment : List Nat → List Nat := x
+/-- Identity keeps a list unchanged with **bold** and §code§ docs. -/
 theorem identity {α : Type}
     (xs : List α) : List α := xs
 @[simp] lemma _root_.outside (x : Nat) : x = x := rfl
 end
 noncomputable def result : List Nat → Nat := fun _ => 0
 end Example
-`))
+`, "§", "`")))
 	rev := initGitMathlibFixture(t, pkg)
 	manifest = []byte(`{"packages":[{"name":"mathlib","rev":"` + rev + `"}]}`)
 	writeTest(t, filepath.Join(lean, "lake-manifest.json"), manifest)
@@ -400,6 +402,142 @@ func TestReadPinnedDeclarationsAuthenticatesIntermediateTrees(t *testing.T) {
 			t.Fatalf("tampered intermediate tree leaked spoof declaration: %+v", decls.Hits)
 		}
 	})
+}
+
+func TestDeclarationsWithDocsExtraction(t *testing.T) {
+	source := `
+/-! Module doc comment /-- ignored module inner -/ -/
+theorem moduleDoc (n : Nat) : n = n := rfl
+
+/- Plain block comment
+   /-- ignored inner doc -/
+-/
+theorem plainDoc (n : Nat) : n = n := rfl
+
+/-- Single line doc with **bold** and §code§. -/
+@[simp]
+protected
+theorem singleLine (n : Nat) : n = n := rfl
+
+/-- Multi-line
+  documentation /- nested -/ here
+  with **markdown** and §ticks§ -/
+@[simp
+  (priority := 100)]
+noncomputable
+theorem multiLine (n : Nat) : n = n := rfl
+
+/-- Doc that must not bleed past section -/
+section
+theorem afterSection (n : Nat) : n = n := rfl
+end
+
+/-- Doc that must not bleed past namespace -/
+namespace Inner
+theorem afterNamespace (n : Nat) : n = n := rfl
+end Inner
+
+/-- Doc that must not bleed past open -/
+open Nat
+theorem afterOpen (n : Nat) : n = n := rfl
+
+/-- Doc with plain line comment safe -/
+-- a line comment between doc and decl
+theorem afterLineComment (n : Nat) : n = n := rfl
+`
+	source = strings.ReplaceAll(source, "§", "`")
+	hits, docs := declarationsWithDocs("Mathlib.Test", []byte(source))
+	if len(docs) != len(hits) {
+		t.Fatalf("docstrings %d != hits %d", len(docs), len(hits))
+	}
+	got := map[string]string{}
+	for i, hit := range hits {
+		got[hit.Name] = docs[i]
+	}
+	want := map[string]string{
+		"moduleDoc":            "",
+		"plainDoc":             "",
+		"singleLine":           "Single line doc with bold and code.",
+		"multiLine":            "Multi-line documentation nested here with markdown and ticks",
+		"afterSection":         "",
+		"Inner.afterNamespace": "",
+		"afterOpen":            "",
+		"afterLineComment":     "Doc with plain line comment safe",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("extracted %d declarations %v", len(got), got)
+	}
+	for name, doc := range want {
+		if got[name] != doc {
+			t.Fatalf("docstring %q = %q, want %q", name, got[name], doc)
+		}
+	}
+}
+
+func TestDeclarationsWithDocsClearsOnUnrelatedCommand(t *testing.T) {
+	source := `/-- Doc before namespace -/
+namespace N
+/-- Doc before end -/
+end N
+/-- Doc before open -/
+open Nat
+/-- Doc before variable -/
+variable (n : Nat)
+/-- Doc for theorem after clear -/
+theorem afterClear (n : Nat) : n = n := rfl
+`
+	hits, docs := declarationsWithDocs("Mathlib.Test", []byte(source))
+	if len(hits) != 1 || len(docs) != 1 {
+		t.Fatalf("hits=%+v docs=%v", hits, docs)
+	}
+	if hits[0].Name != "afterClear" || docs[0] != "Doc for theorem after clear" {
+		t.Fatalf("unexpected extraction: hits=%+v docs=%v", hits, docs)
+	}
+}
+
+func TestDeclarationsWithDocsTruncatesUTF8Safely(t *testing.T) {
+	source := "/-- U" + strings.Repeat("界", 300) + " -/\ntheorem trunc (n : Nat) : n = n := rfl\n"
+	hits, docs := declarationsWithDocs("Mathlib.Test", []byte(source))
+	if len(hits) != 1 || len(docs) != 1 {
+		t.Fatalf("hits=%+v docs=%v", hits, docs)
+	}
+	if len(docs[0]) > 512 || len(docs[0]) != 511 || !utf8.ValidString(docs[0]) {
+		t.Fatalf("docstring len=%d valid=%v", len(docs[0]), utf8.ValidString(docs[0]))
+	}
+	if !strings.HasPrefix(docs[0], "U界") || strings.Contains(docs[0], "\uFFFD") {
+		t.Fatalf("unexpected truncated docstring %q", docs[0])
+	}
+}
+
+func TestReadPinnedDeclarationsPairsDocstrings(t *testing.T) {
+	_, lean, _ := indexFixture(t)
+	decls, err := ReadPinnedDeclarations(t.Context(), lean)
+	must(t, err)
+	if len(decls.Docstrings) != len(decls.Hits) {
+		t.Fatalf("docstrings=%d hits=%d", len(decls.Docstrings), len(decls.Hits))
+	}
+	for i := 1; i < len(decls.Hits); i++ {
+		if canonicalHitLess(decls.Hits[i], decls.Hits[i-1]) {
+			t.Fatalf("hits not in canonical order at %d: %+v then %+v", i, decls.Hits[i-1], decls.Hits[i])
+		}
+	}
+	found := false
+	for i, hit := range decls.Hits {
+		switch hit.Name {
+		case "Example.identity":
+			found = true
+			if decls.Docstrings[i] != "Identity keeps a list unchanged with bold and code docs." {
+				t.Fatalf("Example.identity docstring = %q", decls.Docstrings[i])
+			}
+		case "Example.result", "List.map":
+			if decls.Docstrings[i] != "" {
+				t.Fatalf("%s unexpectedly paired with docstring %q", hit.Name, decls.Docstrings[i])
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("missing Example.identity in %+v", decls.Hits)
+	}
 }
 
 func TestReadPinnedDeclarationsReapsGitBatchOnCancel(t *testing.T) {
