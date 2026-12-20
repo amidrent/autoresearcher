@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -53,6 +54,36 @@ func TestStructuralTypeUnification(t *testing.T) {
 	}
 }
 
+func gitFixtureRun(t *testing.T, dir string, env []string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initGitMathlibFixture(t *testing.T, pkg string) (rev string) {
+	t.Helper()
+	email := "fixture" + string(rune(64)) + "users.noreply.github.com"
+	env := []string{
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=" + email,
+		"GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=" + email,
+	}
+	must(t, os.MkdirAll(pkg, 0700))
+	gitFixtureRun(t, pkg, env, "init", "-q")
+	gitFixtureRun(t, pkg, env, "add", "Mathlib")
+	gitFixtureRun(t, pkg, env, "commit", "-q", "-m", "fixture")
+	rev = gitFixtureRun(t, pkg, env, "rev-parse", "HEAD")
+	if !gitRevision.MatchString(rev) {
+		t.Fatal("fixture commit", rev)
+	}
+	return rev
+}
+
 func indexFixture(t *testing.T) (trust, lean string, manifest []byte) {
 	t.Helper()
 	base := t.TempDir()
@@ -60,9 +91,6 @@ func indexFixture(t *testing.T) (trust, lean string, manifest []byte) {
 	lean = filepath.Join(base, "verification/lean")
 	elan := filepath.Join(base, ".elan")
 	t.Setenv("ELAN_HOME", elan)
-	rev := strings.Repeat("e", 40)
-	manifest = []byte(`{"packages":[{"name":"mathlib","rev":"` + rev + `"}]}`)
-	writeTest(t, filepath.Join(lean, "lake-manifest.json"), manifest)
 	writeTest(t, filepath.Join(lean, "lean-toolchain"), []byte("test/lean:v1\n"))
 	writeTest(t, filepath.Join(elan, "toolchains/test--lean---v1/src/lean/Init/Prelude.lean"), []byte(`
 /- Outer /- def List.spoof : (α → β) → List α → List β := x -/ -/
@@ -72,7 +100,6 @@ func indexFixture(t *testing.T) (trust, lean string, manifest []byte) {
   | cons a as => cons (f a) (map f as)
 `))
 	pkg := filepath.Join(lean, ".lake/packages/mathlib")
-	writeTest(t, filepath.Join(pkg, ".git/HEAD"), []byte(rev+"\n"))
 	writeTest(t, filepath.Join(pkg, "Mathlib/Data/Example.lean"), []byte(`
 namespace Example
 section
@@ -84,6 +111,9 @@ end
 noncomputable def result : List Nat → Nat := fun _ => 0
 end Example
 `))
+	rev := initGitMathlibFixture(t, pkg)
+	manifest = []byte(`{"packages":[{"name":"mathlib","rev":"` + rev + `"}]}`)
+	writeTest(t, filepath.Join(lean, "lake-manifest.json"), manifest)
 	return trust, lean, manifest
 }
 

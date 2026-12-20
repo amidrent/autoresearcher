@@ -623,10 +623,49 @@ func (p *ToolProxy) loogle(ctx context.Context, args map[string]any) (json.RawMe
 	return novelty.Canonical(hits)
 }
 
+func (p *ToolProxy) mathlibSemantic(ctx context.Context, args map[string]any) (json.RawMessage, error) {
+	query, ok := args["query"].(string)
+	if !ok || !nonempty(strings.TrimSpace(query)) || len(query) > semanticQueryMaxBytes {
+		return nil, ErrInvalid
+	}
+	limit := semanticDefaultLimit
+	if v, present := args["limit"]; present {
+		limit, ok = integerArg(v, 1, 50)
+		if !ok {
+			return nil, ErrInvalid
+		}
+	}
+	hybrid := true
+	if v, present := args["hybrid"]; present {
+		hybrid, ok = v.(bool)
+		if !ok {
+			return nil, ErrInvalid
+		}
+	}
+	for k := range args {
+		if !oneOf(k, "query", "limit", "hybrid") {
+			return nil, ErrInvalid
+		}
+	}
+	runtime := p.opts.Screen.Falsifier.Runtime
+	_, runtimeRoot, err := runtime.roots()
+	if err != nil {
+		return nil, err
+	}
+	hits, err := QuerySemanticMathlib(ctx, runtime, p.opts.TrustDir, filepath.Join(runtimeRoot, "verification/lean"), query, limit, hybrid)
+	if err != nil {
+		return nil, err
+	}
+	if err = validateSemanticHits(hits); err != nil {
+		return nil, err
+	}
+	return novelty.Canonical(hits)
+}
+
 // Dispatch holds the session mutex through screening, switching and the entire
 // RPC. No second file can be opened while a prior request holds a refcount.
 func (p *ToolProxy) Dispatch(ctx context.Context, req ToolRequest) (json.RawMessage, error) {
-	if !LeanToolAllowed(p.opts.Role, req.Tool) && !(validRole(p.opts.Role) && req.Tool == "loogle-local") {
+	if !LeanToolAllowed(p.opts.Role, req.Tool) && !(validRole(p.opts.Role) && oneOf(req.Tool, "loogle-local", "mathlib-semantic")) {
 		return nil, ErrToolNotAllowed
 	}
 	p.mu.Lock()
@@ -639,6 +678,9 @@ func (p *ToolProxy) Dispatch(ctx context.Context, req ToolRequest) (json.RawMess
 	}
 	if req.Tool == "loogle-local" {
 		return p.loogle(ctx, req.Arguments)
+	}
+	if req.Tool == "mathlib-semantic" {
+		return p.mathlibSemantic(ctx, req.Arguments)
 	}
 	target, args, err := leanArguments(req)
 	if err != nil {

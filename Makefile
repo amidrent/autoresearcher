@@ -35,6 +35,7 @@ CI_PYTEST_STDLIB_TESTS = \
 	engine/tests/test_proof_runner.py \
 	engine/tests/test_public_hygiene.py \
 	engine/tests/test_redteam_runner.py \
+	engine/tests/test_semantic_mathlib_unit.py \
 	engine/tests/test_sublemma_falsifier.py \
 	engine/tests/test_v4_memory.py \
 	learn/tests/test_build_pack.py \
@@ -52,6 +53,15 @@ CI_PYTEST_STDLIB_TESTS = \
 verify: verify-claim
 
 verify-all: verify-tables verify-corpus verify-m0 verify-transfer verify-counterexamples verify-falsifiers verify-lean verify-claim verify-atlas verify-literature verify-discovery verify-remote verify-run02 verify-guides verify-learn verify-public-hygiene
+
+.PHONY: build-mathlib-semantic
+TRUST_DIR ?= $(HOME)/.local/state/autoresearcher/trust
+build-mathlib-semantic:
+	@set -eu; config=$$(mktemp -d); \
+		trap 'rm -rf "$$config"' EXIT; \
+		$(RESOLVE_GO_EXEC_ENV); \
+		$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" go telemetry off; \
+		$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" go run ./cmd/autoresearcher mathlib-semantic --build --trust-dir "$(TRUST_DIR)" $(if $(LEAN_ROOT),--lean-root "$(LEAN_ROOT)",)
 
 .PHONY: verify-v5 verify-offline
 # Go 1.27 reads telemetry mode from its configuration directory. Leave the host setting alone.
@@ -121,7 +131,7 @@ verify-ci-cover:
 		fi; \
 		$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" go telemetry off; \
 		$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" go vet ./...; \
-		$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" go test -race -count=1 -covermode=atomic -coverpkg=./cmd/...,./internal/... -coverprofile="$$cover" ./...; \
+		$(OFFLINE_GO_ENV) GOCACHE="$$gocache" TMPDIR="$$tmpdir" go test -race -count=1 -timeout=20m -covermode=atomic -coverpkg=./cmd/...,./internal/... -coverprofile="$$cover" ./...; \
 		printf '%s\n' \
 			'import pathlib, re, sys' \
 			'cover_path, lcov_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])' \

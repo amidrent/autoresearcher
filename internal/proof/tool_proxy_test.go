@@ -491,3 +491,33 @@ func TestUnixSocketAndLocalLoogle(t *testing.T) {
 		t.Fatal("socket not retired")
 	}
 }
+
+func TestMathlibSemanticClosedArguments(t *testing.T) {
+	p, _ := proxyFixture(t, "simplify-finder")
+	bad := []map[string]any{
+		{},
+		{"query": ""},
+		{"query": "   "},
+		{"query": strings.Repeat("a", 1025)},
+		{"query": "vector norm", "limit": 0},
+		{"query": "vector norm", "limit": 51},
+		{"query": "vector norm", "limit": 1.5},
+		{"query": "vector norm", "hybrid": "yes"},
+		{"query": "vector norm", "pattern": mapPattern},
+		{"query": 3},
+	}
+	for _, args := range bad {
+		if _, err := p.Dispatch(t.Context(), ToolRequest{"mathlib-semantic", args}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("args %+v: want ErrInvalid, got %v", args, err)
+		}
+	}
+	if _, err := p.Dispatch(t.Context(), ToolRequest{"mathlib-semantic", map[string]any{"query": "vector norm", "limit": 10, "hybrid": true}}); err == nil || errors.Is(err, ErrToolNotAllowed) {
+		t.Fatalf("valid closed args not dispatched: %v", err)
+	}
+	for _, role := range []string{"formalizer", "simplify-editor", "simplify-finder"} {
+		q, _ := proxyFixture(t, role)
+		if _, err := q.Dispatch(t.Context(), ToolRequest{"mathlib-semantic", map[string]any{"query": "", "extra": true}}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("role %s args: %v", role, err)
+		}
+	}
+}

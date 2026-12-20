@@ -1,0 +1,209 @@
+"""Pure-stdlib tests for the offline semantic Mathlib index module."""
+
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import tempfile
+import unittest
+
+from engine.v6 import semantic_mathlib as sm
+
+
+def fake_embed(texts):
+    vectors = []
+    for text in texts:
+        seed = hashlib.sha256(text.encode("utf-8")).digest()
+        vectors.append([float(seed[i % len(seed)]) / 255.0 - 0.5 for i in range(4)])
+    return vectors
+
+
+def decl(name, module, signature, line):
+    return {"name": name, "module": module, "signature": signature, "line": line}
+
+
+PAYLOAD_DECLS = [
+    decl("List.map", "Init.Prelude", "(f : α → β) → List α → List β", 2),
+    decl("Norm.norm", "Mathlib.Analysis.Norm", "(x : ℝ) → ℝ", 7),
+    decl("Matrix.trace", "Mathlib.LinearAlgebra.Matrix", "(A : Matrix n n ℝ) → ℝ", 3),
+]
+
+
+class SemanticMathlibUnitTests(unittest.TestCase):
+    def test_pinned_manifest_digest_matches_go_constant(self):
+        self.assertEqual(sm.embed_manifest_sha256(), sm.PINNED_EMBED_MODEL_SHA256)
+        self.assertEqual(
+            sm.PINNED_EMBED_MODEL_SHA256,
+            "f0d8f6eeb64205f9a9172d817e85e86239838408047ea640a8650bf52e0fbb73",
+        )
+        self.assertEqual(len(sm.PINNED_EMBED_MODEL["files"]), 3)
+        self.assertEqual(sm.PINNED_EMBED_MODEL["dims"], 384)
+
+    def test_canonical_declarations_digest_is_order_independent(self):
+        a = sm.canonical_declarations_sha256(PAYLOAD_DECLS)
+        b = sm.canonical_declarations_sha256(list(reversed(PAYLOAD_DECLS)))
+        self.assertEqual(a, b)
+        self.assertEqual(len(a), 64)
+        with self.assertRaises(ValueError):
+            sm.canonical_declarations_sha256([{"name": "x", "module": "M", "signature": "T", "line": 0}])
+        with self.assertRaises(ValueError):
+            sm.canonical_declarations_sha256(PAYLOAD_DECLS + [{"name": "x"}])
+
+    def test_quantize_unit_vector(self):
+        raw = sm.quantize_unit_vector([3.0, 4.0, 0.0, 0.0])
+        self.assertEqual(len(raw), 4)
+        values = [b - 256 if b > 127 else b for b in raw]
+        self.assertEqual(values[0], 76)
+        self.assertEqual(values[1], 102)
+        self.assertEqual(values[2], 0)
+        self.assertEqual(raw, sm.quantize_unit_vector([3.0, 4.0, 0.0, 0.0]))
+        self.assertEqual(sm.quantize_unit_vector([0.0] * 4), bytes(4))
+        self.assertLessEqual(max(abs(v) for v in values), 127)
+        with self.assertRaises(ValueError):
+            sm.quantize_unit_vector([math.nan, 1.0])
+        with self.assertRaises(ValueError):
+            sm.quantize_unit_vector([])
+
+    def test_build_and_query_round_trip_deterministic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "index.sqlite")
+            payload = {
+                "schema_version": sm.SEMANTIC_SCHEMA,
+                "manifest_sha256": "a" * 64,
+                "mathlib_rev": "b" * 40,
+                "prelude_sha256": "c" * 64,
+                "declarations_sha256": sm.canonical_declarations_sha256(PAYLOAD_DECLS),
+                "embed_model_id": sm.EMBED_MODEL_ID,
+                "embed_model_rev": sm.EMBED_MODEL_REV,
+                "embed_model_sha256": "d" * 64,
+                "dims": 4,
+                "quantization": sm.EMBED_MODEL_QUANTIZATION,
+                "declarations": PAYLOAD_DECLS,
+            }
+            first = sm.build_index(payload, db, fake_embed)
+            self.assertEqual(first["row_count"], 3)
+            self.assertEqual(len(first["vectors_sha256"]), 64)
+            # Build again into a fresh file and require identical vector digest.
+            db2 = os.path.join(tmp, "index2.sqlite")
+            second = sm.build_index(payload, db2, fake_embed)
+            self.assertEqual(first, second)
+            connection = sqlite3.connect(db)
+            try:
+                metadata = connection.execute(
+                    "SELECT schema_version,manifest_sha256,mathlib_rev,prelude_sha256,declarations_sha256,"
+                    "embed_model_id,embed_model_rev,embed_model_sha256,dims,quantization,row_count,vectors_sha256 "
+                    "FROM metadata"
+                ).fetchone()
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM entries").fetchone()[0], 3)
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM declarations").fetchone()[0], 3)
+            finally:
+                connection.close()
+            expected = {
+                "schema_version": sm.SEMANTIC_SCHEMA,
+                "manifest_sha256": "a" * 64,
+                "mathlib_rev": "b" * 40,
+                "prelude_sha256": "c" * 64,
+                "declarations_sha256": payload["declarations_sha256"],
+                "embed_model_id": sm.EMBED_MODEL_ID,
+                "embed_model_rev": sm.EMBED_MODEL_REV,
+                "embed_model_sha256": "d" * 64,
+                "dims": 4,
+                "quantization": sm.EMBED_MODEL_QUANTIZATION,
+                "row_count": 3,
+                "vectors_sha256": first["vectors_sha256"],
+            }
+            hits = sm.query_index("List map vector", db, fake_embed, expected, 2)
+            self.assertEqual(len(hits), 2)
+            scores = [h["score"] for h in hits]
+            self.assertEqual(scores, sorted(scores, reverse=True))
+            for hit in hits:
+                self.assertTrue(math.isfinite(hit["score"]))
+                self.assertGreaterEqual(hit["score"], -1.0)
+                self.assertLessEqual(hit["score"], 2.0)
+                self.assertIn(hit["name"], {d["name"] for d in PAYLOAD_DECLS})
+            again = sm.query_index("List map vector", db, fake_embed, expected, 2)
+            self.assertEqual(hits, again)
+
+    def test_build_and_query_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "index.sqlite")
+            payload = {
+                "schema_version": sm.SEMANTIC_SCHEMA,
+                "manifest_sha256": "a" * 64,
+                "mathlib_rev": "b" * 40,
+                "prelude_sha256": "c" * 64,
+                "declarations_sha256": sm.canonical_declarations_sha256(PAYLOAD_DECLS),
+                "embed_model_id": sm.EMBED_MODEL_ID,
+                "embed_model_rev": sm.EMBED_MODEL_REV,
+                "embed_model_sha256": "d" * 64,
+                "dims": 4,
+                "quantization": sm.EMBED_MODEL_QUANTIZATION,
+                "declarations": PAYLOAD_DECLS,
+            }
+            bad = dict(payload)
+            bad["declarations_sha256"] = "e" * 64
+            with self.assertRaises(ValueError):
+                sm.build_index(bad, db, fake_embed)
+            bad = dict(payload)
+            bad["dims"] = 3
+            with self.assertRaises(ValueError):
+                sm.build_index(bad, db, fake_embed)
+            bad = dict(payload)
+            bad["extra"] = True
+            with self.assertRaises(ValueError):
+                sm.build_index(bad, db, fake_embed)
+            summary = sm.build_index(payload, db, fake_embed)
+            expected = {
+                "schema_version": sm.SEMANTIC_SCHEMA,
+                "manifest_sha256": "a" * 64,
+                "mathlib_rev": "b" * 40,
+                "prelude_sha256": "c" * 64,
+                "declarations_sha256": payload["declarations_sha256"],
+                "embed_model_id": sm.EMBED_MODEL_ID,
+                "embed_model_rev": sm.EMBED_MODEL_REV,
+                "embed_model_sha256": "d" * 64,
+                "dims": 4,
+                "quantization": sm.EMBED_MODEL_QUANTIZATION,
+                "row_count": 3,
+                "vectors_sha256": summary["vectors_sha256"],
+            }
+            for bad_expected in (
+                {k: v for k, v in expected.items() if k != "mathlib_rev"},
+                {**expected, "manifest_sha256": "f" * 64},
+                {**expected, "mathlib_rev": "f" * 40},
+                {**expected, "embed_model_sha256": "f" * 64},
+                {**expected, "vectors_sha256": "f" * 64},
+                {**expected, "row_count": 4},
+                {**expected, "extra": 1},
+            ):
+                with self.assertRaises(ValueError):
+                    sm.query_index("query", db, fake_embed, bad_expected, 1)
+            for query, limit in (("", 1), ("   ", 1), ("x" * 1025, 1), ("ok", 0), ("ok", 51)):
+                with self.assertRaises(ValueError):
+                    sm.query_index(query, db, fake_embed, expected, limit)
+
+    def test_cli_module_import_is_pure_stdlib_and_expected_metadata_is_closed(self):
+        self.assertEqual(
+            set(sm.EXPECTED_METADATA_FIELDS),
+            {
+                "schema_version", "manifest_sha256", "mathlib_rev", "prelude_sha256",
+                "declarations_sha256", "embed_model_id", "embed_model_rev", "embed_model_sha256",
+                "dims", "quantization", "row_count", "vectors_sha256",
+            },
+        )
+        row = {
+            "schema_version": sm.SEMANTIC_SCHEMA, "manifest_sha256": "a" * 64, "mathlib_rev": "b" * 40,
+            "prelude_sha256": "c" * 64, "declarations_sha256": "d" * 64, "embed_model_id": sm.EMBED_MODEL_ID,
+            "embed_model_rev": sm.EMBED_MODEL_REV, "embed_model_sha256": "e" * 64, "dims": 4,
+            "quantization": sm.EMBED_MODEL_QUANTIZATION, "row_count": 1, "vectors_sha256": "f" * 64,
+        }
+        with self.assertRaises(ValueError):
+            sm.validate_metadata(tuple(row[k] for k in sm.EXPECTED_METADATA_FIELDS), {**row, "extra": True})
+        sm.validate_metadata(tuple(row[k] for k in sm.EXPECTED_METADATA_FIELDS), row)
+        with self.assertRaises(ValueError):
+            sm.validate_metadata(tuple(row[k] for k in sm.EXPECTED_METADATA_FIELDS), {**row, "schema_version": "bad"})
+
+
+if __name__ == "__main__":
+    unittest.main()

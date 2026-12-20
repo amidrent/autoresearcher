@@ -440,7 +440,7 @@ export function renderResult(result, options, theme, context) {
 }
 export default function (pi) {
   pi.registerTool({name:"ar_tools", label:"Proof tools",
-    description:"Use loogle-local (pattern, limit) or lean_goal, lean_term_goal, lean_diagnostic_messages, lean_hover_info, lean_file_outline, lean_completions (file_path: Solution/...lean; line and column 1-based). No completions for finder.",
+    description:"Use loogle-local (pattern, limit), mathlib-semantic (query <= 1024 bytes, limit 1..50 default 10, hybrid bool default true) or lean_goal, lean_term_goal, lean_diagnostic_messages, lean_hover_info, lean_file_outline, lean_completions (file_path: Solution/...lean; line and column 1-based). No completions for finder.",
     parameters:{type:"object",required:["tool","arguments"],additionalProperties:false,
                 properties:{tool:{type:"string"},arguments:{type:"object",additionalProperties:true}}},
     renderResult,

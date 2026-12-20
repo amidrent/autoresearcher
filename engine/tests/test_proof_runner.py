@@ -167,6 +167,9 @@ def test_tool_adapter_contract_and_zero_dependencies():
     assert "fullText" not in source
     assert "structured: isStructuredObject(sc) ? sc : null" in source
     assert "isError: Boolean(reply?.isError)" in source
+    assert "mathlib-semantic" in source
+    assert "query <= 1024 bytes" in source
+    assert "hybrid bool default true" in source
 
 
 @pytest.mark.parametrize("role", ["strategist", "formalizer"])

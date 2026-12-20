@@ -63,6 +63,7 @@ Subcommands:
   proof-simplify Polish an authoritative verified proof once before drafting
   sublemma-falsify Screen a Lean sublemma in the offline solver sandbox
   loogle-local   Build or query the pinned offline Mathlib type index
+  mathlib-semantic Provision, build or query the signed offline semantic Mathlib index
   midproof-lookup Retrieve bounded references during an active Strategist turn
   paper-run      Draft, check and sequentially referee a verified proof (internal only)
   paper-override-sign Sign one eligible owner exception for a pending paper decision
@@ -125,6 +126,7 @@ var subcommands = map[string]commandHandler{
 	"proof-simplify":      cmdProofSimplify,
 	"sublemma-falsify":    cmdSublemmaFalsify,
 	"loogle-local":        cmdLoogleLocal,
+	"mathlib-semantic":    cmdMathlibSemantic,
 	"midproof-lookup":     cmdMidproofLookup,
 	"paper-run":           cmdPaperRun,
 	"paper-override-sign": cmdPaperOverrideSign,

@@ -1,19 +1,27 @@
 package proof
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"database/sql"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 
+	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/v6/verifier"
 	_ "modernc.org/sqlite"
 )
@@ -36,6 +44,11 @@ var (
 	gitRevision = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	ftsWord     = regexp.MustCompile(`[\pL\pN]+`)
 )
+
+// ErrLoogleSyntaxIneligible marks a pattern that parseType cannot interpret as
+// a Lean type (including natural-language queries). Hybrid retrieval may fall
+// back to dense-only results only after authenticating the lexical inventory.
+var ErrLoogleSyntaxIneligible = errType
 
 // Turn `(x : A) (y : B x) : C x y` into the dependent function type.
 // Never put proof text or comments into the type index.
@@ -235,6 +248,341 @@ func openSQLite(f *os.File, readonly bool) (*sql.DB, error) {
 	return db, nil
 }
 
+// PinnedDeclarations is the source-authenticated declaration inventory read
+// directly from the pinned Mathlib commit tree and the pinned Lean Prelude.
+type PinnedDeclarations struct {
+	ManifestSHA256     string
+	MathlibRev         string
+	PreludeSHA256      string
+	DeclarationsSHA256 string
+	Hits               []LoogleHit
+}
+
+type canonicalDeclaration struct {
+	Line      int    `json:"line"`
+	Module    string `json:"module"`
+	Name      string `json:"name"`
+	Signature string `json:"signature"`
+}
+
+func declarationsSHA256(hits []LoogleHit) (string, error) {
+	items := make([]canonicalDeclaration, len(hits))
+	for i, h := range hits {
+		items[i] = canonicalDeclaration{h.Line, h.Module, h.Name, h.Signature}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.Module != b.Module {
+			return a.Module < b.Module
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.Signature < b.Signature
+	})
+	raw, err := novelty.Canonical(items)
+	if err != nil {
+		return "", err
+	}
+	return digest(raw), nil
+}
+
+func safeGitEnv() []string {
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(name, "GIT_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+}
+
+func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	argv := append([]string{"-C", dir}, args...)
+	cmd := exec.CommandContext(ctx, "git", argv...)
+	cmd.Env = safeGitEnv()
+	return cmd
+}
+
+func gitCombined(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := gitCmd(ctx, dir, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: git command rejected", ErrInvalid)
+	}
+	return out, nil
+}
+
+func verifyGitCommit(ctx context.Context, dir, rev string) error {
+	out, err := gitCombined(ctx, dir, "rev-parse", "--verify", rev+"^{commit}")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(out)) != rev {
+		return fmt.Errorf("%w: pinned Mathlib commit mismatch", ErrInvalid)
+	}
+	return nil
+}
+
+func verifyMathlibStatusClean(ctx context.Context, dir string) error {
+	out, err := gitCombined(ctx, dir, "status", "--porcelain", "--untracked-files=all", "--", "Mathlib")
+	if err != nil {
+		return err
+	}
+	if len(out) != 0 {
+		return fmt.Errorf("%w: dirty or untracked Mathlib working tree", ErrInvalid)
+	}
+	return nil
+}
+
+func verifyMathlibClean(ctx context.Context, lean *PinnedDir, pkg *PinnedDir, pin mathlibPin) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, err := manifestPin(lean)
+	if err != nil || current != pin {
+		return fmt.Errorf("%w: changed manifest", ErrInvalid)
+	}
+	if err = checkRevision(pkg, pin.rev); err != nil {
+		return err
+	}
+	if err = verifyGitCommit(ctx, pkg.path, pin.rev); err != nil {
+		return err
+	}
+	return verifyMathlibStatusClean(ctx, pkg.path)
+}
+
+func gitBlobOID(content []byte) string {
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00", len(content))
+	h.Write(content)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+type gitTreeEntry struct {
+	mode, oid, path string
+}
+
+func parseTreeEntries(raw []byte) ([]gitTreeEntry, error) {
+	var entries []gitTreeEntry
+	for len(raw) > 0 {
+		record, rest, found := bytes.Cut(raw, []byte{0})
+		if !found {
+			return nil, fmt.Errorf("%w: malformed git tree", ErrInvalid)
+		}
+		raw = rest
+		if len(record) == 0 {
+			continue
+		}
+		meta, path, ok := bytes.Cut(record, []byte{'\t'})
+		fields := strings.Fields(string(meta))
+		if !ok || len(fields) != 3 {
+			return nil, fmt.Errorf("%w: malformed git tree entry", ErrInvalid)
+		}
+		mode, kind, oid := fields[0], fields[1], fields[2]
+		rel := string(path)
+		if !local(rel) || !strings.HasPrefix(rel, "Mathlib/") || !strings.HasSuffix(rel, ".lean") {
+			continue
+		}
+		if kind != "blob" || (mode != "100644" && mode != "100755") || !gitRevision.MatchString(oid) {
+			return nil, fmt.Errorf("%w: unsafe Mathlib tree entry", ErrInvalid)
+		}
+		entries = append(entries, gitTreeEntry{mode, oid, rel})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
+	return entries, nil
+}
+
+// ReadPinnedDeclarations authenticates the pinned manifest, commit object and
+// clean Mathlib working tree, then extracts every Mathlib/**/*.lean blob
+// directly from the pinned git commit tree and verifies each git blob SHA-1.
+func ReadPinnedDeclarations(ctx context.Context, leanRoot string) (PinnedDeclarations, error) {
+	var out PinnedDeclarations
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	lean, err := PinDir(leanRoot)
+	if err != nil {
+		return out, err
+	}
+	defer lean.Close()
+	pin, err := manifestPin(lean)
+	if err != nil {
+		return out, err
+	}
+	preludeRaw, err := prelude(lean)
+	if err != nil {
+		return out, err
+	}
+	lake := filepath.Join(lean.path, ".lake")
+	pkg, err := PinRuntimeRoot(filepath.Join(lake, "packages/mathlib"), lake)
+	if err != nil {
+		return out, err
+	}
+	defer pkg.Close()
+	if err = verifyMathlibClean(ctx, lean, pkg, pin); err != nil {
+		return out, err
+	}
+	treeRaw, err := gitCombined(ctx, pkg.path, "ls-tree", "-r", "-z", pin.rev, "--", "Mathlib")
+	if err != nil {
+		return out, err
+	}
+	entries, err := parseTreeEntries(treeRaw)
+	if err != nil {
+		return out, err
+	}
+	var hits []LoogleHit
+	for _, hit := range declarations("Init.Prelude", preludeRaw) {
+		hits = append(hits, hit)
+	}
+	preludeCount := len(hits)
+	if len(entries) > 0 {
+		var oids strings.Builder
+		for _, entry := range entries {
+			oids.WriteString(entry.oid)
+			oids.WriteByte('\n')
+		}
+		cat := gitCmd(ctx, pkg.path, "cat-file", "--batch")
+		cat.Stdin = strings.NewReader(oids.String())
+		var stderr bytes.Buffer
+		cat.Stderr = &stderr
+		stdout, err := cat.StdoutPipe()
+		if err != nil {
+			return out, err
+		}
+		if err = cat.Start(); err != nil {
+			return out, fmt.Errorf("%w: git cat-file unavailable", ErrInvalid)
+		}
+		reader := bufio.NewReaderSize(stdout, 1<<20)
+		for _, entry := range entries {
+			if err = ctx.Err(); err != nil {
+				_ = cat.Process.Kill()
+				return out, err
+			}
+			header, err := reader.ReadString('\n')
+			if err != nil {
+				_ = cat.Process.Kill()
+				return out, fmt.Errorf("%w: truncated git batch", ErrInvalid)
+			}
+			fields := strings.Fields(header)
+			if len(fields) != 3 || fields[0] != entry.oid || fields[1] != "blob" {
+				_ = cat.Process.Kill()
+				return out, fmt.Errorf("%w: git blob header mismatch", ErrInvalid)
+			}
+			size, err := strconv.ParseInt(fields[2], 10, 64)
+			if err != nil || size < 0 || size > maxArtifact {
+				_ = cat.Process.Kill()
+				return out, fmt.Errorf("%w: invalid git blob size", ErrInvalid)
+			}
+			content := make([]byte, size)
+			if _, err = io.ReadFull(reader, content); err != nil {
+				_ = cat.Process.Kill()
+				return out, fmt.Errorf("%w: truncated git blob", ErrInvalid)
+			}
+			if sep, err := reader.ReadByte(); err != nil || sep != '\n' {
+				_ = cat.Process.Kill()
+				return out, fmt.Errorf("%w: malformed git blob terminator", ErrInvalid)
+			}
+			if gitBlobOID(content) != entry.oid {
+				_ = cat.Process.Kill()
+				return out, fmt.Errorf("%w: git blob SHA-1 mismatch", ErrInvalid)
+			}
+			module := strings.ReplaceAll(strings.TrimSuffix(entry.path, ".lean"), "/", ".")
+			for _, hit := range declarations(module, content) {
+				hits = append(hits, hit)
+			}
+		}
+		waitErr := cat.Wait()
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		if waitErr != nil {
+			return out, fmt.Errorf("%w: git cat-file failed", ErrInvalid)
+		}
+		if err = pkg.Verify(); err != nil {
+			return out, err
+		}
+	}
+	if err = verifyMathlibClean(ctx, lean, pkg, pin); err != nil {
+		return out, err
+	}
+	if len(hits) == preludeCount {
+		return out, fmt.Errorf("%w: empty Mathlib index", ErrInvalid)
+	}
+	declHash, err := declarationsSHA256(hits)
+	if err != nil {
+		return out, err
+	}
+	return PinnedDeclarations{
+		ManifestSHA256:     pin.hash,
+		MathlibRev:         pin.rev,
+		PreludeSHA256:      digest(preludeRaw),
+		DeclarationsSHA256: declHash,
+		Hits:               hits,
+	}, nil
+}
+
+func populateIndexFromHits(ctx context.Context, f *os.File, pin mathlibPin, hits []LoogleHit) (int, error) {
+	if len(hits) == 0 {
+		return 0, fmt.Errorf("%w: empty type index", ErrInvalid)
+	}
+	db, err := openSQLite(f, false)
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	// Only a newly created, disposable file is modified. The published index
+	// is immutable and never has WAL/journal sidecars.
+	if _, err = db.ExecContext(ctx, `PRAGMA journal_mode=OFF; CREATE TABLE metadata(schema_version,manifest_sha256,mathlib_rev);
+		CREATE VIRTUAL TABLE declarations USING fts5(name,module,signature,line UNINDEXED,marker);`); err != nil {
+		return 0, err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `INSERT INTO metadata VALUES(?,?,?)`, loogleSchema, pin.hash, pin.rev); err != nil {
+		return 0, err
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO declarations VALUES(?,?,?,?,'alltypes')`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	for _, hit := range hits {
+		if err = ctx.Err(); err != nil {
+			return 0, err
+		}
+		if _, err = stmt.ExecContext(ctx, hit.Name, hit.Module, hit.Signature, hit.Line); err != nil {
+			return 0, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(hits), nil
+}
+
+func indexRoot(trustDir string, create bool) (*PinnedDir, error) {
+	trust, err := PinDir(trustDir)
+	if err != nil {
+		return nil, err
+	}
+	defer trust.Close()
+	return trust.subdir(indexDir, create)
+}
+
 func indexSources(ctx context.Context, lean *PinnedDir, pin mathlibPin, insert *sql.Stmt) (int, error) {
 	count := 0
 	add := func(module string, raw []byte) error {
@@ -297,8 +645,6 @@ func populateIndex(ctx context.Context, f *os.File, lean *PinnedDir, pin mathlib
 		return 0, err
 	}
 	defer db.Close()
-	// Only a newly created, disposable file is modified. The published index
-	// is immutable and never has WAL/journal sidecars.
 	if _, err = db.ExecContext(ctx, `PRAGMA journal_mode=OFF; CREATE TABLE metadata(schema_version,manifest_sha256,mathlib_rev);
 		CREATE VIRTUAL TABLE declarations USING fts5(name,module,signature,line UNINDEXED,marker);`); err != nil {
 		return 0, err
@@ -321,15 +667,6 @@ func populateIndex(ctx context.Context, f *os.File, lean *PinnedDir, pin mathlib
 		return 0, err
 	}
 	return n, tx.Commit()
-}
-
-func indexRoot(trustDir string, create bool) (*PinnedDir, error) {
-	trust, err := PinDir(trustDir)
-	if err != nil {
-		return nil, err
-	}
-	defer trust.Close()
-	return trust.subdir(indexDir, create)
 }
 
 // BuildLocalLoogle only reads the pinned local checkout and toolchain. The
