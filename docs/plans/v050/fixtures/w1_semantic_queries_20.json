@@ -1,0 +1,109 @@
+{
+  "schema_version": "ar.w1_semantic_queries.v1",
+  "metadata": {
+    "mathlib_rev": "c58b47adb340faa641e363aef2a460dc534bf172",
+    "manifest_sha256": "5e831d550a5b00a6925e60bff564c68858a811f8a4adb7d958f462950fe240f4"
+  },
+  "queries": [
+    {
+      "id": "Q01",
+      "query": "When does a zero left or right derivative at an interior point x of a convex function imply that x is a minimum on the set?",
+      "relevant_decls": ["ConvexOn.isMinOn_of_rightDeriv_eq_zero", "ConvexOn.isMinOn_of_leftDeriv_eq_zero", "ConvexOn.isMinOn_of_leftDeriv_nonpos_of_rightDeriv_nonneg"]
+    },
+    {
+      "id": "Q02",
+      "query": "Jensen's inequality for a convex function f on a finite weighted sum: f (∑ i ∈ t, w i • p i) ≤ ∑ i ∈ t, w i • f (p i).",
+      "relevant_decls": ["ConvexOn.map_sum_le", "ConvexOn.map_centerMass_le", "ConvexOn.map_add_sum_le"]
+    },
+    {
+      "id": "Q03",
+      "query": "How do I show that the norm is convex on a real normed space and on any convex subset?",
+      "relevant_decls": ["convexOn_univ_norm", "convexOn_norm"]
+    },
+    {
+      "id": "Q04",
+      "query": "Cauchy-Schwarz inequality in an inner product space: bound the absolute value of the inner product by ‖x‖ * ‖y‖.",
+      "relevant_decls": ["norm_inner_le_norm", "abs_real_inner_le_norm", "InnerProductSpace.Core.norm_inner_le_norm"]
+    },
+    {
+      "id": "Q05",
+      "query": "What is the finite sum version of Cauchy-Schwarz for real sequences, bounding ∑ i ∈ s, f i * g i by the product of square roots of sums of squares?",
+      "relevant_decls": ["Real.sum_mul_le_sqrt_mul_sqrt", "Finset.sum_mul_sq_le_sq_mul_sq"]
+    },
+    {
+      "id": "Q06",
+      "query": "Triangle inequality for distance in a metric space: dist x z ≤ dist x y + dist y z.",
+      "relevant_decls": ["dist_triangle", "dist_triangle_left", "dist_triangle_right"]
+    },
+    {
+      "id": "Q07",
+      "query": "Weighted AM-GM inequality for nonnegative real numbers: the weighted geometric mean is at most the weighted arithmetic mean.",
+      "relevant_decls": ["Real.geom_mean_le_arith_mean_weighted", "Real.geom_mean_le_arith_mean", "Real.geom_mean_le_arith_mean2_weighted", "Real.geom_mean_le_arith_mean3_weighted", "Real.geom_mean_le_arith_mean4_weighted"]
+    },
+    {
+      "id": "Q08",
+      "query": "Why are the diagonal entries and the trace of a positive semidefinite matrix nonnegative?",
+      "relevant_decls": ["Matrix.PosSemidef.diag_nonneg", "Matrix.PosSemidef.trace_nonneg"]
+    },
+    {
+      "id": "Q09",
+      "query": "Prove cyclic invariance of the trace of a matrix product, such as trace (A * B * C) = trace (C * A * B).",
+      "relevant_decls": ["Matrix.trace_mul_cycle", "Matrix.trace_mul_cycle'", "Matrix.trace_mul_comm"]
+    },
+    {
+      "id": "Q10",
+      "query": "For a rectangular matrix A, how can I prove that both Gram matrices Aᴴ * A and A * Aᴴ are positive semidefinite?",
+      "relevant_decls": ["Matrix.posSemidef_conjTranspose_mul_self", "Matrix.posSemidef_self_mul_conjTranspose"]
+    },
+    {
+      "id": "Q11",
+      "query": "The continuous image of a compact set is compact, even if the map is only continuous on that set.",
+      "relevant_decls": ["IsCompact.image", "IsCompact.image_of_continuousOn"]
+    },
+    {
+      "id": "Q12",
+      "query": "A continuous real function on a nonempty compact set attains its minimum and maximum. Which existence theorems give both extrema?",
+      "relevant_decls": ["IsCompact.exists_isMinOn", "IsCompact.exists_isMaxOn", "IsCompact.exists_sInf_image_eq", "IsCompact.exists_sSup_image_eq"]
+    },
+    {
+      "id": "Q13",
+      "query": "Uniqueness of limits in a Hausdorff space: if a function tends to both a and b along a nontrivial filter then a = b.",
+      "relevant_decls": ["tendsto_nhds_unique", "tendsto_nhds_unique'"]
+    },
+    {
+      "id": "Q14",
+      "query": "Mean value theorem: find c in the open interval (a, b) with deriv f c = (f b - f a) / (b - a).",
+      "relevant_decls": ["exists_deriv_eq_slope", "exists_deriv_eq_slope'"]
+    },
+    {
+      "id": "Q15",
+      "query": "How does a nonnegative second derivative on a real interval imply convexity of f on the interval?",
+      "relevant_decls": ["convexOn_of_deriv2_nonneg", "convexOn_of_deriv2_nonneg'"]
+    },
+    {
+      "id": "Q16",
+      "query": "A positive derivative makes a real function strictly monotone on a convex domain or on the whole real line.",
+      "relevant_decls": ["strictMonoOn_of_deriv_pos", "strictMono_of_deriv_pos"]
+    },
+    {
+      "id": "Q17",
+      "query": "Measure of a disjoint union of two measurable sets: μ (s ∪ t) = μ s + μ t.",
+      "relevant_decls": ["MeasureTheory.measure_union", "MeasureTheory.measure_union'", "MeasureTheory.measure_union₀", "MeasureTheory.measure_union₀'"]
+    },
+    {
+      "id": "Q18",
+      "query": "What is the variance of the sum X + Y of square integrable random variables, with and without independence?",
+      "relevant_decls": ["ProbabilityTheory.variance_add", "ProbabilityTheory.IndepFun.variance_add"]
+    },
+    {
+      "id": "Q19",
+      "query": "Pascal's identity for binomial coefficients: expand n + 1 choose k + 1 as the sum of two adjacent coefficients in row n.",
+      "relevant_decls": ["Nat.choose_succ_succ", "Nat.choose_succ_succ'", "Nat.choose_succ_left", "Nat.choose_succ_right"]
+    },
+    {
+      "id": "Q20",
+      "query": "Why is the quadratic form of a positive semidefinite matrix A nonnegative for every vector x, and does this characterize positive semidefiniteness for Hermitian matrices?",
+      "relevant_decls": ["Matrix.PosSemidef.dotProduct_mulVec_nonneg", "Matrix.posSemidef_iff_dotProduct_mulVec", "Matrix.PosSemidef.of_dotProduct_mulVec_nonneg"]
+    }
+  ]
+}

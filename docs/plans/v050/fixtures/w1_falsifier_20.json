@@ -1,0 +1,25 @@
+{
+  "schema_version": "ar.w1_falsifier.v1",
+  "items": [
+    {"id": "T1", "group": "T", "lean_statement": "∀ x : ℝ, 2 * x - 1 ≤ x ^ 2"},
+    {"id": "T2", "group": "T", "lean_statement": "∀ x : Fin 3 → ℝ, |x 1| ≤ ‖x‖"},
+    {"id": "T3", "group": "T", "lean_statement": "∀ x : EuclideanSpace ℝ (Fin 2), 0 ≤ ‖x‖ ^ 2"},
+    {"id": "T4", "group": "T", "lean_statement": "∀ A : Matrix (Fin 2) (Fin 2) ℝ, Matrix.PosSemidef A → 0 ≤ Matrix.trace A"},
+    {"id": "T5", "group": "T", "lean_statement": "∀ x : Fin 3 → ℝ, (∀ i, 0 ≤ x i) → (∑ i, x i) = 1 → 2 * x 0 + x 1 ≤ 2"},
+    {"id": "T6", "group": "T", "lean_statement": "∀ a b c d : ℕ, a ≤ c → b ≤ d → min (1 + a) (2 + b) ≤ min (1 + c) (2 + d)"},
+    {"id": "F1", "group": "F", "hard_prunable": true, "lean_statement": "∀ n : ℕ, n > 2 → n * n < 2 * n + 3"},
+    {"id": "F2", "group": "F", "hard_prunable": true, "lean_statement": "∀ n : ℕ, n = 0"},
+    {"id": "F3", "group": "F", "hard_prunable": true, "lean_statement": "∀ A : Matrix (Fin 2) (Fin 2) ℝ, A.PosSemidef → 0 ≤ A 0 1"},
+    {"id": "F4", "group": "F", "hard_prunable": true, "lean_statement": "∀ x : EuclideanSpace ℝ (Fin 2), ‖x‖ ≤ 1 → x 0 + x 1 ≤ 1"},
+    {"id": "F5", "group": "F", "hard_prunable": true, "lean_statement": "∀ x : Fin 3 → ℝ, (∀ i, 0 ≤ x i) → (∑ i, x i) = 1 → (∑ i, (x i) ^ 2) ≥ 1 / 2"},
+    {"id": "D1", "group": "D", "defect_class": "infeasible_hypotheses", "evidence_kind": "exact_unsat", "lean_statement": "∀ x : Fin 3 → ℝ, (∀ i, 1 ≤ x i) → (∑ i, x i) = 1 → x 0 ≤ 0"},
+    {"id": "D2", "group": "D", "defect_class": "boundary_only_failure", "evidence_kind": "numerical_violation", "lean_statement": "∀ (f : ℝ → ℝ) (x : ℝ), ConvexOn ℝ Set.univ f → f 0 = 0 → 0 < f 1 → 0 ≤ x → f 1 ≤ (f (1 + x) - f 1) / x"},
+    {"id": "D3", "group": "D", "defect_class": "direction_inverted", "evidence_kind": "numerical_violation", "lean_statement": "∀ f : ℝ → ℝ, ConvexOn ℝ Set.univ f → f 0 = 0 → 1 ≤ f 1 → f 0 ≥ (f (-1) + f 1) / 2"},
+    {"id": "D4", "group": "D", "defect_class": "general_numeric_violation", "evidence_kind": "numerical_violation", "lean_statement": "∀ u : Fin 2 → ℝ, (∀ i, -1 ≤ u i ∧ u i ≤ 1) → ∃ y : ℝ, 0 ≤ y ∧ y ≤ 1 ∧ y + u 0 ≤ 1 / 2 ∧ y - u 0 ≥ 1 / 2"},
+    {"id": "D5", "group": "D", "lean_statement": "∀ u : ℝ, ∃ y : ℝ, y = u"},
+    {"id": "U1", "group": "U", "lean_statement": "∀ s : Set ℝ, IsCompact s → IsClosed s"},
+    {"id": "U2", "group": "U", "lean_statement": "∀ (s : Set ℝ) (f : ℝ → ℝ), IsCompact s → Continuous f → IsCompact (f '' s)"},
+    {"id": "U3", "group": "U", "lean_statement": "∀ (C : Type) [CategoryTheory.Category.{0} C] (X : C), Nonempty (Quiver.Hom X X)"},
+    {"id": "U4", "group": "U", "lean_statement": "∀ (μ : MeasureTheory.Measure ℝ) (s t : Set ℝ), s ⊆ t → μ s ≤ μ t"}
+  ]
+}
