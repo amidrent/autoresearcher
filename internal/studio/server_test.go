@@ -3,11 +3,14 @@ package studio
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -15,6 +18,7 @@ import (
 
 	studioui "autoresearcher/apps/studio"
 	"autoresearcher/internal/admission"
+	"autoresearcher/internal/proof"
 )
 
 type apiFixture struct {
@@ -161,6 +165,101 @@ func TestServerSharedMatrixAndWorklog(t *testing.T) {
 	equal(t, list.Capabilities.HintWrites, true)
 	equal(t, list.Runs[0].EffectiveBudget, Budget{1, 5})
 	equal(t, list.Runs[0].WavesDisplay, 1)
+}
+
+func TestLeanSourceMatchesDocumentAndDigest(t *testing.T) {
+	a := testAPI(t, true)
+	const file = "Solution/Core/Main.lean"
+	const source = exampleSolution + `/-ok-/
+def token : Nat := 1
+lemma g (signature : Fin n -> Int) : signature = signature := rfl
+`
+	a.x.write(t, mainSolution, source)
+	for _, verified := range []bool{false, true} {
+		if verified {
+			a.x.proofWithSource(t, source)
+		}
+		equal(t, scanned(t, a.s.scanner, a.x.id).HistoricalComplete, verified)
+		for _, session := range []Session{a.owner, a.advisor} {
+			idx := decodeResponse[LeanIndex](t, a.call(session, "GET {run}/lean", "", 200))
+			equal(t, idx.Sources[file], source)
+			equal(t, idx.FileDigests[file], sha([]byte(idx.Sources[file])))
+			doc := a.call(session, "GET {run}/documents/"+file, "", 200)
+			equal(t, doc.Body.String(), source)
+			equal(t, doc.Header().Get("X-Artifact-SHA256"), idx.FileDigests[file])
+		}
+	}
+}
+
+func assertProjectionKeys(t *testing.T, raw json.RawMessage, fields string) {
+	t.Helper()
+	var object map[string]json.RawMessage
+	mustOK(t, json.Unmarshal(raw, &object))
+	equal(t, strings.Join(slices.Sorted(maps.Keys(object)), " "), fields)
+}
+
+func TestProofProjectionWireAndAdvisorPrivacy(t *testing.T) {
+	a := testAPI(t, true)
+	a.x.proof(t)
+	before := a.s.revisions(t.Context())
+	w := warningFixture(t, "b01:n", 1)
+	w.Detail = `private-diagnostic /tmp/private-proof var/private/proof C:\private-proof controller_tab_id=hidden-control-tab`
+	a.x.write(t, proofDir+warningLog, warningLines(t, w))
+	a.x.graph(t, proof.ProofNode{LeanNode: proof.LeanNode{ID: w.NodeID}, NodeRevision: w.NodeRevision,
+		LeanDeclID: exampleTarget, LiveSourcePath: "/tmp/private-proof"})
+	a.x.critic(t, "1_l01_r0.json", proof.CriticReviewRecord{WaveEpoch: 1, BranchID: "b01", Verdict: "REVISE_SKETCH"})
+	a.x.provenance(t, attributionFixture(t, "tier_32b", 125, 3))
+	equal(t, slices.Equal(before, a.s.revisions(t.Context())), false)
+	// Unknown metadata and unsafe directory entry names must not be reflected
+	// through the older shared run projection or a file error, either.
+	problem := a.x.signed.P
+	problem.Statement = "Review /tmp/private-proof\ncontroller_tab_id=hidden-control-tab\nsignature: private-sig"
+	a.x.json(t, admission.ProblemPath, problem)
+	a.x.write(t, metaFile, `{"status":"proved","signature":"private-sig","controller_tab_id":"hidden-control-tab",
+		"sources":{"untrusted":"signature: private-sig"},
+		"raw_payload":"private-payload","candidate_point":{"x":"hidden-coordinate"},"secret":"private-field",
+		"diagnostics":["/tmp/private-proof","var/private/private-proof","C:\\private-proof","controller_tab_id=hidden-control-tab","signature: private-sig"]}`)
+	a.x.write(t, proofDir+criticDir+"/private-filename.json", `{"signature":"private-sig"}`)
+	for _, session := range []Session{a.owner, a.advisor} {
+		for _, route := range []string{"/api/runs", "{run}", "{run}/worklog", "{run}/lean", "{run}/hints", "{run}/annotations", "{run}/verdicts"} {
+			res := a.call(session, "GET "+route, "", 200)
+			noLeak(t, res.Body.Bytes())
+			for _, forbidden := range []string{"private-", "hidden-", "internal-model", "privatecall", "controller_tab_id", "candidate_point",
+				"verified_leaf_bindings", "raw_payload", "cumulative_cu_milli", "/tmp/", "var/private/", a.x.dir,
+				base64.StdEncoding.EncodeToString([]byte("private-review-signature")), base64.StdEncoding.EncodeToString([]byte("private-proof-signature"))} {
+				if strings.Contains(res.Body.String(), forbidden) {
+					t.Fatalf("%s %s: leaked %q", session.User.Role, route, forbidden)
+				}
+			}
+		}
+	}
+	wire := decodeResponse[struct {
+		Warnings []json.RawMessage `json:"falsify_warnings"`
+		Reviews  []json.RawMessage `json:"critic_reviews"`
+		Summary  json.RawMessage   `json:"open_prover_summary"`
+		Notices  []string          `json:"optional_projection_warnings"`
+	}](t, a.call(a.advisor, "GET {run}", "", 200))
+	equal(t, len(wire.Warnings), 1)
+	equal(t, len(wire.Reviews), 1)
+	equal(t, len(wire.Notices), 1)
+	assertProjectionKeys(t, wire.Warnings[0], "branch_id defect_class detail lean_statement_sha256 mapped_decl node_id node_revision normalized_margin warning_id")
+	assertProjectionKeys(t, wire.Reviews[0], "branch_id critic_family finding_count revision summary verdict wave_epoch")
+	assertProjectionKeys(t, wire.Summary, "colab_calls colab_verified_leaves models total_colab_cu")
+	var summary struct{ Models []json.RawMessage }
+	mustOK(t, json.Unmarshal(wire.Summary, &summary))
+	equal(t, len(summary.Models), 1)
+	assertProjectionKeys(t, summary.Models[0], "calls cumulative_cu effective_dtype gpu model_id model_revision_sha verified_leaves")
+	events := decodeResponse[[]WorkEvent](t, a.call(a.advisor, "GET {run}/worklog", "", 200))
+	byKind := map[string]WorkEvent{}
+	for _, e := range events {
+		byKind[e.Kind] = e
+	}
+	equal(t, byKind["soft_warning"].Stage, 4)
+	equal(t, byKind["soft_warning"].Declaration, exampleTarget)
+	equal(t, byKind["soft_warning"].Summary, "SOFT_WARNING · direction_inverted · normalized margin 0.125")
+	equal(t, byKind["critic_review"].Summary, "Pre-Lean Critic · b01 r0 · REVISE_SKETCH")
+	equal(t, byKind["critic_review"].Wave, 1)
+	a.call(a.advisor, "GET /api/audit", "", 403)
 }
 
 func (a *apiFixture) collaborate(s Session) {

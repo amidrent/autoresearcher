@@ -2,15 +2,18 @@ package studio
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,6 +27,7 @@ import (
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
 	"autoresearcher/internal/pipeline"
+	"autoresearcher/internal/proof"
 	"autoresearcher/internal/v6/verifier"
 )
 
@@ -47,6 +51,14 @@ const (
 	refereeReport = "07_referee/REFEREE_AUDIT.md"
 	defenseFile   = "07_referee/DEFENSE_RU.md"
 	maxRunBytes   = 256 << 20
+
+	// Relative to the pinned proof directory, never part of the evidence inventory.
+	warningLog         = "falsify_warnings.jsonl"
+	proofGraph         = "proof_graph.json"
+	provenanceFile     = "proof_provenance.json"
+	criticDir          = "critic_reviews"
+	maxProjectionBytes = 4 << 20
+	maxWarnings        = 500
 )
 
 var (
@@ -54,7 +66,14 @@ var (
 	errRotation   = errors.New("run artifact rotated")
 	errConflict   = errors.New("artifact integrity conflict")
 	runtimeWords  = regexp.MustCompile("(?i), session `[^`\\n]+`|/home/[^\\s\"'`]*|\\b(?:herdr|bb|ssh|cloud-worker|cloud-hub|hc-space)\\b")
-	runtimeFields = regexp.MustCompile(`(?i)\b(?:session_id|worker_template|(?:\w+_)?signature|sandbox_backend)\b`)
+	runtimeFields = regexp.MustCompile(`(?i)\b(?:session_id|worker_template|sandbox_backend)\b`)
+	signatureWord = regexp.MustCompile(`(?i)\b(?:\w+_)?signature\b`)
+	privateField  = regexp.MustCompile(`(?i)\b(?:\w+_)?(?:tab_id|signatures?|payload|candidate_points?|verified_leaf_bindings|secrets?|token|password|api_key|private_key)\b`)
+	privateValue  = regexp.MustCompile(privateField.String() + `["']?\s*[:=][^\n]*`)
+	hostPath      = regexp.MustCompile(`(?i)(^|[\s=:"'\x60(\[{,])(?:[a-z]:[/\\]|\\\\[^\s\\]+\\|(?:~|\.\.?)?/[^/\s"'\x60]+/|var/private/)[^\s"'\x60]*`)
+	publicID      = regexp.MustCompile(`^[\p{L}\p{M}\p{N}_.:'-]{1,256}$`)
+	helperPath    = regexp.MustCompile(`^[\p{L}\p{M}\p{N}_'/-]+$`)
+	helperDecl    = regexp.MustCompile(`^[\p{L}_][\p{L}\p{M}\p{N}_'!?]*(?:\.[\p{L}_][\p{L}\p{M}\p{N}_'!?]*)*$`)
 	stageFiles    = [7][]string{
 		{admission.ProblemPath, admission.ChallengePath}, {admission.ClearancePath},
 		{admission.ScriptPath, admission.ReceiptPath, admission.ScorecardPath},
@@ -65,8 +84,16 @@ var (
 )
 
 func sha(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
-func cleanText(text string) string {
+func cleanRuntime(text string) string {
 	return runtimeFields.ReplaceAllString(runtimeWords.ReplaceAllString(text, ""), "")
+}
+
+func cleanText(text string) string {
+	return signatureWord.ReplaceAllString(cleanRuntime(text), "")
+}
+
+func publicKey(k string) bool {
+	return cleanText(k) == k && !privateField.MatchString(k) && !hostPath.MatchString(k)
 }
 
 // Project only after binding checks. Never scrub an encoded JSON string (an
@@ -74,14 +101,15 @@ func cleanText(text string) string {
 func cleanValue(v any) any {
 	switch x := v.(type) {
 	case string:
-		return cleanText(x)
+		x = privateValue.ReplaceAllString(x, "…")
+		return cleanText(hostPath.ReplaceAllString(x, "${1}…"))
 	case []any:
 		for i, e := range x {
 			x[i] = cleanValue(e)
 		}
 	case map[string]any:
 		for k, e := range x {
-			if cleanText(k) != k {
+			if !publicKey(k) {
 				delete(x, k)
 				continue
 			}
@@ -300,10 +328,59 @@ type RunSummary struct {
 	Running            bool           `json:"running"`
 }
 
+// These read-only views are not proof receipts. Never embed producer records:
+// they also carry candidate points, signatures, tab IDs and leaf bindings.
+type FalsifyWarningProjection struct {
+	WarningID           string  `json:"warning_id"`
+	BranchID            string  `json:"branch_id"`
+	NodeID              string  `json:"node_id"`
+	NodeRevision        int     `json:"node_revision"`
+	LeanStatementSHA256 string  `json:"lean_statement_sha256"`
+	DefectClass         string  `json:"defect_class"`
+	NormalizedMargin    float64 `json:"normalized_margin"`
+	Detail              string  `json:"detail"`
+	MappedDecl          string  `json:"mapped_decl"`
+}
+
+type CriticReviewProjection struct {
+	WaveEpoch    int    `json:"wave_epoch"`
+	BranchID     string `json:"branch_id"`
+	Revision     int    `json:"revision"`
+	Verdict      string `json:"verdict"`
+	CriticFamily string `json:"critic_family"`
+	FindingCount int    `json:"finding_count"`
+	Summary      string `json:"summary"`
+}
+
+type OpenProverModelProjection struct {
+	ModelID          string  `json:"model_id"`
+	ModelRevisionSHA string  `json:"model_revision_sha"`
+	GPU              string  `json:"gpu"`
+	EffectiveDtype   string  `json:"effective_dtype"`
+	Calls            int     `json:"calls"`
+	VerifiedLeaves   int     `json:"verified_leaves"`
+	CumulativeCU     float64 `json:"cumulative_cu"`
+}
+
+type OpenProverSummary struct {
+	Models              []OpenProverModelProjection `json:"models"`
+	TotalColabCU        float64                     `json:"total_colab_cu"`
+	ColabCalls          int                         `json:"colab_calls"`
+	ColabVerifiedLeaves int                         `json:"colab_verified_leaves"`
+}
+
+type proofProjection struct {
+	FalsifyWarnings            []FalsifyWarningProjection `json:"falsify_warnings,omitempty"`
+	CriticReviews              []CriticReviewProjection   `json:"critic_reviews,omitempty"`
+	OpenProverSummary          *OpenProverSummary         `json:"open_prover_summary,omitempty"`
+	OptionalProjectionWarnings []string                   `json:"optional_projection_warnings,omitempty"`
+}
+
 // A snapshot owns the bytes it hashed. Serving a document never reopens a
 // pathname after verification. Only the explicitly projected DTOs go on wire.
 type snapshot struct {
 	RunSummary
+	proofProjection
 	Files        map[string]string `json:"files"`
 	Fingerprints map[int]string    `json:"fingerprints"`
 	Claims       []PaperClaim      `json:"claims"`
@@ -394,9 +471,17 @@ func proofFilesPresent(root *os.Root) bool {
 	}
 	defer proof.Close()
 	found := false
-	_ = fs.WalkDir(proof.FS(), ".", func(_ string, d fs.DirEntry, err error) error {
+	_ = fs.WalkDir(proof.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		// Optional observations alone are not proof progress.
+		switch path {
+		case criticDir, warningLog, proofGraph, provenanceFile:
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if d.Type().IsRegular() {
 			found = true
@@ -767,6 +852,254 @@ func (r *snapshot) project() {
 	r.Claims = r.lean.Claims
 }
 
+// Optional inputs never reach raw, Files, the stage machine or verdict
+// fingerprints. Charge even malformed data against a single per-scan budget.
+type projectionBudget int64
+
+func (b *projectionBudget) read(root *os.Root, name string) ([]byte, error) {
+	raw, err := readArtifact(root, name, int64(*b))
+	*b -= projectionBudget(len(raw))
+	return raw, err
+}
+
+func (p *proofProjection) warn(message string) {
+	// Only static labels, never errors, directory entries or producer text.
+	if !slices.Contains(p.OptionalProjectionWarnings, message) {
+		p.OptionalProjectionWarnings = append(p.OptionalProjectionWarnings, message)
+	}
+}
+
+func (p *proofProjection) unavailable(label string, err error, expected bool) {
+	if err != nil && (expected || !errors.Is(err, fs.ErrNotExist)) {
+		p.warn(label + " unavailable or over the projection budget.")
+	}
+}
+
+func (p *proofProjection) capture(root *os.Root, id string) {
+	stage, err := openChild(root, "04_proof")
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		p.warn("Proof projections unavailable.")
+		return
+	}
+	defer stage.Close()
+	budget := projectionBudget(maxProjectionBytes)
+	prov, provErr := budget.read(stage, provenanceFile)
+	graph, graphErr := budget.read(stage, proofGraph)
+	log, logErr := budget.read(stage, warningLog)
+	var v2, expectReviews bool
+	if provErr == nil {
+		v2, expectReviews = p.provenance(prov, id)
+	}
+	var nodes map[string]*proof.ProofNode
+	if graphErr == nil {
+		nodes = p.graphNodes(graph)
+	}
+	if logErr == nil {
+		p.warnings(log, nodes)
+	}
+	reviewsErr := p.reviews(stage, id, &budget)
+	// Older runs may have a graph and v1 provenance but no advisory logs.
+	// The producer creates the review directory lazily, not on every run.
+	current := v2 || logErr == nil || reviewsErr == nil
+	p.unavailable("Proof provenance", provErr, current)
+	p.unavailable("Proof graph", graphErr, current)
+	p.unavailable("Falsifier log", logErr, current)
+	p.unavailable("Critic reviews", reviewsErr, expectReviews)
+}
+
+func (p *proofProjection) graphNodes(raw []byte) map[string]*proof.ProofNode {
+	var graph proof.ProofGraph
+	if jsonv2.Unmarshal(raw, &graph) != nil || graph.Nodes == nil || graph.SchemaVersion != proof.ProofGraphSchema {
+		p.warn("Malformed proof graph.")
+		return nil
+	}
+	latest := make(map[string]*proof.ProofNode, len(graph.Nodes))
+	for i := range graph.Nodes {
+		n := &graph.Nodes[i]
+		if n.ID == "" || n.NodeRevision < 1 {
+			p.warn("Malformed proof graph node.")
+			continue
+		}
+		old := latest[n.ID]
+		switch {
+		case old == nil || n.NodeRevision > old.NodeRevision:
+			latest[n.ID] = n
+		case n.NodeRevision == old.NodeRevision:
+			p.warn("Ambiguous proof graph revision.")
+			latest[n.ID] = &proof.ProofNode{NodeRevision: n.NodeRevision}
+		}
+	}
+	return latest
+}
+
+func publicIdentifier(s string) bool {
+	return publicID.MatchString(s) && publicKey(s)
+}
+
+func publicWarningNode(w proof.FalsifyWarning) bool {
+	if publicIdentifier(w.NodeID) {
+		return true
+	}
+	// helperGate uses <branch>:Solution/<module>.lean#<decl>. Bind the
+	// prefix to the branch already checked by FalsifyWarning.Validate.
+	rest, ok := strings.CutPrefix(w.NodeID, w.BranchID+":Solution/")
+	if !ok || len(w.NodeID) > 256 || !publicKey(w.NodeID) || hostPath.MatchString(rest) {
+		return false
+	}
+	module, decl, ok := strings.Cut(rest, ".lean#")
+	return ok && fs.ValidPath(module) && helperPath.MatchString(module) && helperDecl.MatchString(decl)
+}
+
+func mappedDeclaration(w proof.FalsifyWarning, n *proof.ProofNode) string {
+	if n == nil || n.NodeRevision != w.NodeRevision || n.Status == "superseded" ||
+		n.BranchID != "" && n.BranchID != w.BranchID || n.LeanStatementSHA256 != "" && n.LeanStatementSHA256 != w.LeanStatementSHA256 {
+		return ""
+	}
+	decl := cmp.Or(n.LeanDeclID, n.Name)
+	if !publicIdentifier(decl) {
+		return ""
+	}
+	return decl
+}
+
+func (p *proofProjection) warnings(raw []byte, nodes map[string]*proof.ProofNode) {
+	for line := range bytes.Lines(raw) {
+		if len(p.FalsifyWarnings) == maxWarnings {
+			p.warn("Only the first 500 falsifier warnings are shown.")
+			break
+		}
+		var w proof.FalsifyWarning
+		if jsonv2.Unmarshal(line, &w) != nil || w.Validate() != nil || !publicWarningNode(w) {
+			p.warn("Malformed falsifier warning.")
+			continue
+		}
+		// The producer emits two fixed explanations. Never relay arbitrary
+		// diagnostics (which can include paths, coordinates or secrets).
+		detail := ""
+		switch w.Detail {
+		case "hypotheses unsatisfiable", "numerical evidence only; not a kernel refutation":
+			detail = w.Detail
+		}
+		p.FalsifyWarnings = append(p.FalsifyWarnings, FalsifyWarningProjection{
+			WarningID: w.WarningID, BranchID: w.BranchID, NodeID: w.NodeID, NodeRevision: w.NodeRevision,
+			LeanStatementSHA256: w.LeanStatementSHA256, DefectClass: w.DefectClass, NormalizedMargin: w.NormalizedMargin,
+			Detail: detail, MappedDecl: mappedDeclaration(w, nodes[w.NodeID]),
+		})
+	}
+}
+
+func reviewFiles(dir *os.Root) ([]string, error) {
+	f, err := dir.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// Bound directory metadata too, including empty and non-JSON files.
+	const maxEntries = 4096
+	names, err := f.Readdirnames(maxEntries + 1)
+	if err != nil && !errors.Is(err, io.EOF) || len(names) > maxEntries {
+		return nil, errArtifact
+	}
+	names = slices.DeleteFunc(names, func(name string) bool { return !strings.HasSuffix(name, ".json") })
+	if len(names) == 0 {
+		return nil, fs.ErrNotExist
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+func (p *proofProjection) reviews(stage *os.Root, id string, budget *projectionBudget) error {
+	dir, err := openChild(stage, criticDir)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	names, err := reviewFiles(dir)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		raw, err := budget.read(dir, name)
+		if err != nil {
+			p.warn("Critic review unavailable or over the projection budget.")
+			continue
+		}
+		var review proof.CriticReviewRecord
+		if jsonv2.Unmarshal(raw, &review) != nil || review.RunID != id || review.Validate() != nil {
+			p.warn("Malformed critic review.")
+			continue
+		}
+		p.CriticReviews = append(p.CriticReviews, projectReview(review))
+	}
+	slices.SortStableFunc(p.CriticReviews, func(a, b CriticReviewProjection) int {
+		return cmp.Or(cmp.Compare(a.WaveEpoch, b.WaveEpoch), cmp.Compare(a.BranchID, b.BranchID), cmp.Compare(a.Revision, b.Revision))
+	})
+	return nil
+}
+
+func projectReview(r proof.CriticReviewRecord) CriticReviewProjection {
+	// Only the producer-validated categories, never free-form finding text.
+	categories := []string{}
+	for _, f := range r.Findings {
+		if !slices.Contains(categories, f.Category) {
+			categories = append(categories, f.Category)
+		}
+	}
+	summary := strings.ReplaceAll(strings.Join(categories, ", "), "_", " ")
+	if summary == "" {
+		summary = "No findings reported"
+	}
+	return CriticReviewProjection{WaveEpoch: r.WaveEpoch, BranchID: r.BranchID, Revision: r.Revision,
+		Verdict: r.Verdict, CriticFamily: r.CriticFamily, FindingCount: len(r.Findings), Summary: summary}
+}
+
+func (p *proofProjection) provenance(raw []byte, id string) (v2, expectReviews bool) {
+	var envelope proof.ProofEnvelope
+	if jsonv2.Unmarshal(raw, &envelope) != nil || envelope.Provenance.RunID != id {
+		p.warn("Malformed proof provenance.")
+		return false, false
+	}
+	prov := envelope.Provenance
+	switch prov.SchemaVersion {
+	case proof.ProofProvenanceSchemaV1:
+		return false, false
+	case proof.ProofProvenanceSchema:
+		if len(prov.OpenProverModels) != 0 {
+			p.OpenProverSummary = summarizeModels(prov.OpenProverModels)
+			if p.OpenProverSummary == nil {
+				p.warn("Malformed open-prover attribution.")
+			}
+		}
+		return true, prov.CriticReviewsSHA256 != ""
+	default:
+		p.warn("Unknown proof provenance version.")
+		return false, false
+	}
+}
+
+func summarizeModels(models []proof.OpenProverAttribution) *OpenProverSummary {
+	var totalMilli int64
+	s := &OpenProverSummary{}
+	for _, m := range models {
+		// Validate pins the public model/GPU tuple and bounds leaves by calls.
+		if m.Validate() != nil || m.Calls > math.MaxInt-s.ColabCalls || m.CumulativeCUMilli > math.MaxInt64-totalMilli {
+			return nil
+		}
+		totalMilli += m.CumulativeCUMilli
+		s.ColabCalls += m.Calls
+		s.ColabVerifiedLeaves += m.VerifiedLeaves
+		s.Models = append(s.Models, OpenProverModelProjection{
+			ModelID: m.ModelID, ModelRevisionSHA: m.ModelRevisionSHA, GPU: m.GPU, EffectiveDtype: m.EffectiveDtype,
+			Calls: m.Calls, VerifiedLeaves: m.VerifiedLeaves, CumulativeCU: float64(m.CumulativeCUMilli) / 1000,
+		})
+	}
+	s.TotalColabCU = float64(totalMilli) / 1000
+	return s
+}
+
 func (s *Scanner) Scan(id string) (*snapshot, error) {
 	root, err := s.open(id)
 	if err != nil {
@@ -776,6 +1109,7 @@ func (s *Scanner) Scan(id string) (*snapshot, error) {
 	r := scanEvidence(root, id)
 	r.Eligible = s.eligible(r)
 	r.project()
+	r.proofProjection.capture(root, id)
 	return r, nil
 }
 
@@ -835,6 +1169,15 @@ func documentPath(name string) string {
 	return documentPaths[name]
 }
 
+// Both Lean endpoints serve the same source. Keep the legacy runtime scrub
+// for in-progress edits, but never treat Lean identifiers as metadata fields.
+func (r *snapshot) leanSource(source string) string {
+	if r.Stages[4] == "complete" {
+		return source
+	}
+	return cleanRuntime(source)
+}
+
 func (r *snapshot) document(name string) ([]byte, string, error) {
 	path := documentPath(name)
 	if path == "" {
@@ -847,7 +1190,9 @@ func (r *snapshot) document(name string) ([]byte, string, error) {
 	if r.docConflict(path) {
 		return nil, "", errConflict
 	}
-	if path != pdfFile {
+	if strings.HasSuffix(path, ".lean") {
+		b = []byte(r.leanSource(string(b)))
+	} else if path != pdfFile {
 		b = []byte(cleanText(string(b)))
 	}
 	return b, r.Files[path], nil
@@ -924,6 +1269,19 @@ func (r *snapshot) declarationEvents() []WorkEvent {
 
 func (r *snapshot) proofProgress() []WorkEvent {
 	events := []WorkEvent{}
+	for _, warning := range r.FalsifyWarnings {
+		detail := fmt.Sprintf("%s · %s r%d", warning.BranchID, warning.NodeID, warning.NodeRevision)
+		if warning.Detail != "" {
+			detail += " · " + warning.Detail
+		}
+		events = append(events, WorkEvent{Kind: "soft_warning", Stage: 4, Declaration: warning.MappedDecl, Detail: detail,
+			Summary: fmt.Sprintf("SOFT_WARNING · %s · normalized margin %g", warning.DefectClass, warning.NormalizedMargin)})
+	}
+	for _, review := range r.CriticReviews {
+		events = append(events, WorkEvent{Kind: "critic_review", Stage: 4, Wave: review.WaveEpoch,
+			Summary: fmt.Sprintf("Pre-Lean Critic · %s r%d · %s", review.BranchID, review.Revision, review.Verdict),
+			Detail:  fmt.Sprintf("%s · findings: %d · %s", review.CriticFamily, review.FindingCount, review.Summary)})
+	}
 	if r.Stages[3] != "missing" {
 		detail := r.declaration(r.problem.ChallengeDecl) + "\n→\n" + r.declaration(r.problem.TargetDecl)
 		events = append(events, WorkEvent{Kind: "comparison", Stage: 4, Summary: "Challenge vs Solution", Detail: detail, Wave: r.WavesDisplay})

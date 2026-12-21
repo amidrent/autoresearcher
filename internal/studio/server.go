@@ -301,7 +301,7 @@ func (s *Server) runs(r *http.Request) (any, error) {
 		}
 		list = append(list, run.RunSummary)
 	}
-	return map[string]any{"runs": list, "capabilities": s.capabilities()}, nil
+	return map[string]any{"runs": projection(list), "capabilities": s.capabilities()}, nil
 }
 
 func (s *Server) run(r *http.Request) (any, error) {
@@ -320,7 +320,22 @@ func (s *Server) lean(r *http.Request) (any, error) {
 	if run.leanConflict() {
 		return nil, errConflict
 	}
-	return projection(run.lean), nil
+	// Only this typed source map bypasses metadata redaction. An arbitrary
+	// "sources" key in a diagnostic must not grant the same exemption.
+	idx := run.lean
+	idx.Sources = nil
+	view, ok := projection(idx).(map[string]any)
+	if !ok {
+		return nil, errConflict
+	}
+	sources := make(map[string]string, len(run.lean.Sources))
+	for file, source := range run.lean.Sources {
+		if publicKey(file) {
+			sources[file] = run.leanSource(source)
+		}
+	}
+	view["sources"] = sources
+	return view, nil
 }
 
 func (s *Server) document(w http.ResponseWriter, r *http.Request) {
@@ -556,7 +571,8 @@ func (s *Server) revisions(ctx context.Context) []string {
 			continue
 		}
 		hints, _ := s.hints.list(id)
-		data, _ := json.Marshal([]any{id, r.Files, r.Stages, r.Eligible, s.runner.Running(id), hints})
+		// Advisory changes refresh both detail and history, not evidence fingerprints.
+		data, _ := json.Marshal([]any{id, r.Files, r.Stages, r.Eligible, s.runner.Running(id), hints, r.proofProjection})
 		versions = append(versions, sha(data))
 	}
 	return versions
