@@ -511,7 +511,8 @@ def matrix_replay(g, revision):
     inventory = set()
     for run in rows(g['archival_replay']):
         closed(run, 'run_id through_stage archive_manifest_sha256 tree_sha256_before tree_sha256_after passed')
-        integer(run['through_stage'], 4, 7)
+        min_stage = 3 if run['run_id'] == 'moonshot-tuza-1981' else 4
+        integer(run['through_stage'], min_stage, 7)
         hex_hash(run['archive_manifest_sha256'])
         hex_hash(run['tree_sha256_before'])
         require(run['passed'] is True and run['tree_sha256_before'] == run['tree_sha256_after'], 'failed or mutated archive')

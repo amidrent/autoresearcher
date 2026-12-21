@@ -303,6 +303,33 @@ func TestColabCLIResolvesMissingHome(t *testing.T) {
 	}
 }
 
+func TestColabAssignment503ObservedCLIError(t *testing.T) {
+	matrix, err := LoadColabRuntimeMatrix()
+	must(t, err)
+	observed := "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Service Unavailable"
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want error
+	}{
+		{"observed-cli-503", observed, errCapacity503},
+		{"http-503", "HTTP 503", errCapacity503},
+		{"forbidden", "403 Forbidden", errColabCLI},
+		{"colab-unauthorized", "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Unauthorized", errColabCLI},
+		{"generic-unavailable", "Service Unavailable", errColabCLI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &ColabCUController{matrix: matrix, invoke: func(context.Context, string, ...string) ([]byte, error) {
+				return []byte(tc.raw), errors.New("CLI failed")
+			}}
+			_, err := c.command(t.Context(), "new", "-s", "ar-leaf-aaaaaaaa-bbbbbbbb", "--gpu", "H100")
+			if !errors.Is(err, tc.want) {
+				t.Fatal(tc.name, err)
+			}
+		})
+	}
+}
+
 func TestColabRoutingAllocationAndGuard(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

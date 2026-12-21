@@ -21,7 +21,7 @@ import (
 var (
 	errColabCLI    = errors.New("Colab command failed")
 	errCapacity503 = errors.New("Colab assignment HTTP 503")
-	assignment503  = regexp.MustCompile(`(?i)\b(?:HTTP(?:/[0-9.]+)?\s+503|503 (?:server error|service unavailable)|status(?: code)?[: =]+503)\b`)
+	assignment503  = regexp.MustCompile(`(?i)\b(?:HTTP(?:/[0-9.]+)?\s+503|503 (?:server error|service unavailable)|status(?: code)?[: =]+503|ColabRequestError[^\n]*:\s*Service Unavailable)\b`)
 )
 
 type ColabUsage struct {
