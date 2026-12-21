@@ -39,6 +39,7 @@ key_paths = TRANSPORT["key_paths"]
 TransportFailure = TRANSPORT["TransportFailure"]
 diagnostic = TRANSPORT["diagnostic"]
 canonical = TRANSPORT["canonical"]
+pretty_json = TRANSPORT["pretty_json"]
 oauth_values = TRANSPORT["oauth_values"]
 write_private_json = TRANSPORT["write_private_json"]
 agy_config_mounts = TRANSPORT["agy_config_mounts"]
@@ -225,8 +226,8 @@ def stage(raw, role, evidence):
         with path.open("xb") as out:
             out.write(files[name])
     check_evidence(role, bindings, files)
-    with (evidence / "input.json").open("xb") as out:
-        out.write(canonical(request))
+    with os.fdopen(os.open(evidence / "input.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+        out.write(pretty_json(request))
     return bindings
 
 

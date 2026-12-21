@@ -1,6 +1,7 @@
 """Offline Herdr protocol and opt-in host mount-namespace proof."""
 
 import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -87,7 +88,8 @@ if args[0] == 'Autoresearcher':
     src = stage / 'input.json'
     if stage.stat().st_mode & 0o777 != 0o700 or src.stat().st_mode & 0o777 != 0o600:
         sys.exit(8)
-    if list(stage.iterdir()) != [src] or src.read_text() != case['request']:
+    text = src.read_text()
+    if list(stage.iterdir()) != [src] or json.loads(text) != json.loads(case['request']) or '\n' not in text:
         sys.exit(7)
     for i, word in enumerate(args):
         if word != '--bind':
@@ -350,6 +352,58 @@ def test_invalid_or_self_attested_model_output_fails_closed(root, answer):
 def test_bad_request_never_launches(root, request_body):
     collect(launch(root, request=request_body), request=request_body)
     assert not (root / "events").exists()
+
+
+def test_stage_writes_multiline_readable_private_json(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    request = {
+        "public_search_terms": ["selection", "optimization"],
+        "statement": "claim",
+        "challenge_lean": "theorem goal : True := trivial",
+        "evidence": [
+            {"title": f"paper-{i}", "url": f"https://example.org/paper/{i}",
+             "excerpt": "literature excerpt " * 4}
+            for i in range(1000)
+        ],
+    }
+    raw = json.dumps(request, separators=(",", ":")).encode()
+    assert len(raw) > (64 << 10) and b"\n" not in raw
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw)))
+    TRANSPORT["stage"](str(work))
+    src = work / "input.json"
+    text = src.read_text(encoding="utf-8")
+    assert json.loads(text) == request
+    lines = text.splitlines()
+    assert len(lines) > 10 and text.endswith("\n")
+    assert max(len(line.encode("utf-8")) for line in lines) < 8192
+    assert src.stat().st_mode & 0o777 == 0o600
+
+
+def test_stage_refuses_existing_input_json(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    (work / "input.json").write_bytes(b"{}")
+    request = {"public_search_terms": [], "evidence": [], "statement": "claim", "challenge_lean": ""}
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(request).encode())))
+    with pytest.raises(FileExistsError):
+        TRANSPORT["stage"](str(work))
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_pretty_json_rejects_non_finite(value):
+    with pytest.raises(ValueError):
+        TRANSPORT["pretty_json"]({"value": value})
+
+
+@pytest.mark.parametrize("raw", [b"{", b'{"evidence":[],"evidence":[]}', b'{"x":NaN}'])
+def test_stage_fails_closed_on_invalid_json(tmp_path, monkeypatch, raw):
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw)))
+    with pytest.raises(ValueError):
+        TRANSPORT["stage"](str(work))
+    assert not (work / "input.json").exists()
 
 
 def test_template_cannot_enable_extra_tools(root):

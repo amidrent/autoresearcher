@@ -127,6 +127,12 @@ def canonical(obj):
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()
 
 
+def pretty_json(obj):
+    # Staged agent-readable JSON must not be one huge line: Pi's read tool
+    # rejects single lines over 50 KB (read-only runners have no bash).
+    return (json.dumps(obj, ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
 def oauth_values(data, field=None):
     # An unexpected refresh format cannot be treated as an empty secret set.
     if field is None and (not isinstance(data, dict) or not data):
@@ -382,8 +388,8 @@ def stage(work):
         raise ValueError
     if not isinstance(request["evidence"], list) or not isinstance(request["public_search_terms"], list):
         raise ValueError
-    with (Path(work) / "input.json").open("xb") as out:
-        out.write(raw)
+    with os.fdopen(os.open(Path(work) / "input.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+        out.write(pretty_json(request))
 
 
 def prompt(nonce):

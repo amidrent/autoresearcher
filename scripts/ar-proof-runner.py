@@ -25,6 +25,7 @@ import time
 PC = runpy.run_path(str(Path(__file__).with_name("ar-pc-runner.py")))
 TRANSPORT = PC["TRANSPORT"]
 call, decode, canonical = PC["call"], PC["decode"], PC["canonical"]
+pretty_json = PC["pretty_json"]
 INPUT_LIMIT, OUTPUT_LIMIT = 64 << 20, 16 << 20
 RO = {"strategist", "simplify-finder", "critic"}
 RW = {"formalizer", "simplify-editor"}
@@ -113,7 +114,8 @@ def stage(req, evidence):
             stream.write(data)
     if req["rw_dir"]:
         (evidence / "Solution").mkdir(0o700)
-    PC["write_private_json"](evidence / "input.json", {k: req[k] for k in ("role", "task", "run_id")})
+    with os.fdopen(os.open(evidence / "input.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+        out.write(pretty_json({k: req[k] for k in ("role", "task", "run_id")}))
 
 
 @contextmanager

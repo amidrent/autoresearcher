@@ -349,7 +349,7 @@ func (c hostCLI) historicalBSU(t *testing.T) {
 	other.Put(t, legacyPath, load(t, r.Path(legacyPath)))
 	must(t, os.Remove(other.Path(provenancePath)))
 	c.check(t, &other, 7, 4, manifest)
-	for _, name := range []string{ledgerPath, graphPath, falsifyPath, obstructionPath, vaultPath, simplifyPath, proofDir + "/simplify_state.json"} {
+	for _, name := range []string{ledgerPath, graphPath, falsifyPath, warningPath, obstructionPath, vaultPath, simplifyPath, proofDir + "/simplify_state.json"} {
 		must(t, os.Remove(other.Path(name)))
 	}
 	for _, name := range []string{metaPath, guardPath} {
