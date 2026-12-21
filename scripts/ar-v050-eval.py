@@ -70,6 +70,7 @@ ARO_SCRIPT = '551eb07e61ba6f7acf5a6db29d3b4f397e4554ac952aaa8f961a35609e59487c'
 PANDOC = '3dd273647f0265cb439f22976d5366a54b071a3783f6fec50838b47fb53d701b'
 AXIOMS = {'propext', 'Classical.choice', 'Quot.sound'}
 TACTICS = ('rfl', 'simp', 'linarith', 'nlinarith', 'omega', 'decide')
+LEAN_EXIT = re.compile(r'#\s*exit\b')
 PC = {'anthropic': 'claude-opus-5-5-high', 'deepseek': 'deepseek-v4.1-flash'}
 BTN_RUN = '2026-12-btn-std1-conic-aarc'
 QUASAR_RUN = '2026-12-wave3a-quasar-gd'
@@ -247,7 +248,8 @@ def screen(item, data, candidate):
         theorem = f"theorem {verifier['target_decl']} : ¬ ({item['lean_statement']}) := by\n"
         require(r['solution_source'].startswith(header + theorem), 'wrong replay theorem')
         sandbox.assert_static_safe(r['solution_source'], label='refutation', allow_sorry=False)
-        require('#exit' not in sandbox.strip_lean_comments_and_strings(r['solution_source']))
+        require(not LEAN_EXIT.search(sandbox.strip_lean_comments_and_strings(r['solution_source'], preserve_offsets=True)),
+                'early Lean termination')
     if warnings:
         require(len(warnings) == 1 and 'defect_class' in item and s['sandbox_enforced'])
         w = warnings[0]
@@ -353,14 +355,46 @@ MODEL_FIELDS = 'model_id model_revision_sha gpu effective_dtype calls verified_l
 CORE = 'run_id proof_envelope_sha256 proof_envelope audit_receipt pipeline_check mode'
 
 
-def provenance(g, pub, status):
-    env = g['proof_envelope']
+def attributions(models):
+    """ProofProvenance model tuples and leaf credits, including imported ones without local egress."""
+    identities = []
+    used = {key: set() for key in ('call_id', 'egress_event_sha256', 'local_audit_receipt_sha256')}
+    for model in rows(models):
+        closed(model, MODEL_FIELDS)
+        unstarted = model['effective_dtype'] == 'uninitialized'
+        identities.append(colab_model(model, 'model_id', unstarted))
+        bindings = rows(model['verified_leaf_bindings'], 0)
+        same(model['verified_leaves'], len(bindings))
+        calls = integer(model['calls'], len(bindings))
+        require(not unstarted or calls == 0)
+        milli = integer(model['cumulative_cu_milli'], int(calls == 0))
+        require(type(model['cumulative_cu']) in (int, float) and model['cumulative_cu'] == milli / 1000)
+        for binding in bindings:
+            closed(binding, w2.BINDING)
+            require(binding['model_repo'] == model['model_id'] and binding['model_revision_sha'] == model['model_revision_sha'])
+            require(re.fullmatch('[a-z0-9]{8,32}', binding['call_id']) and re.fullmatch('b(?:0[1-9]|[1-9][0-9])', binding['branch_id'])
+                    and text(binding['node_id']) and text(binding['leaf_decl']))
+            integer(binding['node_revision'], 1)
+            integer(binding['round'], 0, 3)
+            path = text(binding['assembled_file'])
+            require(path.startswith('Solution/') and path.endswith('.lean') and not set('\\\x00') & set(path)
+                    and all(part and not part.startswith('.') for part in path.split('/')))
+            for key, value in binding.items():
+                if key.endswith('_sha256'):
+                    hex_hash(value)
+            for key, seen in used.items():
+                require(binding[key] not in seen, 'duplicate leaf credit')
+                seen.add(binding[key])
+    require(sorted(set(identities)) == identities, 'duplicate or unsorted attribution')
+
+
+def signed_provenance(env, pub, run_id, pin, status):
     closed(env, 'provenance signature')
     p = env['provenance']
-    closed(p, PROVENANCE, 'open_prover_models critic_reviews_sha256 colab_egress_sha256')
-    require(p['schema_version'] == 'ar.proof_provenance.v2' and p['engine_version'] == VERSION and
-            p['run_id'] == g['run_id'] and p['authoritative'] is True and p['status'] == status and
-            p['barrier_report_sha256'] == '' and sha(env) == g['proof_envelope_sha256'], 'stale or mixed generation')
+    closed(p, PROVENANCE, 'open_prover_models inherited_open_prover_models critic_reviews_sha256 colab_egress_sha256')
+    require(p['schema_version'] == 'ar.proof_provenance.v2' and text(p['engine_version']) and
+            p['run_id'] == run_id and p['authoritative'] is True and p['status'] == status and
+            p['barrier_report_sha256'] == '' and sha(env) == pin, 'stale or mixed generation')
     integer(p['ledger_head_seq'], 1)
     empty = {'barrier_report_sha256', 'citations_trace_sha256'}
     if status == 'interrupted':
@@ -370,12 +404,26 @@ def provenance(g, pub, status):
         if key.endswith('_sha256') and not (key in empty and value == ''):
             hex_hash(value)
     w2.verify_signature(pub, 'proof-meta', p, env['signature'])
-    require(g['mode'] in ('STANDARD', 'BOUNDED_MOONSHOT') and
-            p['stage_4_mode'] in ('fast_pass', 'blueprint_portfolio', 'imported_verified'))
+    mode = p['stage_4_mode']
+    require(mode in ('fast_pass', 'blueprint_portfolio', 'imported_verified'))
     families = rows(p['contributing_families'])
     require(len(families) == len(set(families)) and p['prover_family'] in families and
+            p['strategist_family'] in ('', *families) and
             (families == [p['prover_family']] and p['prover_family'] in ('openai', 'google', 'deepseek') or
              sorted(families) == ['google', 'openai']))
+    if mode != 'blueprint_portfolio':
+        closed(p, PROVENANCE, 'inherited_open_prover_models' if mode == 'imported_verified' else '')
+    require(('open_prover_models' in p) == ('colab_egress_sha256' in p))
+    for field in ('open_prover_models', 'inherited_open_prover_models'):
+        if field in p:
+            attributions(p[field])
+    return p
+
+
+def provenance(g, pub, status):
+    p = signed_provenance(g['proof_envelope'], pub, g['run_id'], g['proof_envelope_sha256'], status)
+    require(p['engine_version'] == VERSION and g['mode'] in ('STANDARD', 'BOUNDED_MOONSHOT'), 'stale or mixed generation')
+    families = p['contributing_families']
     if p['stage_4_mode'] == 'imported_verified':
         same(p['strategist_family'], '')
     elif g['mode'] == 'BOUNDED_MOONSHOT':
@@ -383,28 +431,9 @@ def provenance(g, pub, status):
                 p['strategist_family'] == 'google' and sorted(families) == ['google', 'openai'])
     else:
         require(families == [p['prover_family']] and p['strategist_family'] in ('', p['prover_family']))
-    require(('open_prover_models' in p) == ('colab_egress_sha256' in p))
-    if 'open_prover_models' in p:
-        identities, calls = [], set()
-        for model in rows(p['open_prover_models']):
-            closed(model, MODEL_FIELDS)
-            # A killed allocation can be billed before its first inference.
-            unstarted = status == 'interrupted' and model['effective_dtype'] == 'uninitialized'
-            identities.append(colab_model(model, 'model_id', unstarted))
-            bindings = rows(model['verified_leaf_bindings'], 0)
-            same(model['verified_leaves'], len(bindings))
-            integer(model['calls'], max(int(status == 'proved'), len(bindings)))
-            require(not unstarted or model['calls'] == 0)
-            require(type(model['cumulative_cu']) in (int, float) and
-                    model['cumulative_cu'] == integer(model['cumulative_cu_milli'], 1) / 1000)
-            for binding in bindings:
-                closed(binding, w2.BINDING)
-                require(binding['model_repo'] == model['model_id'] and binding['model_revision_sha'] == model['model_revision_sha']
-                        and binding['call_id'] not in calls)
-                calls.add(binding['call_id'])
-        require(sorted(set(identities)) == identities, 'duplicate or unsorted attribution')
-    if p['stage_4_mode'] != 'blueprint_portfolio':
-        closed(p, PROVENANCE)
+    # Only interrupted live allocations can be billed before their first inference.
+    for model in p.get('open_prover_models', []):
+        require(model['cumulative_cu_milli'] > 0 and (status == 'interrupted' or model['calls'] > 0))
     return p
 
 
@@ -706,6 +735,30 @@ def optimization(a, b, index_sha, pub, policy):
     return egress(b, p, paid, reviewed, files)
 
 
+def import_binding(role, p, pub, baseline):
+    binding = decode(role)
+    closed(binding, 'source_run_id source_provenance_sha256 source_audit_sha256 baseline_audit_sha256', 'source_provenance_json')
+    require(canonical(binding).decode() == role and binding['source_run_id'] == QUASAR_RUN and
+            binding['source_audit_sha256'] == QUASAR_AUDIT)
+    hex_hash(binding['source_provenance_sha256'])
+    same(binding['source_provenance_sha256'], baseline['proof_envelope_sha256'])
+    hex_hash(binding['baseline_audit_sha256'])
+    if 'source_provenance_json' not in binding:
+        # Legacy attestations and v1 imports commit only the archive digest.
+        require('inherited_open_prover_models' not in p, 'unauthenticated inherited compute')
+        return binding
+    raw = text(binding['source_provenance_json'])
+    env = decode(raw)
+    require(canonical(env).decode() == raw, 'noncanonical source proof')
+    source = signed_provenance(env, pub, binding['source_run_id'], binding['source_provenance_sha256'], 'proved')
+    require(source['challenge_sha256'] == p['challenge_sha256'] and source['audit_receipt_sha256'] == binding['source_audit_sha256']
+            and sorted(source['contributing_families']) == p['contributing_families'], 'changed imported contribution')
+    # Mirror ProofProvenance.SourceOpenProverModels, including a re-import.
+    field = 'inherited_open_prover_models' if source['stage_4_mode'] == 'imported_verified' else 'open_prover_models'
+    same(p.get('inherited_open_prover_models'), source.get(field))
+    return binding
+
+
 def quasar(g, pub, baseline):
     closed(g, CORE + ' metric solution_sources protected_public_decls_before protected_public_decls_after simplify_receipt run_ledger')
     p, final_files = parent(g, QUASAR, pub)
@@ -721,12 +774,7 @@ def quasar(g, pub, baseline):
             require(e['schema_version'] == 'ar.import_event.v1' and e['event'] == 'import_event')
             stamp(e['timestamp_utc'])
             w2.verify_signature(pub, 'run-ledger', e)
-            binding = decode(e['role'])
-            closed(binding, 'source_run_id source_provenance_sha256 source_audit_sha256 baseline_audit_sha256')
-            require(canonical(binding).decode() == e['role'] and binding['source_run_id'] == QUASAR_RUN and
-                    binding['source_audit_sha256'] == QUASAR_AUDIT)
-            same(binding['source_provenance_sha256'], baseline['proof_envelope_sha256'])
-            hex_hash(binding['baseline_audit_sha256'])
+            binding = import_binding(e['role'], p, pub, baseline)
         else:
             w2.ledger_entry(e, pub)
             require(e['event'] in ('simplify_launch', 'simplify_rollback', 'recovery_preserved_proved'))
@@ -846,11 +894,77 @@ def colab(g, pub):
         recovery(event, signal, pub, observed)
 
 
+def challenge_open(spec, symbols):
+    """Only plain namespace opens bring unqualified constants into scope."""
+    match = re.fullmatch(r'([^()]+?)(?:\s+hiding\s+([^()]+)|\s*\(([^()]*)\))?', spec.strip())
+    if not match:
+        return set()
+    namespaces = match[1].split()
+    if 'Challenge' not in namespaces or {'scoped', 'renaming', 'in'} & set(namespaces):
+        return set()
+    if match[3] is not None:
+        return symbols.intersection(match[3].split())
+    return symbols.difference((match[2] or '').split())
+
+
+def binder_names(signature):
+    groups = re.findall(r'[(\[{⦃∀∃]\s*(' + lsp.IDENT + r'(?:\s+' + lsp.IDENT + r')*)\s*:(?!=)', signature)
+    return {name for group in groups for name in group.split()}
+
+
+def vault_context(mask, commands, target, symbols):
+    # Imports belong to the module header, never inside a namespace or section.
+    header = mask[:commands[0].start()]
+    require(re.search(r'(?m)^[ \t]*(?:public[ \t]+)?import[ \t]+Challenge[ \t]*$', header), 'missing import Challenge')
+    scopes = [('', set(), set())]  # namespace component, opens, section variables
+    declarations = set()
+    cursor = 0
+    for i, cmd in enumerate(commands):
+        scope = cmd['scope']
+        if scope == 'namespace':
+            require(cmd['name'] and 'Challenge' not in cmd['name'].split('.'), 'local Challenge namespace')
+        elif not scope:
+            name = lsp.DECL_NAME.match(mask, cmd.end())
+            if name:
+                parts = tuple(name['name'].split('.'))
+                require('Challenge' not in parts[:-1], 'local Challenge declaration')
+                if i < target:
+                    namespace = tuple(s[0] for s in scopes if s[0])
+                    declarations.add(parts[1:] if len(parts) > 1 and parts[0] == '_root_' else namespace + parts)
+        # Reject Challenge redeclarations anywhere, but only resolve names at the target.
+        if i > target:
+            continue
+        gap = mask[cursor:cmd.start()]
+        cursor = cmd.end()
+        _, opened, variables = scopes[-1]
+        for match in re.finditer(r'(?m)^[ \t]*open[ \t]+(.+)$', gap):
+            spec = match[1].strip()
+            if re.search(r'\s+in$', spec):  # A command-local open cannot leak to a later theorem.
+                if i != target or gap[match.end():].strip():
+                    continue
+                spec = spec[:-2]
+            opened.update(challenge_open(spec, symbols))
+        for group in re.findall(r'(?m)^[ \t]*variable[ \t]+(.+)$', gap):
+            variables.update(binder_names(group))
+        if scope == 'end':
+            count = len((cmd['name'] or '').split('.'))
+            require(count < len(scopes), 'unbalanced Vault scope')
+            del scopes[-count:]
+        elif scope:
+            for part in cmd['name'].split('.') if scope == 'namespace' else ['']:
+                scopes.append((part, set(), set()))
+    namespace = tuple(s[0] for s in scopes if s[0])
+    # Declarations survive a section end and are visible again in a reopened namespace.
+    shadowed = {d[-1] for d in declarations if d[:-1] == namespace[:len(d) - 1]}
+    shadowed.update(name for _, _, variables in scopes for name in variables)
+    return {name for _, opened, _ in scopes for name in opened}, shadowed
+
+
 def lemma_probe(source, decl, challenge):
     """Instrument just the authenticated declaration, never a caller's test goal."""
     sandbox.assert_static_safe(source, allow_sorry=False, label='vault')
     mask = sandbox.strip_lean_comments_and_strings(source, preserve_offsets=True)
-    require(not re.search(r'#\s*exit\b', mask), 'early Lean termination')
+    require(not LEAN_EXIT.search(mask), 'early Lean termination')
     names = [item['name'] for item in lsp.screen_files({'Vault.lean': source})]
     require(names.count(decl) == 1)
     commands = list(lsp.COMMAND.finditer(mask))
@@ -859,15 +973,21 @@ def lemma_probe(source, decl, challenge):
     i = targets[names.index(decl)]
     start = commands[i].start()
     limit = commands[i + 1].start() if i + 1 < len(commands) else len(mask)
-    _, delimiter = lsp._header(mask, commands[i].end(), limit)
+    name_end = lsp.DECL_NAME.match(mask, commands[i].end()).end()
+    _, delimiter = lsp._header(mask, name_end, limit)
     opening = re.compile(r':=\s*by\b').match(mask, delimiter)
     loc = sum(bool(line.strip()) for line in mask[start:limit].splitlines())
     require(loc >= 8 and opening, 'trivial or unsupported Vault lemma')
     symbols = set(re.findall(r'(?m)^def (\w+)', challenge.decode()))
-    refs = set(re.findall(r'\bChallenge\.(\w+)', mask[start:delimiter]))
-    if re.search(r'(?m)^open\s+Challenge\b', mask[:start]):
-        refs.update(re.findall(r'\b\w+\b', mask[start:delimiter]))
-    require(refs & symbols, 'no frozen Challenge symbol in Vault statement')
+    opened, shadowed = vault_context(mask, commands, i, symbols)
+    signature = mask[name_end:delimiter]
+    shadowed.update(binder_names(signature))
+    visible = opened - shadowed
+    visible.update('_root_.Challenge.' + s for s in symbols)
+    if 'Challenge' not in shadowed:
+        visible.update('Challenge.' + s for s in symbols)
+    refs = re.findall(rf"(?<![\w'!?.]){lsp.NAME}(?![\w'!?.])", signature)
+    require(visible.intersection(refs), 'no frozen Challenge symbol in Vault statement')
     # A guard fails compilation precisely if its tactic discharges every goal.
     # Compiling the original proof afterwards avoids treating tool errors as
     # evidence that a tactic failed. Comments and blank lines cannot pad LOC.
@@ -1204,13 +1324,19 @@ def compile_lean(path, source, challenge=None, decl=None):
         # shadow the symbol. Inspect the elaborated theorem type in a fresh
         # controller module, also ruling out an early exit before the probe.
         names = ', '.join('`Challenge.' + n for n in re.findall(r'(?m)^def (\w+)', challenge.decode()))
+        mod = '.'.join(module_path.parts)
         check_type = f'''import Lean
-import {'.'.join(module_path.parts)}
+import Challenge
+import {mod}
 open Lean
 run_cmd do
-  let some (.thmInfo info) := (← getEnv).find? `{decl}
+  let env ← getEnv
+  let some (.thmInfo info) := env.find? `{decl}
     | throwError "missing Vault theorem"
-  unless info.type.getUsedConstants.any (fun n => #[{names}].contains n) do
+  unless env.getModuleIdxFor? `{decl} == env.getModuleIdx? `{mod} do
+    throwError "Vault theorem not defined in Vault module"
+  let some challengeMod := env.getModuleIdx? `Challenge | throwError "missing Challenge module"
+  unless info.type.getUsedConstants.any (fun n => #[{names}].contains n && env.getModuleIdxFor? n == some challengeMod) do
     throwError "missing Challenge dependency"
 '''
         compile_file('CheckVault.lean', check_type.encode())

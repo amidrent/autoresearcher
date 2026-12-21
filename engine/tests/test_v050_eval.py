@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -582,6 +583,18 @@ class TestRelease(unittest.TestCase):
             s.update(verdict='inconclusive_unsupported', solver_backend='', ir_sha256='')
         self.reject(m)
 
+    def test_refutation_rejects_spaced_lean_exit_after_rebinding(self):
+        g = deepcopy(self.manifest['gates']['case1'])
+        candidate = g['screens']['F1']['candidate']
+        receipt = candidate['kernel_replay_receipt']
+        receipt['solution_source'] += '#  exit\n'
+        data = receipt['solution_source'].encode()
+        receipt['source_sha256'] = digest(data)
+        receipt['verifier_receipt']['solution_files'][0].update(sha256=digest(data), loc=len(data.splitlines()))
+        candidate['screen']['kernel_replay_sha256'] = sha(receipt)
+        with self.assertRaisesRegex(ValueError, 'early Lean termination'):
+            ev.case1(g, REV)
+
     def test_btn_walls_and_parent(self):
         self.changes([('gates/case2a/warm_solve_ms', 1442001), ('gates/case2a/cold_provision_ms', None),
                       ('gates/case2a/baseline_audit_sha256', 'f635a763'), ('gates/case2b/mathlib_semantic/exit_code', 1),
@@ -673,6 +686,21 @@ class TestRelease(unittest.TestCase):
         g['proof_graph']['nodes'] = [target, bridge, leaf]
         self.seal(g)
         self.assertEqual(self.replay(m), 0)
+
+    def test_duplicate_critic_artifact_commitment(self):
+        m = deepcopy(self.manifest)
+        g = m['gates']['case2b']
+        ledger = g['run_ledger']
+        # A different retired tab makes both events independently ledger-valid.
+        # Insert it first so a last-wins artifact map would hide the duplicate.
+        index = next(i for i, e in enumerate(ledger) if e['event'] == 'critic_reviewed')
+        tab = ledger[index]['controller_tab_id']
+        ledger[index:index] = [dict(e, controller_tab_id='critic2') for e in ledger if e['controller_tab_id'] == tab]
+        self.seal(g)
+        pub = ev.trust(self.policy)
+        ev.w2.ledger(ledger, g['proof_envelope']['provenance'], pub)
+        with self.assertRaisesRegex(ValueError, 'duplicate critic commitment'):
+            ev.evaluate(m['gates'], REV, self.policy)
 
     def test_shared_wave2_acyclic_publication_vector(self):
         # Same public test seed, timestamps and omitted-zero wire as
@@ -810,6 +838,119 @@ class TestRelease(unittest.TestCase):
         next(iter(m['gates']['case3']['protected_public_decls_after'].values()))['interface_fingerprint'] = 'drift'
         self.reject(m)
 
+    def test_quasar_signed_v2_import_and_reimport(self):
+        for case in ('portfolio', 'reimport', 'signature', 'digest', 'noncanonical', 'wrong_run', 'wrong_audit',
+                     'wrong_challenge', 'contributors', 'missing_source', 'missing_models', 'changed_models',
+                     'duplicate_model', 'bad_leaf', 'duplicate_receipt'):
+            with self.subTest(case=case):
+                m = deepcopy(self.manifest)
+                g = m['gates']['case3']
+                archive = ev.universal(m['gates']['universal'], REV)[ev.QUASAR_RUN]
+                imported = g['proof_envelope']['provenance']
+                source = deepcopy(m['gates']['case2b']['proof_envelope']['provenance'])
+                source.update(run_id=ev.QUASAR_RUN, challenge_sha256=ev.QUASAR, audit_receipt_sha256=ev.QUASAR_AUDIT,
+                              engine_version='0.5.0.dev2')
+                models = source['open_prover_models']
+                model, = models
+                if case == 'reimport':
+                    source.update(stage_4_mode='imported_verified', inherited_open_prover_models=source.pop('open_prover_models'))
+                    source.pop('critic_reviews_sha256')
+                    source.pop('colab_egress_sha256')
+                elif case == 'wrong_run':
+                    source['run_id'] = 'wrong-source'
+                elif case == 'wrong_audit':
+                    source['audit_receipt_sha256'] = sha('other')
+                elif case == 'wrong_challenge':
+                    source['challenge_sha256'] = ev.BTN
+                elif case == 'contributors':
+                    source['contributing_families'] = ['openai', 'google']
+                elif case == 'duplicate_model':
+                    models.append(deepcopy(model))
+                elif case == 'bad_leaf':
+                    model['verified_leaf_bindings'][0]['round'] = 4
+                elif case == 'duplicate_receipt':
+                    model.update(calls=2, verified_leaves=2)
+                    leaves = model['verified_leaf_bindings']
+                    leaves.append(dict(leaves[0], call_id='call0002', egress_event_sha256=sha('second')))
+                env = dict(provenance=source, signature=self.sign('proof-meta', source))
+                if case == 'signature':
+                    source['run_meta_sha256'] = sha('tampered after signing')
+                raw = encode(env) + (b'\n' if case == 'noncanonical' else b'')
+                event = g['run_ledger'][0]
+                binding = json.loads(event['role'])
+                if case != 'missing_source':
+                    binding['source_provenance_json'] = raw.decode()
+                pin = sha('wrong digest') if case == 'digest' else sha(env)
+                binding['source_provenance_sha256'] = archive['proof_envelope_sha256'] = pin
+                event['role'] = encode(binding).decode()
+                if case != 'missing_models':
+                    imported['inherited_open_prover_models'] = deepcopy(models)
+                if case == 'changed_models':
+                    imported['inherited_open_prover_models'][0]['calls'] += 1
+                # Re-sign everything outside the source to test the nested proof, not a stale ledger.
+                self.seal(g)
+                if case in ('portfolio', 'reimport'):
+                    self.assertEqual(self.replay(m), 0)
+                else:
+                    self.reject(m)
+
+    def test_blueprint_inherited_models_use_the_same_attribution_checks(self):
+        g = deepcopy(self.manifest['gates']['case4'])
+        models = self.leaf(((LARGE, True), (TINY, False)))['proof_envelope']['provenance']['open_prover_models']
+        p = g['proof_envelope']['provenance']
+        p['inherited_open_prover_models'] = models
+        self.seal(g)
+        self.assertEqual(ev.provenance(g, ev.trust(self.policy), 'proved'), p)
+        models.reverse()
+        self.seal(g)
+        with self.assertRaisesRegex(ValueError, 'duplicate or unsorted attribution'):
+            ev.provenance(g, ev.trust(self.policy), 'proved')
+
+    def test_quasar_legacy_attestation_is_the_archive_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(evidence_dir=root, runs_dir=root / 'runs', archive_manifest=root / 'archive-manifest.json',
+                                   binary='candidate', clearance_policy=self.policy_path)
+            put(args.archive_manifest, {})
+            run = args.runs_dir / ev.QUASAR_RUN
+            put(run / '04_proof/.run_mutation.lock', b'')
+            files = QUASAR_TREES['before']
+            for path, data in files.items():
+                put(run / '04_proof' / path, data)
+            receipt = audit(ev.QUASAR, 'quasar')
+            receipt['solution_files'] = [dict(path=k, loc=len(v.splitlines()), sha256=digest(v)) for k, v in files.items()]
+            put(run / '05_verify/audit-receipt.json', receipt)
+            attestation = dict(schema_version='ar.legacy_run_attestation.v1', run_id=ev.QUASAR_RUN,
+                               challenge_sha256=ev.QUASAR, audit_receipt_sha256=sha(receipt), run_meta_sha256=sha('meta'),
+                               guard_state_sha256=sha('guard'), source_solution_sha256=sha({k: digest(v) for k, v in files.items()}),
+                               source_prover_family='openai', source_contributing_families=['openai'], source_authoritative=True,
+                               legacy_engine_version='0.3.0')
+            legacy = root / 'legacy' / (ev.QUASAR_RUN + '.json')
+            put(legacy, dict(attestation=attestation, signature=self.sign('legacy-run', attestation, 'owner')))
+            # Historical intake and the archival CLI are external. Exercise the actual
+            # file selection, audit inventory and signed import commitment here.
+            with patch.object(ev, 'QUASAR_AUDIT', sha(receipt)), patch.object(ev, 'ARCHIVES', {ev.QUASAR_RUN: (6, ev.QUASAR)}), \
+                    patch.object(ev, 'intake'), patch.object(ev, 'command', return_value=encode(ev.report(6, 'archival'))) as cli:
+                baseline, = ev.archives(args)
+                self.assertEqual(cli.call_args.args[-2:], ('--legacy-attestation', legacy))
+                g = self.quasar()
+                event = g['run_ledger'][0]
+                binding = json.loads(event['role'])
+                self.assertNotIn('source_provenance_json', binding)
+                pub = ev.trust(self.policy)
+                binding['source_provenance_sha256'] = digest(legacy.read_bytes())
+                event['role'] = encode(binding).decode()
+                self.seal(g)
+                self.assertEqual(ev.quasar(g, pub, baseline)['loc_after'], 1743)
+                put(legacy, legacy.read_bytes() + b'\n')
+                changed, = ev.archives(args)
+                with self.assertRaisesRegex(ValueError, 'evidence mismatch'):
+                    ev.quasar(g, pub, changed)
+                event['role'] = encode(dict(binding, source_provenance_sha256=sha('wrong source'))).decode()
+                self.seal(g)
+                with self.assertRaisesRegex(ValueError, 'evidence mismatch'):
+                    ev.quasar(g, pub, baseline)
+
     def test_quasar_replay_recomputes_instead_of_comparing_two_claims(self):
         for case in ('fake_fingerprints', 'wrong_count', 'extra_file', 'source_drift'):
             with self.subTest(case=case):
@@ -920,10 +1061,81 @@ end Solution.Vault.transfer
         self.assertEqual(loc, 8)
         for tactic in ev.TACTICS:
             self.assertIn(f'fail_if_success (solve | {tactic})', probe)
-        for source in ('#exit\n' + VAULT, VAULT.replace('Challenge.', 'Other.') + '-- Challenge.IsStatic\n',
-                       'theorem fact : Challenge.IsStatic 0 id := by\n' + '-- filler\n' * 10 + '  simp\n'):
-            with self.assertRaises(ValueError):
-                ev.lemma_probe(source, decl, challenge)
+        # Identical import, namespace and theorem header to the eight-line positive above.
+        padded = VAULT.replace('  have left : π a = u := hu a\n', '-- filler\n' * 10).replace('left.trans', '(hu a).trans')
+        with self.assertRaisesRegex(ValueError, 'trivial or unsupported Vault lemma'):
+            ev.lemma_probe(padded, decl, challenge)
+        for early_exit in ('#exit', '#  exit'):
+            with self.assertRaisesRegex(ValueError, 'early Lean termination'):
+                ev.lemma_probe(early_exit + '\n' + VAULT, decl, challenge)
+        with self.assertRaisesRegex(ValueError, 'no frozen Challenge'):
+            ev.lemma_probe(VAULT.replace('Challenge.', 'Other.') + '-- Challenge.IsStatic\n', decl, challenge)
+
+    def test_vault_requires_real_import_and_rejects_local_challenge(self):
+        challenge = (ev.FIXTURES / 'case4_aro_moonshot.lean').read_bytes()
+        decl = 'Solution.Vault.transfer.fact'
+        spoof = 'namespace Challenge\ndef IsStatic : Prop := True\nend Challenge\n'
+        for header in (spoof, '-- import Challenge\n', '/- import Challenge -/\n', 'def decoy := "import Challenge"\n',
+                       'section\nimport Challenge\nend\n', 'import Challenge.Extra\n', 'import Challenge\n' + spoof,
+                       'import Challenge\ndef Challenge.IsStatic : Prop := True\n',
+                       'import Challenge\nprivate abbrev _root_.Challenge.BoxDist := True\n'):
+            with self.subTest(header=header), self.assertRaisesRegex(ValueError, 'import Challenge|local Challenge'):
+                ev.lemma_probe(VAULT.replace('import Challenge\n', header), decl, challenge)
+
+    def test_vault_resolves_only_visible_challenge_symbols_after_the_name(self):
+        challenge = (ev.FIXTURES / 'case4_aro_moonshot.lean').read_bytes()
+        decl = 'Solution.Vault.transfer.fact'
+        head = 'import Challenge\nnamespace Solution.Vault.transfer\n'
+        proof_body = ''.join(f'  have h{i} : True := trivial\n' for i in range(6)) + '  exact h5\nend Solution.Vault.transfer\n'
+        cases = [
+            ('open Challenge', 'IsStatic', ': True'),
+            ('open Challenge', 'fact', '(BoxDist : ℝ) : BoxDist = BoxDist'),
+            ('open Challenge', 'fact', '{a BoxDist : ℝ} : a = BoxDist'),
+            ('open Challenge', 'fact', '[BoxDist : Inhabited ℝ] : True'),
+            ('open Challenge\ndef BoxDist : Prop := True', 'fact', ': BoxDist'),
+            ('open Challenge\nlemma BoxDist : True := trivial', 'fact', ': BoxDist = BoxDist'),
+            ('open Challenge\nvariable (BoxDist : ℝ)', 'fact', ': BoxDist = BoxDist'),
+            ('open Challenge in\nlemma other : True := trivial', 'fact', ': BoxDist'),
+            ('section\nopen Challenge\nend\ndef BoxDist : Prop := True', 'fact', ': BoxDist'),
+            ('section S\nnamespace A.B\nopen Challenge\nend A.B\nend S', 'fact', ': BoxDist'),
+            ('open Challenge hiding IsStatic BoxDist', 'fact', ': BoxDist'),
+            ('open Challenge (IsStatic IsCausal)', 'fact', ': BoxDist'),
+            ('open scoped Challenge', 'fact', ': BoxDist'),
+            ('open Challenge', 'fact', ': Other.BoxDist'),
+        ]
+        for context, name, signature in cases:
+            source = f'{head}{context}\ntheorem {name} {signature} := by\n{proof_body}'
+            with self.subTest(context=context, signature=signature), self.assertRaisesRegex(ValueError, 'no frozen Challenge'):
+                ev.lemma_probe(source, 'Solution.Vault.transfer.' + name, challenge)
+        for context in ('open BigOperators Challenge', 'open Challenge BigOperators', 'open Challenge (IsStatic IsCausal)',
+                        'open Challenge hiding BoxDist', 'open Challenge\nsection\nend'):
+            source = VAULT.replace('Challenge.', '').replace('import Challenge\n', f'import Challenge\n{context}\n')
+            with self.subTest(context=context):
+                self.assertEqual(ev.lemma_probe(source, decl, challenge)[0], 8)
+        local_open = VAULT.replace('Challenge.', '').replace('theorem fact', 'open Challenge in\ntheorem fact')
+        self.assertEqual(ev.lemma_probe(local_open, decl, challenge)[0], 8)
+        self.assertEqual(ev.lemma_probe(VAULT, decl, challenge)[0], 8)
+
+    def test_vault_kernel_check_imports_and_checks_both_module_origins(self):
+        sources = {}
+
+        def compile_file(spec, binary, args):
+            path = Path(args[-1])
+            sources[path.name] = path.read_text()
+            return ev.sandbox.SandboxResult(returncode=0, stdout='', stderr='', elapsed_ms=1)
+
+        ctx = SimpleNamespace(lean_bin='lean', sysroot='sysroot', lean_path='mathlib', ro_binds=())
+        challenge = (ev.FIXTURES / 'case4_aro_moonshot.lean').read_bytes()
+        decl = 'Solution.Vault.transfer.fact'
+        with patch.object(ev.sandbox, 'resolve_sandboxed_lean_context', return_value=ctx), \
+                patch.object(ev.sandbox, 'run_sandboxed_tool', side_effect=compile_file):
+            ev.compile_lean('Solution/Vault/transfer.lean', VAULT, challenge, decl)
+        checker = sources['CheckVault.lean']
+        self.assertIn('import Challenge\n', checker)
+        self.assertIn('import Solution.Vault.transfer\n', checker)
+        self.assertIn(f'env.getModuleIdxFor? `{decl} == env.getModuleIdx? `Solution.Vault.transfer', checker)
+        self.assertIn('let some challengeMod := env.getModuleIdx? `Challenge', checker)
+        self.assertIn('.contains n && env.getModuleIdxFor? n == some challengeMod', checker)
 
     def test_substituted_fixtures_and_live_challenge(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(ev, 'FIXTURES', Path(tmp)):
