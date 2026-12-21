@@ -969,13 +969,63 @@ func (s *simplifier) refreshGraph(graph *ProofGraph) error {
 }
 
 // protectedPublicDecls records every non-private declaration identity and
-// its public interface. Simplification may fold, inline or factor private
-// helpers, but it must not delete, rename, move, privatize, add or mutate a
-// public declaration.
+// its effective public interface, including transitive private data
+// dependencies reachable from that interface. Simplification may fold,
+// inline or factor private proof helpers, but it must not delete, rename,
+// move, privatize, add or mutate a public declaration or any private data
+// definition on which its interface depends.
 type publicDeclRecord struct {
 	Kind                 string
 	Visibility           string
 	InterfaceFingerprint string
+}
+
+// sourceFile caches one whole-file comment-stripped view and its line
+// offsets. Line numbers remain identical to the original source because
+// comment bytes are replaced with spaces except for newlines.
+type sourceFile struct {
+	stripped   string
+	lineStarts []int
+}
+
+type sourceIndex map[string]*sourceFile
+
+func newSourceIndex(files map[string][]byte) sourceIndex {
+	idx := make(sourceIndex, len(files))
+	for name, raw := range files {
+		stripped := stripLeanComments(string(raw))
+		starts := []int{0}
+		for i := 0; i < len(stripped); i++ {
+			if stripped[i] == '\n' {
+				starts = append(starts, i+1)
+			}
+		}
+		idx[name] = &sourceFile{stripped: stripped, lineStarts: starts}
+	}
+	return idx
+}
+
+func (idx sourceIndex) file(name string) (*sourceFile, error) {
+	sf := idx[name]
+	if sf == nil {
+		return nil, fmt.Errorf("%w: missing source file %s", ErrInvalid, name)
+	}
+	return sf, nil
+}
+
+func (f *sourceFile) span(start, end int) (string, error) {
+	if start < 1 || end < start || start > len(f.lineStarts) || end > len(f.lineStarts) {
+		return "", fmt.Errorf("%w: invalid declaration span %d..%d", ErrInvalid, start, end)
+	}
+	lo := f.lineStarts[start-1]
+	hi := len(f.stripped)
+	if end < len(f.lineStarts) {
+		hi = f.lineStarts[end]
+	}
+	if lo < 0 || hi < lo || hi > len(f.stripped) {
+		return "", fmt.Errorf("%w: invalid declaration offsets %d..%d", ErrInvalid, lo, hi)
+	}
+	return f.stripped[lo:hi], nil
 }
 
 func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord, error) {
@@ -983,52 +1033,283 @@ func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord,
 	if err != nil {
 		return nil, err
 	}
+	idx := newSourceIndex(files)
+	privateData := make(map[string]paper.LeanDecl)
+	for _, d := range decls {
+		if d.Visibility == "private" && !oneOf(d.Kind, "theorem", "lemma") {
+			privateData[d.SolutionKey()] = d
+		}
+	}
 	protected := make(map[string]publicDeclRecord)
 	for _, d := range decls {
 		if d.Visibility == "private" {
 			continue
 		}
+		sf, err := idx.file(d.File)
+		if err != nil {
+			return nil, err
+		}
+		full, err := sf.span(d.LineStart, d.LineEnd)
+		if err != nil {
+			return nil, err
+		}
+		edge := full
+		if oneOf(d.Kind, "theorem", "lemma") {
+			if header, ok := theoremHeader(full); ok {
+				edge = header
+			}
+		}
+		fingerprint, err := canonicalFingerprint(edge)
+		if err != nil {
+			return nil, err
+		}
 		key := d.File + "\x00" + d.Name
 		if _, duplicate := protected[key]; duplicate {
 			return nil, fmt.Errorf("%w: duplicate protected declaration %s", ErrInvalid, key)
 		}
-		var fingerprint string
-		if oneOf(d.Kind, "theorem", "lemma") {
-			fingerprint = canonicalSig(d.Signature)
-		} else {
-			raw, ok := files[d.File]
-			if !ok {
-				return nil, fmt.Errorf("%w: missing protected declaration file %s", ErrInvalid, d.File)
+		protected[key] = publicDeclRecord{Kind: d.Kind, Visibility: d.Visibility, InterfaceFingerprint: fingerprint}
+
+		tokens := identifierSet(edge)
+		deps := dependencySet(d)
+		seen := make(map[string]bool)
+		var pending []paper.LeanDecl
+		addReachable := func(tokens map[string]bool, deps map[string]bool) {
+			for _, target := range privateData {
+				sk := target.SolutionKey()
+				if seen[sk] {
+					continue
+				}
+				if tokenReferencesName(tokens, target.Name) || deps != nil && deps[sk] {
+					seen[sk] = true
+					pending = append(pending, target)
+				}
 			}
-			fingerprint, err = canonicalFullDecl(raw, d.LineStart, d.LineEnd)
+		}
+		if oneOf(d.Kind, "theorem", "lemma") {
+			// A proof body may freely change; only the theorem/lemma type
+			// interface can create an effective public data dependency.
+			addReachable(tokens, nil)
+		} else {
+			addReachable(tokens, deps)
+		}
+		for len(pending) > 0 {
+			target := pending[0]
+			pending = pending[1:]
+			tsf, err := idx.file(target.File)
 			if err != nil {
 				return nil, err
 			}
+			targetFull, err := tsf.span(target.LineStart, target.LineEnd)
+			if err != nil {
+				return nil, err
+			}
+			targetFingerprint, err := canonicalFingerprint(targetFull)
+			if err != nil {
+				return nil, err
+			}
+			targetKey := target.File + "\x00" + target.Name
+			record := publicDeclRecord{Kind: target.Kind, Visibility: target.Visibility, InterfaceFingerprint: targetFingerprint}
+			if previous, ok := protected[targetKey]; ok {
+				if previous != record {
+					return nil, fmt.Errorf("%w: conflicting protected declaration %s", ErrInvalid, targetKey)
+				}
+			} else {
+				protected[targetKey] = record
+			}
+			addReachable(identifierSet(targetFull), dependencySet(target))
 		}
-		protected[key] = publicDeclRecord{Kind: d.Kind, Visibility: d.Visibility, InterfaceFingerprint: fingerprint}
 	}
 	return protected, nil
 }
 
-func canonicalSig(signature string) string {
-	return normalizeLeanSource(signature)
+func dependencySet(d paper.LeanDecl) map[string]bool {
+	deps := make(map[string]bool, len(d.Dependencies)+len(d.RecursiveDependencies))
+	for _, dep := range d.Dependencies {
+		deps[dep] = true
+	}
+	for _, dep := range d.RecursiveDependencies {
+		deps[dep] = true
+	}
+	return deps
 }
 
-func canonicalFullDecl(raw []byte, start, end int) (string, error) {
-	if start < 1 || end < start {
-		return "", fmt.Errorf("%w: invalid declaration span %d..%d", ErrInvalid, start, end)
+func splitLeanName(name string) []string {
+	var comps []string
+	start, quoted := 0, false
+	for i := 0; i < len(name); {
+		r, w := utf8.DecodeRuneInString(name[i:])
+		if w <= 0 {
+			w = 1
+		}
+		switch r {
+		case '«':
+			quoted = true
+		case '»':
+			quoted = false
+		case '.':
+			if !quoted {
+				comps = append(comps, name[start:i])
+				start = i + w
+			}
+		}
+		i += w
 	}
-	lines := strings.Split(string(raw), "\n")
-	if end > len(lines) {
-		return "", fmt.Errorf("%w: declaration span %d..%d past end of file", ErrInvalid, start, end)
+	return append(comps, name[start:])
+}
+
+func qualNameSuffixes(name string) []string {
+	comps := splitLeanName(name)
+	suffixes := make([]string, 0, len(comps))
+	for i := range comps {
+		suffixes = append(suffixes, strings.Join(comps[i:], "."))
 	}
-	return normalizeLeanSource(strings.Join(lines[start-1:end], "\n")), nil
+	return suffixes
+}
+
+func tokenReferencesName(tokens map[string]bool, name string) bool {
+	suffixes := qualNameSuffixes(name)
+	for token := range tokens {
+		for _, suffix := range suffixes {
+			if token == suffix || strings.HasSuffix(token, "."+suffix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func identifierSet(text string) map[string]bool {
+	set := make(map[string]bool)
+	for _, token := range scanLeanTokens(text) {
+		if token.kind == leanTokenIdent {
+			set[token.text] = true
+		}
+	}
+	return set
+}
+
+// canonicalFingerprint rejects an unexpectedly empty normalized declaration
+// so every protection check fails closed.
+func canonicalFingerprint(text string) (string, error) {
+	normalized := normalizeStrippedSource(text)
+	if normalized == "" {
+		return "", fmt.Errorf("%w: empty normalized declaration fingerprint", ErrInvalid)
+	}
+	return normalized, nil
+}
+
+// stripLeanComments removes Lean line and nested block comments across the
+// whole file, replacing every comment byte except '\n' with a space. The
+// result has the original byte length and exact line positions.
+func stripLeanComments(src string) string {
+	var out strings.Builder
+	out.Grow(len(src))
+	writeSpaces := func(width int) {
+		for k := 0; k < width; k++ {
+			out.WriteByte(' ')
+		}
+	}
+	for i := 0; i < len(src); {
+		if i+1 < len(src) && src[i] == '-' && src[i+1] == '-' {
+			out.WriteString("  ")
+			i += 2
+			for i < len(src) && src[i] != '\n' {
+				_, w := utf8.DecodeRuneInString(src[i:])
+				if w <= 0 {
+					w = 1
+				}
+				writeSpaces(w)
+				i += w
+			}
+			continue
+		}
+		if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
+			out.WriteString("  ")
+			i += 2
+			for depth := 1; i < len(src) && depth > 0; {
+				if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
+					out.WriteString("  ")
+					i += 2
+					depth++
+					continue
+				}
+				if i+1 < len(src) && src[i] == '-' && src[i+1] == '/' {
+					out.WriteString("  ")
+					i += 2
+					depth--
+					continue
+				}
+				if src[i] == '\n' {
+					out.WriteByte('\n')
+					i++
+					continue
+				}
+				_, w := utf8.DecodeRuneInString(src[i:])
+				if w <= 0 {
+					w = 1
+				}
+				writeSpaces(w)
+				i += w
+			}
+			continue
+		}
+		if src[i] == 'r' && (i == 0 || !leanIdentRuneBefore(src, i)) {
+			if end := leanRawStringEnd(src, i); end > i {
+				out.WriteString(src[i:end])
+				i = end
+				continue
+			}
+		}
+		if src[i] == '"' {
+			end := leanQuotedEnd(src, i, '"')
+			out.WriteString(src[i:end])
+			i = end
+			continue
+		}
+		if src[i] == '\'' {
+			if end := leanCharEnd(src, i); end > i {
+				out.WriteString(src[i:end])
+				i = end
+				continue
+			}
+		}
+		r, w := utf8.DecodeRuneInString(src[i:])
+		if w <= 0 {
+			w = 1
+		}
+		if r == '«' {
+			j := i + w
+			for j < len(src) {
+				if src[j] == '\n' {
+					break
+				}
+				rr, ww := utf8.DecodeRuneInString(src[j:])
+				if ww <= 0 {
+					ww = 1
+				}
+				j += ww
+				if rr == '»' {
+					break
+				}
+			}
+			out.WriteString(src[i:j])
+			i = j
+			continue
+		}
+		out.WriteString(src[i : i+w])
+		i += w
+	}
+	return out.String()
 }
 
 // normalizeLeanSource drops comments while preserving literal contents and
 // collapses runs of whitespace outside literals. It is used only to compare
 // declaration identity across a simplification pass.
 func normalizeLeanSource(src string) string {
+	return normalizeStrippedSource(stripLeanComments(src))
+}
+
+func normalizeStrippedSource(src string) string {
 	var out strings.Builder
 	out.Grow(len(src))
 	pending := false
@@ -1043,30 +1324,6 @@ func normalizeLeanSource(src string) string {
 		out.WriteString(part)
 	}
 	for i := 0; i < len(src); {
-		if i+1 < len(src) && src[i] == '-' && src[i+1] == '-' {
-			i += 2
-			for i < len(src) && src[i] != '\n' {
-				i++
-			}
-			pending = true
-			continue
-		}
-		if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
-			i += 2
-			for depth := 1; i < len(src) && depth > 0; {
-				if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
-					depth++
-					i += 2
-				} else if i+1 < len(src) && src[i] == '-' && src[i+1] == '/' {
-					depth--
-					i += 2
-				} else {
-					i++
-				}
-			}
-			pending = true
-			continue
-		}
 		if src[i] == 'r' && (i == 0 || !leanIdentRuneBefore(src, i)) {
 			if end := leanRawStringEnd(src, i); end > i {
 				emit(src[i:end])
@@ -1080,28 +1337,35 @@ func normalizeLeanSource(src string) string {
 			i = end
 			continue
 		}
-		if src[i] == '\'' && leanCharStart(src, i) {
-			end := leanQuotedEnd(src, i, '\'')
-			emit(src[i:end])
-			i = end
-			continue
-		}
-		if src[i] == '«' {
-			end := i + 1
-			for end < len(src) && src[end] != '\n' {
-				if src[end] == '»' {
-					end++
-					break
-				}
-				end++
+		if src[i] == '\'' {
+			if end := leanCharEnd(src, i); end > i {
+				emit(src[i:end])
+				i = end
+				continue
 			}
-			emit(src[i:end])
-			i = end
-			continue
 		}
 		r, size := utf8.DecodeRuneInString(src[i:])
 		if size <= 0 {
 			size = 1
+		}
+		if r == '«' {
+			j := i + size
+			for j < len(src) {
+				if src[j] == '\n' {
+					break
+				}
+				rr, ww := utf8.DecodeRuneInString(src[j:])
+				if ww <= 0 {
+					ww = 1
+				}
+				j += ww
+				if rr == '»' {
+					break
+				}
+			}
+			emit(src[i:j])
+			i = j
+			continue
 		}
 		if unicode.IsSpace(r) {
 			pending = true
@@ -1149,22 +1413,63 @@ func leanRawStringEnd(src string, i int) int {
 	return len(src)
 }
 
-func leanCharStart(src string, i int) bool {
-	if leanIdentRuneBefore(src, i) || i+1 >= len(src) {
-		return false
+func leanCharEnd(src string, i int) int {
+	if i >= len(src) || src[i] != '\'' || leanIdentRuneBefore(src, i) || i+1 >= len(src) {
+		return 0
 	}
-	if src[i+1] == '\\' {
-		for j := i + 2; j < len(src) && j <= i+12; j++ {
-			if src[j] == '\'' {
-				return true
+	j := i + 1
+	if src[j] == '\n' || src[j] == '\'' {
+		return 0
+	}
+	if src[j] == '\\' {
+		j++
+		if j >= len(src) || src[j] == '\n' {
+			return 0
+		}
+		r, w := utf8.DecodeRuneInString(src[j:])
+		if w <= 0 {
+			w = 1
+		}
+		j += w
+		switch r {
+		case 'x':
+			for k := 0; k < 2 && j < len(src) && isLeanHex(src[j]); k++ {
+				j++
 			}
-			if src[j] == '\n' {
-				return false
+		case 'u':
+			if j < len(src) && src[j] == '{' {
+				j++
+				for j < len(src) && src[j] != '}' && src[j] != '\n' {
+					j++
+				}
+				if j >= len(src) || src[j] != '}' {
+					return 0
+				}
+				j++
+			} else {
+				for k := 0; k < 4 && j < len(src) && isLeanHex(src[j]); k++ {
+					j++
+				}
 			}
 		}
-		return false
+	} else {
+		r, w := utf8.DecodeRuneInString(src[j:])
+		if w <= 0 {
+			w = 1
+		}
+		if r == '\n' {
+			return 0
+		}
+		j += w
 	}
-	return i+2 < len(src) && src[i+1] != '\n' && src[i+2] == '\''
+	if j < len(src) && src[j] == '\'' {
+		return j + 1
+	}
+	return 0
+}
+
+func isLeanHex(b byte) bool {
+	return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
 }
 
 func leanQuotedEnd(src string, i int, quote byte) int {
@@ -1178,6 +1483,391 @@ func leanQuotedEnd(src string, i int, quote byte) int {
 		}
 	}
 	return len(src)
+}
+
+type leanTokenKind byte
+
+const (
+	leanTokenIdent leanTokenKind = iota
+	leanTokenLiteral
+	leanTokenSymbol
+)
+
+type leanScanToken struct {
+	text  string
+	start int
+	end   int
+	line  int
+	first bool
+	kind  leanTokenKind
+}
+
+func advancePos(src string, line, col int) (int, int) {
+	for _, r := range src {
+		if r == '\n' {
+			line++
+			col = 1
+		} else {
+			col++
+		}
+	}
+	return line, col
+}
+
+func scanLeanIdentEnd(src string, i int) int {
+	j := i
+	if j < len(src) {
+		r, w := utf8.DecodeRuneInString(src[j:])
+		if w <= 0 {
+			w = 1
+		}
+		if r == '«' {
+			j += w
+			for j < len(src) {
+				rr, ww := utf8.DecodeRuneInString(src[j:])
+				if ww <= 0 {
+					ww = 1
+				}
+				j += ww
+				if rr == '»' || rr == '\n' {
+					break
+				}
+			}
+		} else {
+			j += w
+		}
+	}
+	for {
+		for j < len(src) {
+			r, w := utf8.DecodeRuneInString(src[j:])
+			if w <= 0 {
+				w = 1
+			}
+			if !(unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) || strings.ContainsRune("_'!?′", r)) {
+				break
+			}
+			j += w
+		}
+		if j < len(src) && src[j] == '.' {
+			next, w := utf8.DecodeRuneInString(src[j+1:])
+			if w > 0 && (next == '_' || next == '«' || unicode.IsLetter(next)) {
+				j++
+				continue
+			}
+		}
+		return j
+	}
+}
+
+func scanLeanTokens(src string) []leanScanToken {
+	var tokens []leanScanToken
+	line, col := 1, 1
+	prevEndLine := 0
+	for i := 0; i < len(src); {
+		r, w := utf8.DecodeRuneInString(src[i:])
+		if w <= 0 {
+			w = 1
+		}
+		if unicode.IsSpace(r) {
+			if r == '\n' {
+				line++
+				col = 1
+			} else {
+				col++
+			}
+			i += w
+			continue
+		}
+		if i+1 < len(src) && src[i] == '-' && src[i+1] == '-' {
+			start := i
+			for i < len(src) && src[i] != '\n' {
+				_, ww := utf8.DecodeRuneInString(src[i:])
+				if ww <= 0 {
+					ww = 1
+				}
+				i += ww
+			}
+			col += i - start
+			continue
+		}
+		if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
+			start := i
+			i += 2
+			for depth := 1; i < len(src) && depth > 0; {
+				if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
+					i += 2
+					depth++
+				} else if i+1 < len(src) && src[i] == '-' && src[i+1] == '/' {
+					i += 2
+					depth--
+				} else {
+					_, ww := utf8.DecodeRuneInString(src[i:])
+					if ww <= 0 {
+						ww = 1
+					}
+					i += ww
+				}
+			}
+			line, col = advancePos(src[start:i], line, col)
+			continue
+		}
+		start, startLine, startCol := i, line, col
+		kind := leanTokenSymbol
+		switch {
+		case src[i] == 'r' && (i == 0 || !leanIdentRuneBefore(src, i)):
+			if end := leanRawStringEnd(src, i); end > i {
+				i = end
+				kind = leanTokenLiteral
+			}
+		case src[i] == '"':
+			i = leanQuotedEnd(src, i, '"')
+			kind = leanTokenLiteral
+		case src[i] == '\'':
+			if end := leanCharEnd(src, i); end > i {
+				i = end
+				kind = leanTokenLiteral
+			}
+		}
+		if i == start {
+			if r == '_' || r == '«' || unicode.IsLetter(r) {
+				i = scanLeanIdentEnd(src, i)
+				kind = leanTokenIdent
+			} else if i+1 < len(src) && (src[i:i+2] == ":=" || src[i:i+2] == "=>" || src[i:i+2] == "||" || src[i:i+2] == "::" || src[i:i+2] == "->" || src[i:i+2] == "<-") {
+				i += 2
+			} else {
+				i += w
+			}
+		}
+		if i <= start {
+			i = start + 1
+		}
+		tokens = append(tokens, leanScanToken{text: src[start:i], start: start, end: i, line: startLine, first: len(tokens) == 0 || startLine != prevEndLine, kind: kind})
+		line, col = advancePos(src[start:i], line, col)
+		prevEndLine = line
+		_ = startCol
+	}
+	return tokens
+}
+
+func isOpenDelim(s string) bool {
+	switch s {
+	case "(", "[", "{", "⦃", "⟨":
+		return true
+	}
+	return false
+}
+
+func isCloseDelim(s string) bool {
+	switch s {
+	case ")", "]", "}", "⦄", "⟩":
+		return true
+	}
+	return false
+}
+
+// theoremHeader returns the public type interface of a theorem/lemma by
+// scanning its full declaration for the true body delimiter. Type-level let
+// bindings contain their own ':=' tokens, so plain signature slicing would
+// truncate the public type. Ambiguous spans fail closed to the full slice.
+func theoremHeader(text string) (string, bool) {
+	tokens := scanLeanTokens(text)
+	if len(tokens) == 0 {
+		return "", false
+	}
+	kindIdx := -1
+	for i, token := range tokens {
+		if token.kind == leanTokenIdent && (token.text == "theorem" || token.text == "lemma") {
+			kindIdx = i
+			break
+		}
+	}
+	if kindIdx < 0 {
+		return "", false
+	}
+	depth, colonIdx := 0, -1
+	for i := kindIdx + 1; i < len(tokens); i++ {
+		token := tokens[i]
+		if isOpenDelim(token.text) {
+			depth++
+			continue
+		}
+		if isCloseDelim(token.text) {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth == 0 && token.text == ":" && token.kind == leanTokenSymbol {
+			colonIdx = i
+			break
+		}
+	}
+	if colonIdx < 0 {
+		return "", false
+	}
+	depth, letDepth := 0, 0
+	for i := colonIdx + 1; i < len(tokens); i++ {
+		token := tokens[i]
+		if isOpenDelim(token.text) {
+			depth++
+			continue
+		}
+		if isCloseDelim(token.text) {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth > 0 {
+			continue
+		}
+		if token.kind == leanTokenIdent {
+			switch token.text {
+			case "let":
+				letDepth++
+			case "in":
+				if letDepth > 0 {
+					letDepth--
+				}
+			case "where":
+				if letDepth == 0 {
+					return text[:token.start], true
+				}
+			}
+			continue
+		}
+		if token.text == ";" && token.kind == leanTokenSymbol {
+			if letDepth > 0 {
+				letDepth--
+			}
+			continue
+		}
+		if token.text == ":=" && letDepth == 0 {
+			return text[:token.start], true
+		}
+		if token.text == "|" && letDepth == 0 && equationBarStartsBody(tokens, i) {
+			return text[:token.start], true
+		}
+	}
+	return "", false
+}
+
+func equationBarStartsBody(tokens []leanScanToken, idx int) bool {
+	depth := 0
+	for i := idx + 1; i < len(tokens); i++ {
+		token := tokens[i]
+		if isOpenDelim(token.text) {
+			depth++
+			continue
+		}
+		if isCloseDelim(token.text) {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth > 0 {
+			continue
+		}
+		if token.text == "=>" {
+			return true
+		}
+		if token.text == "|" || token.text == ":=" || token.text == "where" || token.text == ";" {
+			return false
+		}
+	}
+	return false
+}
+
+var contextDirectiveStarts = map[string]bool{
+	"variable": true, "variables": true, "universe": true, "universes": true,
+	"open": true, "namespace": true, "end": true, "section": true,
+	"attribute": true, "local": true, "scoped": true, "notation": true,
+	"macro": true, "syntax": true, "infix": true, "infixl": true,
+	"infixr": true, "prefix": true, "postfix": true,
+}
+
+var topLevelCommandStarts = map[string]bool{
+	"import": true, "prelude": true, "module": true, "namespace": true,
+	"section": true, "end": true, "mutual": true, "open": true, "universe": true,
+	"universes": true, "variable": true, "variables": true, "set_option": true,
+	"attribute": true, "include": true, "omit": true, "example": true,
+	"axiom": true, "constant": true, "syntax": true, "macro": true,
+	"notation": true, "elab": true, "export": true, "def": true, "abbrev": true,
+	"opaque": true, "theorem": true, "lemma": true, "structure": true,
+	"class": true, "inductive": true, "instance": true, "local": true,
+	"scoped": true, "private": true, "public": true, "protected": true,
+	"noncomputable": true, "unsafe": true, "partial": true, "nonrec": true,
+	"infix": true, "infixl": true, "infixr": true, "prefix": true, "postfix": true,
+}
+
+// contextDirectives extracts the ordered normalized sequence of top-level
+// context-affecting directives outside declaration bodies for each file that
+// declares at least one non-private declaration.
+func contextDirectives(files map[string][]byte) (map[string][]string, error) {
+	decls, err := paper.SolutionDeclarations(files)
+	if err != nil {
+		return nil, err
+	}
+	idx := newSourceIndex(files)
+	byFile := make(map[string][]paper.LeanDecl)
+	hasPublic := make(map[string]bool)
+	for _, d := range decls {
+		byFile[d.File] = append(byFile[d.File], d)
+		if d.Visibility != "private" {
+			hasPublic[d.File] = true
+		}
+	}
+	out := make(map[string][]string)
+	for name := range files {
+		if !hasPublic[name] {
+			continue
+		}
+		sf, err := idx.file(name)
+		if err != nil {
+			return nil, err
+		}
+		excluded := make(map[int]bool)
+		for _, d := range byFile[name] {
+			for line := d.LineStart; line <= d.LineEnd; line++ {
+				excluded[line] = true
+			}
+		}
+		var rest []leanScanToken
+		for _, token := range scanLeanTokens(sf.stripped) {
+			if !excluded[token.line] {
+				rest = append(rest, token)
+			}
+		}
+		var groups [][]leanScanToken
+		var current []leanScanToken
+		for _, token := range rest {
+			commandStart := token.first && (topLevelCommandStarts[token.text] || token.text == "@" || token.text == "#")
+			if commandStart && len(current) > 0 {
+				groups = append(groups, current)
+				current = nil
+			}
+			current = append(current, token)
+		}
+		if len(current) > 0 {
+			groups = append(groups, current)
+		}
+		var sequence []string
+		for _, group := range groups {
+			if !contextDirectiveStarts[group[0].text] {
+				continue
+			}
+			normalized, err := canonicalFingerprint(sf.stripped[group[0].start:group[len(group)-1].end])
+			if err != nil {
+				return nil, err
+			}
+			sequence = append(sequence, normalized)
+		}
+		if len(sequence) > 0 {
+			out[name] = sequence
+		}
+	}
+	return out, nil
 }
 
 // Public declarations must remain reachable, not just survive as unused
@@ -1272,6 +1962,17 @@ func antiGolf(before, after map[string][]byte, target string, ids []string, find
 	}
 	if !maps.Equal(beforeProtected, afterProtected) {
 		return fmt.Errorf("%w: non-private declaration drift", ErrInvalid)
+	}
+	beforeContext, err := contextDirectives(before)
+	if err != nil {
+		return err
+	}
+	afterContext, err := contextDirectives(after)
+	if err != nil {
+		return err
+	}
+	if !maps.EqualFunc(beforeContext, afterContext, slices.Equal) {
+		return fmt.Errorf("%w: file context directive drift", ErrInvalid)
 	}
 	return nil
 }

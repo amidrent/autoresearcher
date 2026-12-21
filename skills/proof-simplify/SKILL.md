@@ -64,8 +64,14 @@ cosmetic edits:
 - Upgrade verbose arithmetic tactic chains to `grind`, `nlinarith`, `positivity` or an existing Mathlib lemma
   when it preserves the statement and does not increase tactic-chain or combinator counts.
 - Private declarations may be added, inlined, folded, factored or removed freely. All non-private
-  declarations are mechanically protected: the controller fingerprints every non-private declaration and
-  rejects any drift.
+  declarations are mechanically protected: the controller fingerprints every non-private declaration
+  and its effective public type, including every transitively referenced `private` data declaration
+  (`def`, `abbrev`, `structure`, `class`, `inductive`, `instance`, `opaque`), and rejects any drift.
+  Private proof helpers (`private theorem`/`private lemma`) remain foldable.
+- File-level context directives outside declaration bodies (`variable`, `variables`, `universe`,
+  `universes`, `open`, `namespace`, `end`, `section`, `attribute`, `local`, `scoped`, `notation`,
+  `macro`, `syntax`, `infix`, `infixl`, `infixr`, `prefix`, `postfix`) are frozen and compared as an
+  ordered normalized sequence; changing them is rejected even when declaration text is unchanged.
 
 ## Unconditional anti-golf rules (both roles, every file)
 
