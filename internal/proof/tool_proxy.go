@@ -36,6 +36,8 @@ var (
 // the branch; the two other roots are for the post-proof finder and editor.
 type HelperScreenOptions struct {
 	RunRoot, BranchID string
+	// Required for a detached assembled snapshot (no live branch mount).
+	ChallengeSHA256 string
 	// Exemption requires both the trusted target name and its exact type.
 	TargetDecl, TargetStatementSHA256 string
 	SolutionPath                      string
@@ -217,10 +219,62 @@ func (g helperGate) screen(ctx context.Context, target string) (ScreenedSolution
 	if _, ok := pins.files[target]; target != "" && !ok {
 		return out, ErrUnsafePath
 	}
+	return g.screenInventory(ctx, stage, pins.files, pins.verify)
+}
+
+// ScreenSnapshotBeforeElaboration never publishes the candidate into the
+// branch. Freeze the caller's bytes and use exactly the live helper gate.
+func ScreenSnapshotBeforeElaboration(ctx context.Context, o HelperScreenOptions, assembledFiles map[string][]byte) (ScreenedSolution, error) {
+	return newHelperGate(o).snapshot(ctx, assembledFiles)
+}
+
+func (g helperGate) snapshot(ctx context.Context, assembledFiles map[string][]byte) (ScreenedSolution, error) {
+	var out ScreenedSolution
+	if _, err := g.opts.solution(); err != nil || !hashes(g.opts.ChallengeSHA256) || len(assembledFiles) == 0 || len(assembledFiles) > 256 {
+		return out, ErrInvalid
+	}
+	verify := func() error {
+		_, err := frozenChallenge(g.opts.RunRoot, g.opts.ChallengeSHA256)
+		return err
+	}
+	if err := verify(); err != nil {
+		return out, err
+	}
+	files := make(map[string][]byte, len(assembledFiles))
+	remaining := 8 << 20
+	dirs := map[string]bool{}
+	for path, data := range assembledFiles {
+		if !solutionFile(path) || !local(path) || strings.EqualFold(filepath.Base(path), "Challenge.lean") || len(data) > remaining || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+			return out, ErrUnsafePath
+		}
+		for _, part := range strings.Split(strings.TrimSuffix(path, ".lean"), "/") {
+			if !slugModule.MatchString(part) {
+				return out, ErrUnsafePath
+			}
+		}
+		for dir := filepath.Dir(path); dir != "."; dir = filepath.Dir(dir) {
+			dirs[dir] = true
+			if len(dirs) > 256 {
+				return out, ErrUnsafePath
+			}
+		}
+		remaining -= len(data)
+		files[path] = bytes.Clone(data)
+	}
+	stage, err := openStage(g.opts.RunRoot, false)
+	if err != nil {
+		return out, err
+	}
+	defer stage.Close()
+	return g.screenInventory(ctx, stage, files, verify)
+}
+
+func (g helperGate) screenInventory(ctx context.Context, stage *PinnedDir, files map[string][]byte, verify func() error) (ScreenedSolution, error) {
+	var out ScreenedSolution
 	// Screen the entire mounted inventory, a strict superset of the target's
 	// transitive imports (including private, public and escaped module forms).
-	texts := make(map[string]string, len(pins.files))
-	for path, data := range pins.files {
+	texts := make(map[string]string, len(files))
+	for path, data := range files {
 		text := string(data)
 		if _, bad := verifier.ScanStaticForbidden(text); len(bad) > 0 {
 			return out, fmt.Errorf("static_forbidden: %s", bad[0])
@@ -228,24 +282,24 @@ func (g helperGate) screen(ctx context.Context, target string) (ScreenedSolution
 		texts[path] = text
 	}
 	if len(texts) == 0 {
-		out.Files = pins.files
-		return out, pins.verify()
+		out.Files = files
+		return out, verify()
 	}
 	headers, err := g.static(ctx, texts)
 	if err != nil {
 		return out, fmt.Errorf("static_forbidden: %w", err)
 	}
-	if err = pins.verify(); err != nil {
+	if err = verify(); err != nil {
 		return out, err
 	}
 	out.Records, err = g.screenHeaders(ctx, stage, texts, headers)
 	if err != nil {
 		return out, err
 	}
-	if err = errors.Join(ctx.Err(), pins.verify(), stage.Verify()); err != nil {
+	if err = errors.Join(ctx.Err(), verify(), stage.Verify()); err != nil {
 		return out, err
 	}
-	out.Files = pins.files
+	out.Files = files
 	return out, nil
 }
 

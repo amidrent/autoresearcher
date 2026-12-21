@@ -1,0 +1,542 @@
+package proof
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"autoresearcher/internal/novelty"
+	"autoresearcher/internal/v6/verifier"
+)
+
+func utcStamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+
+func colabCommitment(r ColabEgressRecord) RunLedgerEntry {
+	event := "open_prover_attempt"
+	if r.Phase == "session_settled" {
+		event = "colab_session_settled"
+	}
+	return RunLedgerEntry{RunID: r.RunID, Epoch: r.Epoch, Event: event, Role: "leaf-prover", ControllerTabID: r.SessionName, ArtifactSHA256: r.EgressEventSHA256, TimestampUTC: r.TimestampUTC}
+}
+
+// Reuse the post-seal state machine to check the physical trace even when a
+// crash has not yet allowed all of its ledger commitments to be signed. The
+// expected commitments here are NOT evidence; reconcileLedger separately
+// checks each actual signature, tab, epoch, and artifact digest.
+func replayColabRecords(d *PinnedDir, records []ColabEgressRecord) (*egressReplay, error) {
+	s := &egressReplay{
+		ledger: artifactLedger{}, receipts: map[string]LeafAuditReceipt{}, sessions: map[string]*sessionEvidence{},
+		last: map[string]ColabEgressRecord{}, models: map[proverTuple]*modelEvidence{}, interrupted: true,
+	}
+	if err := d.visitJSON(leafAuditDir, s.readReceipt); err != nil {
+		return nil, err
+	}
+	for _, r := range records {
+		if r.Phase == "complete" || r.Phase == "session_settled" {
+			s.ledger[r.EgressEventSHA256] = colabCommitment(r)
+		}
+		if err := s.apply(r); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+func readColabRecords(d *PinnedDir, runID string) ([]ColabEgressRecord, error) {
+	f, err := lockFile(d, egressName, os.O_RDONLY, syscall.LOCK_SH)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := d.readOpen(f, egressName, maxArtifact)
+	if err != nil || len(raw) == 0 {
+		return nil, ErrInvalid
+	}
+	return decodeEgress(raw, runID)
+}
+
+func colabLedgerIndex(entries []RunLedgerEntry) artifactLedger {
+	idx := artifactLedger{}
+	for _, e := range entries {
+		if oneOf(e.Event, "open_prover_attempt", "colab_session_settled") {
+			idx[e.ArtifactSHA256] = e
+		}
+	}
+	return idx
+}
+
+func reconcileLedger(d *PinnedDir, auth Authority, runID string, rows []ColabEgressRecord, repair bool) error {
+	entries, err := readLedger(d, auth.Policy, runID)
+	if err != nil {
+		return err
+	}
+	state, err := ReplayRunLedger(entries)
+	if err != nil {
+		return err
+	}
+	idx := colabLedgerIndex(entries)
+	var missing []RunLedgerEntry
+	for _, r := range rows {
+		if r.Phase != "complete" && r.Phase != "session_settled" {
+			continue
+		}
+		e := colabCommitment(r)
+		if _, ok := idx[e.ArtifactSHA256]; ok {
+			if _, err := idx.consume(e.ArtifactSHA256, e.Event, e.ControllerTabID, e.Epoch); err != nil {
+				return err
+			}
+			continue
+		}
+		if !repair || state.apply(e) != nil {
+			return fmt.Errorf("%w: invalid Colab commitment", ErrInvalid)
+		}
+		missing = append(missing, e)
+	}
+	if len(idx) != 0 {
+		return fmt.Errorf("%w: missing Colab artifact", ErrInvalid)
+	}
+	for _, e := range missing {
+		if _, err := appendLedger(d, auth, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReconcileEgressRecords runs under the controller's exclusive RunMutation,
+// after CU teardown and before recovery_interrupted. It never calls a model,
+// replays a tactic, or edits a branch. A missing settlement must come from the
+// durable lease, never from an estimate reconstructed from prompts.
+func ReconcileEgressRecords(runRoot string, auth Authority, runID string) error {
+	d, err := openStage(runRoot, false)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	l, err := lockFile(d, ".colab_recovery.lock", os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	rows, err := readColabRecords(d, runID)
+	if err != nil {
+		return err
+	}
+	s, err := replayColabRecords(d, rows)
+	if err != nil {
+		return err
+	}
+	for _, session := range s.sessions {
+		if !session.settled {
+			return ErrOrphanSessionUnconfirmed
+		}
+	}
+	unclaimed := map[string]string{}
+	for hash, a := range s.receipts {
+		intent := s.last[a.CallID]
+		if intent.Phase != "intent" || intent.Round != a.Round || unclaimed[a.CallID] != "" {
+			return ErrInvalid
+		}
+		unclaimed[a.CallID] = hash
+	}
+	// s.last is terminal for complete AND interrupted. Check the full set of
+	// proposed interrupted rows (including orphan receipt identities) first.
+	var interrupted []ColabEgressRecord
+	for _, call := range slices.Sorted(maps.Keys(s.last)) {
+		r := s.last[call]
+		if r.Phase != "intent" {
+			continue
+		}
+		r.Phase, r.OrphanReceiptSHA256, r.TimestampUTC = "interrupted", unclaimed[call], utcStamp(time.Now())
+		r.EgressEventSHA256 = r.EventDigest()
+		if r.Validate() != nil || s.apply(r) != nil {
+			return ErrInvalid
+		}
+		interrupted = append(interrupted, r)
+	}
+	if len(s.receipts) != 0 {
+		return ErrInvalid
+	}
+	if err := reconcileLedger(d, auth, runID, rows, true); err != nil {
+		return err
+	}
+	for _, r := range interrupted {
+		if err := appendColabEgress(d, r); err != nil {
+			return err
+		}
+	}
+	return d.checkFile(l, ".colab_recovery.lock")
+}
+
+// ColabAttributions derives the generation payload only from finished,
+// authenticated physical events. Counts include unsuccessful inference rounds.
+func ColabAttributions(runRoot string, auth Authority, runID string) ([]OpenProverAttribution, error) {
+	d, err := openStage(runRoot, false)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	rows, err := readColabRecords(d, runID)
+	if err != nil {
+		return nil, err
+	}
+	s, err := replayColabRecords(d, rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := reconcileLedger(d, auth, runID, rows, false); err != nil {
+		return nil, err
+	}
+	var out []OpenProverAttribution
+	for tuple, m := range s.models {
+		a := OpenProverAttribution{
+			ModelID: tuple.repo, ModelRevisionSHA: tuple.revision, GPU: tuple.gpu, EffectiveDtype: tuple.dtype,
+			Calls: m.calls, CumulativeCUMilli: m.paid, CumulativeCU: float64(m.paid) / 1000,
+			VerifiedLeaves: len(m.leaves), VerifiedLeafBindings: []VerifiedLeafBinding{},
+		}
+		for _, hash := range slices.Sorted(maps.Keys(m.leaves)) {
+			a.VerifiedLeafBindings = append(a.VerifiedLeafBindings, m.leaves[hash])
+		}
+		out = append(out, a)
+	}
+	slices.SortFunc(out, func(a, b OpenProverAttribution) int { return a.tuple().compare(b.tuple()) })
+	if err := errors.Join(validateAttributions(out), s.checkTotals(out)); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func publishLeafAudit(d *PinnedDir, a LeafAuditReceipt) (string, error) {
+	if err := a.Validate(); err != nil {
+		return "", err
+	}
+	raw, err := novelty.Canonical(a)
+	if err != nil {
+		return "", err
+	}
+	h := digest(raw)
+	return h, d.WriteImmutable(leafAuditDir+"/"+h+".json", raw)
+}
+
+func commitColabEvent(d *PinnedDir, auth Authority, r ColabEgressRecord) error {
+	if r.Phase != "complete" && r.Phase != "session_settled" {
+		return ErrInvalid
+	}
+	entries, err := readLedger(d, auth.Policy, r.RunID)
+	if err != nil {
+		return err
+	}
+	e := colabCommitment(r)
+	if _, err := ReplayRunLedger(append(entries, e)); err != nil {
+		return err
+	}
+	if err := appendColabEgress(d, r); err != nil {
+		return err
+	}
+	_, err = appendLedger(d, auth, e)
+	return err
+}
+
+// LeafProver owns one wave batch. The controller closes it on every exit;
+// the watchdog can independently revoke the session during generation/Lean.
+type LeafProver struct {
+	controller *ColabCUController
+	allow      *MathlibAllowlist
+	hashes     PrivateHashes
+	mu         sync.Mutex
+	verify     func(context.Context, LeafVerifyOptions) (LeafVerifyResult, error)
+}
+
+func NewLeafProver(ctx context.Context, c *ColabCUController, runtime ToolRuntime, privateHygieneHashesPath string) (*LeafProver, error) {
+	if c == nil {
+		return nil, ErrInvalid
+	}
+	h, err := LoadPrivateHygieneHashes(privateHygieneHashesPath)
+	if err != nil {
+		return nil, err
+	}
+	_, root, err := runtime.roots()
+	if err != nil {
+		return nil, err
+	}
+	a, err := LoadMathlibAllowlist(ctx, c.opts.Authority.TrustDir, filepath.Join(root, "verification/lean"))
+	if err != nil {
+		return nil, err
+	}
+	return &LeafProver{controller: c, allow: a, hashes: h, verify: VerifyBranchLeaf}, nil
+}
+
+func (p *LeafProver) Close() error { return p.controller.Close() }
+
+var modelBlock = regexp.MustCompile("(?s)```(?:lean4|lean)\\s*\\n(.*?)```")
+
+// Extract only the body, never compiler commands, imports or a model-supplied
+// statement. The position, statement and all module headers remain host-owned.
+func candidateBody(text string, m SanitizeMap) (string, string, error) {
+	if len(text) > 128<<10 || !utf8.ValidString(text) {
+		return "", "", ErrInvalid
+	}
+	if blocks := modelBlock.FindAllStringSubmatch(text, -1); len(blocks) > 0 {
+		text = blocks[len(blocks)-1][1]
+	}
+	clean, err := maskLeanComments(text)
+	if err != nil {
+		return "", "", ErrInvalid
+	}
+	tokens := scanLeanTokens(clean)
+	for i, t := range tokens {
+		if !oneOf(t.text, "theorem", "lemma") {
+			continue
+		}
+		if i+1 >= len(tokens) || tokens[i+1].text != "ar_goal_0" {
+			return "", "", ErrInvalid
+		}
+		found := false
+		for j := i + 2; j+1 < len(tokens); j++ {
+			if tokens[j].text == ":=" && tokens[j+1].text == "by" {
+				clean = clean[tokens[j+1].end:]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "", "", ErrInvalid
+		}
+		break
+	}
+	clean = strings.TrimSpace(clean)
+	if rest, ok := strings.CutPrefix(clean, "by\n"); ok {
+		clean = strings.TrimSpace(rest)
+	} else if rest, ok := strings.CutPrefix(clean, "by "); ok {
+		clean = strings.TrimSpace(rest)
+	}
+	if !validLeafTactic(clean) {
+		return "", "", ErrInvalid
+	}
+	var bad bool
+	body := leanWord.ReplaceAllStringFunc(clean, func(name string) string {
+		base, _, _ := strings.Cut(name, ".")
+		if generatedName.MatchString(base) {
+			if base == "ar_goal_0" || m.original[base] == "" {
+				bad = true
+			}
+			return m.original[base] + name[len(base):]
+		}
+		return name
+	})
+	if bad || !validLeafTactic(body) {
+		return "", "", ErrInvalid
+	}
+	return body, clean, nil
+}
+
+func validLeafTactic(body string) bool {
+	if !nonempty(body) || len(body) > 64<<10 || !utf8.ValidString(body) || strings.ContainsAny(body, "#`\x00«»\"") {
+		return false
+	}
+	if count, bad := verifier.ScanStaticForbidden(body); count != 0 || len(bad) != 0 {
+		return false
+	}
+	for _, tok := range scanLeanTokens(body) {
+		if tok.kind == leanTokenLiteral || blockedLean[tok.text] || oneOf(tok.text,
+			"theorem", "lemma", "def", "abbrev", "example", "opaque", "instance", "structure", "class", "inductive",
+			"import", "end", "namespace", "section", "open", "export", "variable", "universe", "module", "deriving",
+			"noncomputable", "scoped", "local", "where", "set_option", "run_tac", "exact?", "suggest_tactics") {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *LeafProver) validatePrompt(prompt ColabPrompt) ([]byte, error) {
+	raw, err := novelty.Canonical(prompt)
+	if err != nil {
+		return nil, err
+	}
+	problem := p.controller.opts.Problem
+	return raw, ValidateOutboundPayload(prompt, raw, problem.RunID, problem.ProblemID, p.allow, p.hashes)
+}
+
+func (ob LeafObligation) branchPath() string { return ".branches/" + ob.BranchID + "/" + ob.SourceFile }
+
+func (ob LeafObligation) pinnedInput(d *PinnedDir) ([]byte, error) {
+	prior, err := d.ReadFile(ob.branchPath(), 8<<20)
+	if err != nil || digest(prior) != ob.SourceSHA256 {
+		return nil, ErrUnsafePath
+	}
+	holes, err := originalHoles(prior)
+	if err != nil || !slices.Contains(holes, holeSpan{ob.HoleStart, ob.HoleEnd}) {
+		return nil, ErrInvalid
+	}
+	return prior, nil
+}
+
+// Prove lazily opens the GPU only after the exact first prompt passes. The
+// caller supplies a controller-generated call ID, never a model identifier.
+// Use a wave-scoped context (or call Start with one before the first leaf).
+func (p *LeafProver) Prove(ctx context.Context, o LeafVerifyOptions) (LeafVerifyResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var zero LeafVerifyResult
+	c := p.controller
+	if o.Screen.RunRoot != c.opts.RunRoot || o.Obligation.BranchID != o.Screen.BranchID || !o.Obligation.valid() ||
+		!oneOf(o.Screen.SolutionPath, "", ".branches/"+o.Screen.BranchID+"/Solution") || !callPattern.MatchString(o.CallID) ||
+		o.Budget == nil || !hashes(o.ChallengeSHA256) {
+		return zero, ErrInvalid
+	}
+	if _, err := frozenChallenge(o.Screen.RunRoot, o.ChallengeSHA256); err != nil {
+		return zero, err
+	}
+	d, err := openStage(o.Screen.RunRoot, false)
+	if err != nil {
+		return zero, err
+	}
+	_, err = o.Obligation.pinnedInput(d)
+	if err = errors.Join(err, d.Close()); err != nil {
+		return zero, err
+	}
+	o.RunID = c.opts.Problem.RunID
+	goal, names, err := SanitizeLean(o.Obligation.HeaderSource, p.allow)
+	if err != nil {
+		return zero, err
+	}
+	prompt := initialPrompt(goal)
+	raw, err := p.validatePrompt(prompt)
+	if err != nil {
+		return zero, err
+	}
+	s, err := c.start(ctx, o.CallID)
+	if err != nil {
+		return zero, err
+	}
+	work, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(s.ctx, cancel)()
+	o.ModelRepo, o.ModelRevisionSHA, o.GPU, o.EffectiveDtype = s.identity.ModelRepo, s.identity.ModelRevisionSHA, s.identity.GPU, s.identity.EffectiveDtype
+	maxRepairs := min(3, s.model.SamplingDefaults.MaxRepairRounds)
+	for round := 0; round <= maxRepairs; round++ {
+		if err := work.Err(); err != nil {
+			return zero, err
+		}
+		o.Round = round
+		result, proof, diag, err := p.attempt(work, s, o, raw, names)
+		if err != nil || result.Receipt.AssembledPassed || round == maxRepairs {
+			return result, err
+		}
+		prompt.repair(feedback(proof, p.allow, names), feedback(diag, p.allow, names))
+		raw, err = p.validatePrompt(prompt)
+		if err != nil {
+			return zero, err
+		}
+	}
+	return zero, ErrInvalid
+}
+
+func (p *LeafProver) attempt(ctx context.Context, s *colabSession, o LeafVerifyOptions, raw []byte, names SanitizeMap) (LeafVerifyResult, string, string, error) {
+	var winner LeafVerifyResult
+	ob := o.Obligation
+	start := time.Now()
+	r := s.identity
+	r.Phase, r.TimestampUTC, r.CallID, r.Round = "intent", utcStamp(start), o.CallID, o.Round
+	r.BranchID, r.NodeID, r.NodeRevision, r.LeafDecl, r.GoalSHA256 = ob.BranchID, ob.NodeID, ob.NodeRevision, ob.LeafDecl, ob.GoalSHA256
+	r.SanitizedOK, r.PromptSHA256, r.WorkerScriptSHA256 = true, digest(raw), ColabWorkerScriptSHA256
+	if err := s.publication(ctx, func(d *PinnedDir) error { return appendColabEgress(d, r) }); err != nil {
+		return winner, "", "", err
+	}
+	candidates, err := s.generate(ctx, raw)
+	if err != nil {
+		return winner, "", "", err
+	}
+	var proof, diagnostic string
+	rejected, compiled := 0, 0
+	for i, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return winner, "", "", err
+		}
+		body, echo, err := candidateBody(candidate, names)
+		if err != nil {
+			rejected++
+			continue
+		}
+		o.CandidateIndex, o.CandidateTactic = i, body
+		result, err := p.verify(ctx, o)
+		if err != nil && !errors.Is(err, ErrLeafRejected) {
+			return winner, "", "", err
+		}
+		if result.AttemptedCompile {
+			compiled++
+		} else {
+			rejected++
+		}
+		if err == nil && result.Receipt.AssembledPassed {
+			winner = result
+			break
+		}
+		if diagnostic == "" {
+			for _, diag := range result.Diagnostics {
+				if diag.Severity == "error" {
+					proof, diagnostic = echo, diag.Message
+					break
+				}
+			}
+		}
+	}
+	err = s.publication(ctx, func(d *PinnedDir) error {
+		var hash string
+		if winner.Receipt.AssembledPassed {
+			prior, err := ob.pinnedInput(d)
+			if err != nil {
+				return err
+			}
+			if winner.InputSHA256 != ob.SourceSHA256 || digest(winner.AssembledSource) != winner.Receipt.AssembledFileSHA256 ||
+				winner.Receipt.CandidateSHA256 != digest([]byte(o.CandidateTactic)) || winner.Receipt.CandidateIndex != o.CandidateIndex ||
+				winner.Receipt.AssembledFile != ob.SourceFile || !bytes.Equal(spliceLeaf(prior, ob, o.CandidateTactic), winner.AssembledSource) {
+				return ErrInvalid
+			}
+			hash, err = publishLeafAudit(d, winner.Receipt)
+			if err != nil {
+				return err
+			}
+		}
+		// Construct and hash the completion only after the immutable receipt.
+		r.Phase, r.TimestampUTC, r.ElapsedMS = "complete", utcStamp(time.Now()), time.Since(start).Milliseconds()
+		r.CandidatesReturned, r.CandidatesStaticallyRejected, r.CandidatesAttemptedCompile = len(candidates), rejected, compiled
+		if hash != "" {
+			r.CandidatesVerified, r.SelectedCandidateIndex, r.LocalAuditReceiptSHA256 = 1, &winner.Receipt.CandidateIndex, hash
+		}
+		r.EgressEventSHA256 = r.EventDigest()
+		if err := commitColabEvent(d, p.controller.opts.Authority, r); err != nil {
+			return err
+		}
+		if hash == "" {
+			return nil
+		}
+		// Only the controller may mutate the branch, with the run lock held.
+		if _, err := ob.pinnedInput(d); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return d.WriteAtomic(ob.branchPath(), winner.AssembledSource)
+	})
+	if err != nil {
+		return LeafVerifyResult{}, "", "", err
+	}
+	return winner, proof, diagnostic, nil
+}
