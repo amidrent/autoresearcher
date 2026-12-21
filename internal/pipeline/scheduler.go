@@ -138,13 +138,30 @@ func (s *scheduler) initLineages() {
 // touching unaffected siblings.
 func (s *scheduler) assignLineages(plans []proof.BlueprintBranch) error {
 	s.initLineages()
+	// Seed lineages already committed on active branches (for example after
+	// recovery) so a live slot can never be allocated a second lineage.
+	for id, b := range s.active {
+		lineage := b.plan.LineageID
+		if lineage == "" {
+			continue
+		}
+		if _, ok := s.lineages[id]; !ok {
+			s.lineages[id] = lineage
+		}
+		var n int
+		if _, err := fmt.Sscanf(lineage, "l%02d", &n); err == nil && n > s.nextLineage {
+			s.nextLineage = n
+		}
+	}
 	present := map[string]bool{}
 	for _, p := range plans {
 		present[p.BranchID] = true
 	}
-	// Reclaim lineages of branches retired since the previous assignment.
+	// Reclaim every lineage absent from the new plan, even while its branch
+	// is still listed in s.active: criticReviewPlan assigns lineages before
+	// commitPlan installs the replacement active set.
 	for id, lineage := range s.lineages {
-		if s.active[id] != nil || present[id] {
+		if present[id] {
 			continue
 		}
 		if lineage != "" && !slices.Contains(s.freeLineages, lineage) {
@@ -169,11 +186,24 @@ func (s *scheduler) assignLineages(plans []proof.BlueprintBranch) error {
 			lineage = s.freeLineages[0]
 			s.freeLineages = s.freeLineages[1:]
 		} else {
-			s.nextLineage++
-			if s.nextLineage > 99 {
-				return errors.New("exhausted portfolio lineage slots")
+			for {
+				s.nextLineage++
+				if s.nextLineage > 99 {
+					return errors.New("exhausted portfolio lineage slots")
+				}
+				candidate := fmt.Sprintf("l%02d", s.nextLineage)
+				used := false
+				for _, v := range s.lineages {
+					if v == candidate {
+						used = true
+						break
+					}
+				}
+				if !used {
+					lineage = candidate
+					break
+				}
 			}
-			lineage = fmt.Sprintf("l%02d", s.nextLineage)
 		}
 		s.lineages[id] = lineage
 		plans[i].LineageID = lineage

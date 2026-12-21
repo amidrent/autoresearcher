@@ -300,3 +300,32 @@ func TestSchedulerLineageAssignmentAndSiblingPreservation(t *testing.T) {
 		t.Fatal("recursive replacement lineage", plans)
 	}
 }
+
+func TestSchedulerDirectSwapReclaimsActiveLineage(t *testing.T) {
+	t.Parallel()
+	s := newScheduler(admission.Moonshot)
+	b1, b2 := newBranch("b01"), newBranch("b02")
+	b1.plan.LineageID, b2.plan.LineageID = "l01", "l02"
+	s.active["b01"], s.active["b02"], s.allocated = b1, b2, 2
+	// b01 is still active while the direct swap preview assigns lineages.
+	plans := []proof.BlueprintBranch{{BranchID: "b02"}, {BranchID: "b03"}}
+	must(t, s.assignLineages(plans))
+	got := map[string]string{}
+	for _, p := range plans {
+		got[p.BranchID] = p.LineageID
+	}
+	if got["b02"] != "l02" || got["b03"] != "l01" || len(s.freeLineages) != 0 {
+		t.Fatal("direct swap did not reclaim active lineage", got, s.freeLineages)
+	}
+
+	// Seeding from an already committed active plan must not duplicate slots.
+	s2 := newScheduler(admission.Moonshot)
+	c1 := newBranch("b01")
+	c1.plan.LineageID = "l01"
+	s2.active["b01"], s2.allocated = c1, 1
+	seeded := []proof.BlueprintBranch{{BranchID: "b01"}, {BranchID: "b02"}}
+	must(t, s2.assignLineages(seeded))
+	if seeded[0].LineageID != "l01" || seeded[1].LineageID != "l02" {
+		t.Fatal("active lineage seed collided", seeded)
+	}
+}

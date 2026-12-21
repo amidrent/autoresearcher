@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"slices"
 	"strings"
+	"syscall"
 
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/proof"
@@ -20,6 +22,17 @@ const (
 	candidateBlueprintPath = proofDir + "/candidate_blueprint.json"
 	criticTask             = `You are the isolated read-only pre-Lean Proof Critic. Review 04_proof/candidate_blueprint.json against the exact Challenge target, the proof graph and available evidence. Check for logic gaps, missing assumptions, circular reasoning, dependency defects, condition defects and Lean feasibility. Return only this closed structured_json object with no extra keys: {"verdict":"PASS","findings":[]}. Use verdict PASS, REVISE_SKETCH, CONDITION_DEFECT or INCONCLUSIVE_FALLBACK. Findings entries are {"category":"logic_gap","severity":"major","node_id":"...","detail":"..."} with category in logic_gap, condition_defect, missing_assumption, circular_reasoning, dependency_gap, lean_feasibility and severity in minor, major, critical. REVISE_SKETCH and CONDITION_DEFECT require at least one finding; INCONCLUSIVE_FALLBACK requires no findings.`
 )
+
+var errCriticTransactionInterrupted = errors.New("critic transaction interrupted")
+
+type criticReviewOutcome struct {
+	branch    proof.BlueprintBranch
+	revision  int
+	verdict   string
+	findings  []proof.CriticFinding
+	tabID     string
+	published *bool
+}
 
 type criticReviewState struct {
 	hasR0, hasR1 bool
@@ -128,8 +141,61 @@ func (e *proofEngine) loadCriticReview(wave int, lineage string, rev int) (proof
 	return record, digest(raw), true, nil
 }
 
+// verifyCriticReviewDir rejects an absent or symlinked critic review tree.
+func verifyCriticReviewDir(root *os.Root) error {
+	err := checkDir(root, criticReviewDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// openCriticReviews pins a real critic_reviews directory and a syncing fd.
+func openCriticReviews(root *os.Root) (*os.Root, *os.File, error) {
+	if err := checkDir(root, criticReviewDir); err != nil {
+		return nil, nil, err
+	}
+	before, err := root.Lstat(criticReviewDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, errUnsafe
+	}
+	dir, err := root.OpenRoot(criticReviewDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	after, err := dir.Stat(".")
+	if err != nil || !os.SameFile(before, after) {
+		dir.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, errUnsafe
+	}
+	syncFile, err := root.OpenFile(criticReviewDir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		dir.Close()
+		return nil, nil, err
+	}
+	st, err := syncFile.Stat()
+	if err != nil || !os.SameFile(before, st) {
+		syncFile.Close()
+		dir.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, errUnsafe
+	}
+	return dir, syncFile, nil
+}
+
 func (e *proofEngine) loadCriticState(wave int, lineage string) (criticReviewState, error) {
 	var state criticReviewState
+	if err := verifyCriticReviewDir(e.root); err != nil {
+		return state, err
+	}
 	var err error
 	state.r0, state.r0SHA, state.hasR0, err = e.loadCriticReview(wave, lineage, 0)
 	if err != nil {
@@ -175,7 +241,9 @@ func (e *proofEngine) callCritic(ctx context.Context, b proof.BlueprintBranch) (
 	return verdict, findings, out.TabID, nil
 }
 
-func (e *proofEngine) publishCriticReview(b proof.BlueprintBranch, revision int, verdict string, findings []proof.CriticFinding, tabID string) (proof.CriticReviewRecord, string, error) {
+func (e *proofEngine) publishCriticReview(out criticReviewOutcome) (proof.CriticReviewRecord, string, error) {
+	b := out.branch
+	findings := out.findings
 	if findings == nil {
 		findings = []proof.CriticFinding{}
 	}
@@ -186,8 +254,8 @@ func (e *proofEngine) publishCriticReview(b proof.BlueprintBranch, revision int,
 	}
 	record := proof.CriticReviewRecord{
 		SchemaVersion: proof.CriticReviewSchema, RunID: e.problem.RunID, WaveEpoch: e.guard.WavesCompleted,
-		LineageID: b.LineageID, BranchID: b.BranchID, Revision: revision, BlueprintSHA256: b.CanonicalDigest(),
-		CriticFamily: family, CriticModel: model, ControllerTabID: tabID, Verdict: verdict, Findings: findings,
+		LineageID: b.LineageID, BranchID: b.BranchID, Revision: out.revision, BlueprintSHA256: b.CanonicalDigest(),
+		CriticFamily: family, CriticModel: model, ControllerTabID: out.tabID, Verdict: out.verdict, Findings: findings,
 		TimestampUTC: timestamp(),
 	}
 	if err := record.Validate(); err != nil {
@@ -202,9 +270,12 @@ func (e *proofEngine) publishCriticReview(b proof.BlueprintBranch, revision int,
 		return proof.CriticReviewRecord{}, "", err
 	}
 	hash := digest(raw)
-	path := criticReviewPath(e.guard.WavesCompleted, b.LineageID, revision)
+	path := criticReviewPath(e.guard.WavesCompleted, b.LineageID, out.revision)
 	if err := e.pin.WriteImmutable(path, raw); err != nil {
 		return proof.CriticReviewRecord{}, "", err
+	}
+	if out.published != nil {
+		*out.published = true
 	}
 	if err := e.appendEvent(proof.RunLedgerEntry{
 		Event: "critic_reviewed", Family: record.CriticFamily, Epoch: record.WaveEpoch,
@@ -284,7 +355,7 @@ func (e *proofEngine) reuseCriticBinding(b *proof.BlueprintBranch, prior proof.B
 // reviewCandidateBranch applies the exact (wave_epoch, lineage_id) critic
 // state machine. It returns true only when the controller must invoke the
 // single permitted Strategist revision after an r0 REVISE/CONDITION verdict.
-func (e *proofEngine) reviewCandidateBranch(ctx context.Context, b *proof.BlueprintBranch, revisionTried map[string]bool) (bool, error) {
+func (e *proofEngine) reviewCandidateBranch(ctx context.Context, b *proof.BlueprintBranch, revisionTried map[string]bool, published *bool) (bool, error) {
 	if e.mode != portfolio || e.guard.WavesCompleted < 1 || b.BranchID == fastPass || b.LineageID == "" {
 		return false, proof.ErrInvalid
 	}
@@ -301,7 +372,7 @@ func (e *proofEngine) reviewCandidateBranch(ctx context.Context, b *proof.Bluepr
 		if err != nil {
 			return false, err
 		}
-		_, sha, err := e.publishCriticReview(*b, 0, verdict, findings, tab)
+		_, sha, err := e.publishCriticReview(criticReviewOutcome{branch: *b, revision: 0, verdict: verdict, findings: findings, tabID: tab, published: published})
 		if err != nil {
 			return false, err
 		}
@@ -326,7 +397,7 @@ func (e *proofEngine) reviewCandidateBranch(ctx context.Context, b *proof.Bluepr
 		if err != nil {
 			return false, err
 		}
-		_, sha, err := e.publishCriticReview(*b, 1, verdict, findings, tab)
+		_, sha, err := e.publishCriticReview(criticReviewOutcome{branch: *b, revision: 1, verdict: verdict, findings: findings, tabID: tab, published: published})
 		if err != nil {
 			return false, err
 		}
@@ -358,11 +429,36 @@ func (e *proofEngine) askStrategistRevision(ctx context.Context, mode string, b 
 	return e.askStrategistNote(ctx, mode, nil, note)
 }
 
-func (e *proofEngine) criticReviewPlan(ctx context.Context, p proof.BlueprintPlan, mode string) (proof.BlueprintPlan, error) {
+func mergeDispositions(dst, src []proof.QueryDisposition) []proof.QueryDisposition {
+	if dst == nil {
+		dst = []proof.QueryDisposition{}
+	}
+	seen := make(map[string]bool, len(dst))
+	for _, q := range dst {
+		seen[q.QueryID] = true
+	}
+	for _, q := range src {
+		if seen[q.QueryID] {
+			continue
+		}
+		seen[q.QueryID] = true
+		dst = append(dst, q)
+	}
+	return dst
+}
+
+func (e *proofEngine) criticReviewPlan(ctx context.Context, p proof.BlueprintPlan, mode string) (out proof.BlueprintPlan, err error) {
 	if e.mode != portfolio {
 		return p, nil
 	}
+	published := false
+	defer func() {
+		if err != nil && published {
+			err = fmt.Errorf("%w: interrupted after critic review publication (%v)", errCriticTransactionInterrupted, err)
+		}
+	}()
 	revisionTried := map[string]bool{}
+	dispositions := mergeDispositions(nil, p.QueryDispositions)
 	for range 8 {
 		plans, _, err := e.previewPlan(p, nil)
 		if err != nil {
@@ -374,7 +470,7 @@ func (e *proofEngine) criticReviewPlan(ctx context.Context, p proof.BlueprintPla
 		}
 		revised := false
 		for i := range p.Branches {
-			needRevision, err := e.reviewCandidateBranch(ctx, &p.Branches[i], revisionTried)
+			needRevision, err := e.reviewCandidateBranch(ctx, &p.Branches[i], revisionTried, &published)
 			if err != nil {
 				return p, err
 			}
@@ -391,13 +487,16 @@ func (e *proofEngine) criticReviewPlan(ctx context.Context, p proof.BlueprintPla
 			if !planHasCriticBranch(next, b.BranchID) {
 				return p, fmt.Errorf("%w: critic revision dropped candidate branch", proof.ErrInvalid)
 			}
+			dispositions = mergeDispositions(dispositions, next.QueryDispositions)
 			p = next
+			p.QueryDispositions = dispositions
 			revised = true
 			break
 		}
 		if revised {
 			continue
 		}
+		p.QueryDispositions = dispositions
 		if err := p.Validate(); err != nil {
 			return p, err
 		}
@@ -439,12 +538,40 @@ func (e *proofEngine) reconcileOrphanCriticReviews() error {
 	if err != nil {
 		return err
 	}
-	entriesList, err := fs.ReadDir(e.root.FS(), criticReviewDir)
+	dir, syncFile, err := openCriticReviews(e.root)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	defer dir.Close()
+	defer syncFile.Close()
+	entriesList, err := fs.ReadDir(dir.FS(), ".")
+	if err != nil {
+		return err
+	}
+	cleaned := false
+	remaining := make([]fs.DirEntry, 0, len(entriesList))
+	for _, item := range entriesList {
+		name := item.Name()
+		if strings.HasPrefix(name, ".publish-") && !strings.HasSuffix(name, ".json") {
+			info, err := dir.Lstat(name)
+			if err != nil || !regular(info) {
+				return fmt.Errorf("%w: unexpected critic review entry", proof.ErrInvalid)
+			}
+			if err := dir.Remove(name); err != nil {
+				return err
+			}
+			cleaned = true
+			continue
+		}
+		remaining = append(remaining, item)
+	}
+	if cleaned {
+		if err := syncFile.Sync(); err != nil {
+			return err
+		}
 	}
 	contributors := []string{}
 	for _, entry := range entries {
@@ -465,19 +592,21 @@ func (e *proofEngine) reconcileOrphanCriticReviews() error {
 			existing[entry.ArtifactSHA256] = entry
 		}
 	}
-	for _, item := range entriesList {
-		if !item.Type().IsRegular() || !strings.HasSuffix(item.Name(), ".json") {
+	for _, item := range remaining {
+		name := item.Name()
+		info, err := dir.Lstat(name)
+		if err != nil || !regular(info) || !strings.HasSuffix(name, ".json") {
 			return fmt.Errorf("%w: unexpected critic review entry", proof.ErrInvalid)
 		}
-		raw, err := e.pin.ReadFile(criticReviewDir+"/"+item.Name(), maxSource)
+		raw, err := e.pin.ReadFile(criticReviewDir+"/"+name, maxSource)
 		if err != nil {
 			return err
 		}
 		var record proof.CriticReviewRecord
 		if proof.Decode(raw, &record) != nil || record.RunID != e.problem.RunID || record.CriticFamily != e.problem.ProverFamily || record.Verify(e.policy, contributors) != nil {
-			return fmt.Errorf("%w: invalid orphan critic review %s", proof.ErrInvalid, item.Name())
+			return fmt.Errorf("%w: invalid orphan critic review %s", proof.ErrInvalid, name)
 		}
-		if item.Name() != fmt.Sprintf("%d_%s_r%d.json", record.WaveEpoch, record.LineageID, record.Revision) {
+		if name != fmt.Sprintf("%d_%s_r%d.json", record.WaveEpoch, record.LineageID, record.Revision) {
 			return fmt.Errorf("%w: mismatched critic review filename", proof.ErrInvalid)
 		}
 		hash := digest(raw)

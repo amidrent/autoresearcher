@@ -1685,7 +1685,7 @@ func reservedPortfolio(t *testing.T, r *runfixture.Run) *proofEngine {
 	must(t, run.liveAdmission(t.Context()))
 	run.lease, err = proof.AcquireRunMutationExclusive(r.Dir)
 	must(t, err)
-	t.Cleanup(func() { must(t, run.lease.Close()) })
+	t.Cleanup(func() { _ = run.lease.Close() })
 	e, err := run.newProofEngine(proofOptions(r, ""), testServices(t, r), time.Minute)
 	must(t, err)
 	e.pin, err = proof.PinDir(r.Dir)
@@ -1696,6 +1696,13 @@ func reservedPortfolio(t *testing.T, r *runfixture.Run) *proofEngine {
 	must(t, e.bootstrap())
 	must(t, e.reserveEpoch())
 	return e
+}
+
+func releasePortfolioLease(t *testing.T, e *proofEngine) {
+	t.Helper()
+	if err := e.lease.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		t.Fatal(err)
+	}
 }
 
 func TestCriticRunnerOutcomeRequiresRetirement(t *testing.T) {

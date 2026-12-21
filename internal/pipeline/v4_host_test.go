@@ -165,8 +165,8 @@ func (c hostCLI) recoverBeforeCommit(t *testing.T) {
 	// provider or Herdr tab is needed to supply the deterministic source.
 	svc := engineServices{
 		actor: func(ctx context.Context, req runnerRequest) ([]byte, error) {
-			if req.Role == "critic" {
-				return criticPASSReply(ctx, req)
+			if req.Role != "formalizer" {
+				return nil, errors.New("unexpected Fast Pass role")
 			}
 			return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(solution), 0600)
 		},

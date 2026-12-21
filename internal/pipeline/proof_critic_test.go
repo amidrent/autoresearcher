@@ -4,13 +4,17 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"autoresearcher/internal/admission/testdata/runfixture"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/proof"
 )
@@ -291,6 +295,14 @@ func TestProofCriticReplacementSiblingAndExhaustion(t *testing.T) {
 	}
 	if reviews != 3 {
 		t.Fatal("critic ledger count", reviews)
+	}
+	_, err := e.sealStop(interrupted, 0)
+	must(t, err)
+	releasePortfolioLease(t, e)
+	p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+	must(t, err)
+	if p.Status != interrupted {
+		t.Fatal("exhausted replacement snapshot did not seal", p)
 	}
 }
 
@@ -682,5 +694,481 @@ func TestProofCriticReplayRejectsMissingAndPostSplitBindings(t *testing.T) {
 	must(t, os.Remove(r.Path(criticReviewPath(1, "l01", 0))))
 	if _, err := proof.VerifyProvenance(r.Dir, r.K.P); err == nil {
 		t.Fatal("accepted missing critic review file")
+	}
+}
+
+func appendScreenRevision(t testing.TB, r *runfixture.Run, branch, node, statement string) {
+	t.Helper()
+	n := testNode(node, statement)
+	n.NodeRevision = 2
+	n.FalsifySpec.NodeRevision = 2
+	spec := plannedCheck(branch, n)
+	_, err := fixtureCheck(t.Context(), r.Dir, branch, spec)
+	must(t, err)
+}
+
+func reopenPortfolio(t *testing.T, r *runfixture.Run) *proofEngine {
+	t.Helper()
+	root, err := openDir(r.Dir)
+	must(t, err)
+	t.Cleanup(func() { must(t, root.Close()) })
+	run := &run{root: root, policyPath: r.K.Config.PolicyPath}
+	must(t, run.liveAdmission(t.Context()))
+	run.lease, err = proof.AcquireRunMutationExclusive(r.Dir)
+	must(t, err)
+	t.Cleanup(func() { _ = run.lease.Close() })
+	e, err := run.newProofEngine(proofOptions(r, ""), testServices(t, r), time.Minute)
+	must(t, err)
+	e.pin, err = proof.PinDir(r.Dir)
+	must(t, err)
+	t.Cleanup(func() { must(t, e.pin.Close()) })
+	e.leaseInfo, err = inspect(root, proofDir+"/.run_mutation.lock")
+	must(t, err)
+	if present(e.root, guardPath) {
+		must(t, decode(e.root, guardPath, &e.guard))
+	}
+	if present(e.root, graphPath) {
+		raw, err := e.pin.ReadFile(graphPath, 64<<20)
+		must(t, err)
+		must(t, proof.Decode(raw, &e.graph))
+	}
+	e.screened = map[screenKey]proof.SubLemmaScreenRecord{}
+	return e
+}
+
+func TestProofCriticDirectSwapReclaimsLineageAndExhaustion(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	admit(t, r)
+	e := reservedPortfolio(t, r)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	b01 := testBranch("b01", testNode("base", "True"))
+	b02 := testBranch("b02", testNode("base", "True"))
+	revised := testBranch("b01", testNode("base", "True"))
+	revised.StrategySummary = "Revised strategy"
+	exhausted := testBranch("b01", testNode("base", "True"))
+	exhausted.StrategySummary = "Exhausted strategy"
+	b03 := testBranch("b03", testNode("fresh", "1 = 1"))
+	strategistCalls, criticCalls := 0, 0
+	finding := proof.CriticFinding{Category: "logic_gap", Severity: "major", NodeID: "base", Detail: "Clarify."}
+	e.tools.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		switch req.Role {
+		case "critic":
+			criticCalls++
+			if criticCalls == 1 {
+				return criticReplyJSON(t, "REVISE_SKETCH", finding), nil
+			}
+			return criticPASSReply(ctx, req)
+		case "strategist":
+			strategistCalls++
+			switch strategistCalls {
+			case 1:
+				return novelty.Canonical(testPlan("blueprint", b01, b02))
+			case 2:
+				return novelty.Canonical(testPlan("blueprint", revised, b02))
+			case 3:
+				return novelty.Canonical(testPlan("blueprint", exhausted, b02))
+			case 4:
+				return novelty.Canonical(testPlan("blueprint", b02, b03))
+			default:
+				return nil, errors.New("unexpected strategist turn")
+			}
+		default:
+			return nil, errors.New("unexpected role")
+		}
+	}
+	must(t, e.strategize(ctx, "blueprint", nil))
+	if criticCalls != 3 {
+		t.Fatal("initial review calls", criticCalls)
+	}
+	must(t, e.strategize(ctx, "blueprint", nil))
+	if criticCalls != 3 {
+		t.Fatal("exhaustion transition called critic", criticCalls)
+	}
+	if b := e.schedule.active["b01"]; b == nil || !b.plan.LineageExhausted || b.plan.LineageID != "l01" {
+		t.Fatal("b01 not exhausted", b)
+	}
+	must(t, e.strategize(ctx, "blueprint", nil))
+	if strategistCalls != 4 || criticCalls != 3 {
+		t.Fatal("direct swap invoked critic or missed turn", strategistCalls, criticCalls)
+	}
+	if e.schedule.active["b01"] != nil {
+		t.Fatal("dropped branch still active")
+	}
+	b3 := e.schedule.active["b03"]
+	r1SHA := digest(load(t, r.Path(criticReviewPath(1, "l01", 1))))
+	if b3 == nil || b3.plan.LineageID != "l01" || !b3.plan.LineageExhausted || b3.plan.CriticReviewSHA256 != "" || b3.plan.ExhaustedPriorCriticSHA256 != r1SHA {
+		t.Fatal("replacement did not inherit exhausted lineage", b3)
+	}
+	if _, ok := e.schedule.lineages["b01"]; ok {
+		t.Fatal("dropped active branch lineage retained", e.schedule.lineages)
+	}
+}
+
+func TestProofCriticRealignBetweenReviewAndCommit(t *testing.T) {
+	t.Run("commit-sentinel", func(t *testing.T) {
+		r := sample(t)
+		moonshot(t, r)
+		admit(t, r)
+		e := reservedPortfolio(t, r)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		e.tools.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+			if req.Role == "strategist" {
+				return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "True"))))
+			}
+			if req.Role == "critic" {
+				return criticPASSReply(ctx, req)
+			}
+			return nil, errors.New("unexpected role")
+		}
+		p, err := e.askStrategist(ctx, "blueprint", nil)
+		must(t, err)
+		p, err = e.criticReviewPlan(ctx, p, "blueprint")
+		must(t, err)
+		appendScreenRevision(t, r, "b01", "base", "True ∧ True")
+		if err := e.commitPlan(ctx, p, nil); !errors.Is(err, errRealignCritic) {
+			t.Fatalf("commitPlan did not require realignment: %v", err)
+		}
+		if len(e.schedule.active) != 0 || fileExists(r.Path(blueprintPath)) == nil {
+			t.Fatal("failed commit mutated state or blueprint")
+		}
+	})
+	t.Run("strategize-rebinds", func(t *testing.T) {
+		r := sample(t)
+		moonshot(t, r)
+		admit(t, r)
+		e := reservedPortfolio(t, r)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		strategistCalls, criticCalls := 0, 0
+		e.tools.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+			switch req.Role {
+			case "strategist":
+				strategistCalls++
+				if strategistCalls != 1 {
+					return nil, errors.New("realign reran strategist")
+				}
+				return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "True"))))
+			case "critic":
+				criticCalls++
+				if criticCalls == 1 {
+					appendScreenRevision(t, r, "b01", "base", "True ∧ True")
+				}
+				return criticPASSReply(ctx, req)
+			default:
+				return nil, errors.New("unexpected role")
+			}
+		}
+		must(t, e.strategize(ctx, "blueprint", nil))
+		if strategistCalls != 1 || criticCalls != 2 {
+			t.Fatal("realign turn counts", strategistCalls, criticCalls)
+		}
+		plan := artifact[proof.BlueprintPlan](t, r, blueprintPath)
+		b := byBranch(plan.Branches)["b01"]
+		r0Raw := load(t, r.Path(criticReviewPath(1, "l01", 0)))
+		r1Raw := load(t, r.Path(criticReviewPath(1, "l01", 1)))
+		r1 := mustCriticReview(t, r1Raw)
+		if b.CriticReviewSHA256 != digest(r1Raw) || b.CriticReviewSHA256 == digest(r0Raw) || b.CanonicalDigest() != r1.BlueprintSHA256 {
+			t.Fatal("stale critic binding committed", b, r1)
+		}
+		_, err := e.sealStop(interrupted, 0)
+		must(t, err)
+		releasePortfolioLease(t, e)
+		p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+		must(t, err)
+		if p.Status != interrupted {
+			t.Fatal(p)
+		}
+	})
+}
+
+func TestProofCriticSplitPreservesSiblingDigest(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	admit(t, r)
+	e := reservedPortfolio(t, r)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	e.tools.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		switch req.Role {
+		case "strategist":
+			return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "1 = 1")), testBranch("b02", testNode("base", "True"))))
+		case "critic":
+			return criticPASSReply(ctx, req)
+		default:
+			return nil, errors.New("unexpected role")
+		}
+	}
+	must(t, e.strategize(ctx, "blueprint", nil))
+	before := byBranch(artifact[proof.BlueprintPlan](t, r, blueprintPath).Branches)["b02"]
+	if before.CriticReviewSHA256 == "" {
+		t.Fatal("sibling not reviewed", before)
+	}
+	appendScreenRevision(t, r, "b02", "base", "True ∧ True")
+	split := &splitRequest{BranchID: "b01", Parent: "base", Depth: 1}
+	splitPlan := testPlan("split_sorry", testBranch("b01", testChildren("base", 2, "left", "right")...))
+	must(t, e.commitPlan(ctx, splitPlan, split))
+	after := byBranch(artifact[proof.BlueprintPlan](t, r, blueprintPath).Branches)["b02"]
+	if after.CanonicalDigest() != before.CanonicalDigest() || after.CriticReviewSHA256 != before.CriticReviewSHA256 || !reflect.DeepEqual(after.Nodes, before.Nodes) {
+		t.Fatal("split realigned unaffected sibling", before, after)
+	}
+	_, err := e.sealStop(interrupted, 0)
+	must(t, err)
+	releasePortfolioLease(t, e)
+	p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+	must(t, err)
+	if p.Status != interrupted {
+		t.Fatal(p)
+	}
+}
+
+func TestProofCriticRevisionPreservesQueryDispositions(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	admit(t, r)
+	svc := testServices(t, r)
+	svc.transport = proofTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "export.arxiv.org" {
+			return nil, errors.New("unexpected external query")
+		}
+		data := `<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/2401.00001v2</id><title>First</title><summary>Arithmetic</summary></entry></feed>`
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(data))}, nil
+	})
+	turns, criticCalls := 0, 0
+	finding := proof.CriticFinding{Category: "logic_gap", Severity: "major", NodeID: "base", Detail: "Clarify the implication."}
+	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		switch req.Role {
+		case "strategist":
+			turns++
+			switch turns {
+			case 1:
+				p := testPlan("blueprint", testBranch("b01", testNode("base", "True")))
+				p.MidproofQueries = []proof.MidproofQuery{{Source: "arxiv_api", Query: "public mathematics", TopK: 1, BranchID: "b01"}}
+				return novelty.Canonical(p)
+			case 2:
+				p := testPlan("blueprint", testBranch("b01", testNode("base", "True")))
+				p.QueryDispositions = []proof.QueryDisposition{{QueryID: "q-001", Disposition: "used_in_plan", CanonicalID: "arxiv:2401.00001v2"}}
+				return novelty.Canonical(p)
+			case 3:
+				revised := testBranch("b01", testNode("base", "True"))
+				revised.StrategySummary = "Revised strategy"
+				return novelty.Canonical(testPlan("blueprint", revised))
+			default:
+				return nil, errors.New("unexpected strategist turn")
+			}
+		case "critic":
+			criticCalls++
+			if criticCalls == 1 {
+				return criticReplyJSON(t, "REVISE_SKETCH", finding), nil
+			}
+			return criticPASSReply(ctx, req)
+		case "formalizer":
+			return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(solution), 0600)
+		default:
+			return nil, errors.New("unexpected role")
+		}
+	}
+	m, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
+	must(t, err)
+	if m.Status != proved || turns != 3 || criticCalls != 2 {
+		t.Fatal(m, turns, criticCalls)
+	}
+	plan := artifact[proof.BlueprintPlan](t, r, blueprintPath)
+	if !slices.Equal(plan.QueryDispositions, []proof.QueryDisposition{{QueryID: "q-001", Disposition: "used_in_plan", CanonicalID: "arxiv:2401.00001v2"}}) {
+		t.Fatal("critic revision dropped query dispositions", plan.QueryDispositions)
+	}
+	trace := artifact[proof.CitationsTrace](t, r, tracePath)
+	if len(trace.Entries) != 1 || !trace.Entries[0].UsedInWinningProof || trace.Entries[0].Disposition != "used_in_winning_proof" {
+		t.Fatal(trace)
+	}
+	runCheck(t, r, 5, 0, "")
+}
+
+func TestProofCriticWave2CrashBeforeCommitRecovery(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	admit(t, r)
+	e := reservedPortfolio(t, r)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	e.tools.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		switch req.Role {
+		case "strategist":
+			return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "1 = 1"))))
+		case "critic":
+			return criticPASSReply(ctx, req)
+		default:
+			return nil, errors.New("unexpected role")
+		}
+	}
+	must(t, e.strategize(ctx, "blueprint", nil))
+	split := &splitRequest{BranchID: "b01", Parent: "base", Depth: 1}
+	splitPlan := testPlan("split_sorry", testBranch("b01", testChildren("base", 2, "left", "right")...))
+	must(t, e.commitPlan(ctx, splitPlan, split))
+	must(t, e.reserveEpoch())
+	branch := e.schedule.active["b01"].plan
+	out, err := e.callRunnerWithOutcome(ctx, runnerRequest{Role: "critic", Family: e.problem.ProverFamily, Task: "critic"})
+	must(t, err)
+	record := proveCriticRecord(t, e, branch, 0, "PASS", nil, out.TabID)
+	raw, err := novelty.Canonical(record)
+	must(t, err)
+	must(t, e.pin.WriteImmutable(criticReviewPath(2, "l01", 0), raw))
+	must(t, e.reconcileOrphanCriticReviews())
+	_, err = e.sealStop(interrupted, 0)
+	must(t, err)
+	releasePortfolioLease(t, e)
+	p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+	must(t, err)
+	if p.Status != interrupted {
+		t.Fatal(p)
+	}
+}
+
+func TestProofCriticReconcileCleansPublishTempAndRejectsUnsafeEntries(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	admit(t, r)
+	e := reservedPortfolio(t, r)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	e.tools.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		if req.Role != "critic" {
+			return nil, errors.New("unexpected role")
+		}
+		return criticPASSReply(ctx, req)
+	}
+	out, err := e.callRunnerWithOutcome(ctx, runnerRequest{Role: "critic", Family: e.problem.ProverFamily, Task: "critic"})
+	must(t, err)
+	branch := testBranch("b01", testNode("base", "True"))
+	branch.LineageID = "l01"
+	record := proveCriticRecord(t, e, branch, 0, "PASS", nil, out.TabID)
+	raw, err := novelty.Canonical(record)
+	must(t, err)
+	must(t, e.pin.WriteImmutable(criticReviewPath(1, "l01", 0), raw))
+	temp := filepath.Join(r.Path(criticReviewDir), ".publish-interrupted123")
+	must(t, os.WriteFile(temp, []byte("partial"), 0600))
+	must(t, e.reconcileOrphanCriticReviews())
+	if _, err := os.Lstat(temp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("publish temp not cleaned", err)
+	}
+	found := false
+	for _, entry := range engineLedger(t, r) {
+		if entry.Event == "critic_reviewed" && entry.ArtifactSHA256 == digest(raw) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("orphan review not reconciled")
+	}
+	_, err = e.sealStop(interrupted, 0)
+	must(t, err)
+	releasePortfolioLease(t, e)
+	if _, err := proof.VerifyProvenance(r.Dir, r.K.P); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(r.Path(criticReviewDir), ".publish-symlink")
+	must(t, os.Symlink("1_l01_r0.json", link))
+	if err := e.reconcileOrphanCriticReviews(); err == nil {
+		t.Fatal("reconcile removed or accepted symlink")
+	}
+	if st, err := os.Lstat(link); err != nil || st.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("symlink was altered", st, err)
+	}
+	must(t, os.Remove(link))
+	evil := filepath.Join(r.Path(criticReviewDir), "evil.txt")
+	must(t, os.WriteFile(evil, []byte("stray"), 0600))
+	if err := e.reconcileOrphanCriticReviews(); err == nil {
+		t.Fatal("reconcile accepted stray file")
+	}
+
+	// An in-run symlinked review directory must fail closed everywhere.
+	r2 := sample(t)
+	moonshot(t, r2)
+	admit(t, r2)
+	e2 := reservedPortfolio(t, r2)
+	must(t, os.Mkdir(r2.Path(proofDir+"/fake_reviews"), 0700))
+	must(t, os.Symlink("fake_reviews", r2.Path(criticReviewDir)))
+	if err := e2.reconcileOrphanCriticReviews(); err == nil {
+		t.Fatal("accepted symlinked critic review directory")
+	}
+	if _, err := e2.loadCriticState(1, "l01"); err == nil {
+		t.Fatal("loadCriticState followed review directory symlink")
+	}
+	if _, err := e2.evidence(); err == nil {
+		t.Fatal("evidence followed review directory symlink")
+	}
+}
+
+// deadlineTrigger lets a test expire the proof deadline deterministically at a
+// chosen boundary without a wall-clock race.
+type deadlineTrigger struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *deadlineTrigger) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *deadlineTrigger) Done() <-chan struct{}       { return c.done }
+func (c *deadlineTrigger) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+func (c *deadlineTrigger) expire() {
+	select {
+	case <-c.done:
+	default:
+		close(c.done)
+	}
+}
+
+func TestProofCriticDeadlineAfterPublicationInterrupts(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	admit(t, r)
+	svc := testServices(t, r)
+	trigger := &deadlineTrigger{Context: context.Background(), done: make(chan struct{})}
+	strategistCalls, criticCalls := 0, 0
+	finding := proof.CriticFinding{Category: "logic_gap", Severity: "major", NodeID: "base", Detail: "Clarify."}
+	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		switch req.Role {
+		case "strategist":
+			strategistCalls++
+			if strategistCalls == 1 {
+				return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "True"))))
+			}
+			trigger.expire()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case "critic":
+			criticCalls++
+			return criticReplyJSON(t, "REVISE_SKETCH", finding), nil
+		default:
+			return nil, errors.New("unexpected role")
+		}
+	}
+	_, err := runEngine(trigger, proofOptions(r, ""), svc, time.Minute)
+	if !errors.Is(err, errCriticTransactionInterrupted) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrGuardStop) {
+		t.Fatalf("expected critic transaction interruption, got %v", err)
+	}
+	if criticCalls != 1 || fileExists(r.Path(criticReviewPath(1, "l01", 0))) != nil || fileExists(r.Path(blueprintPath)) == nil || fileExists(r.Path(provenancePath)) == nil {
+		t.Fatal("unexpected durable state after deadline", criticCalls)
+	}
+	e := reopenPortfolio(t, r)
+	must(t, e.reconcileOrphanCriticReviews())
+	if fileExists(r.Path(blueprintPath)) == nil {
+		t.Fatal("unexpected blueprint plan after deadline")
+	}
+	_, err = e.sealStop(interrupted, 0)
+	must(t, err)
+	releasePortfolioLease(t, e)
+	p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+	must(t, err)
+	if p.Status != interrupted {
+		t.Fatal(p)
 	}
 }

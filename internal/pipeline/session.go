@@ -264,6 +264,7 @@ func checkDeliveredHits(dispositions []proof.QueryDisposition, evidence map[stri
 func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([]proof.BlueprintBranch, proof.ProofGraph, error) {
 	plans := slices.Clone(p.Branches)
 	var graph proof.ProofGraph
+	splitIdx := -1
 	if split != nil {
 		if len(p.Branches) != 1 || p.Branches[0].BranchID != split.BranchID || len(p.AcknowledgedHintIDs) != 0 {
 			return nil, graph, proof.ErrInvalid
@@ -279,8 +280,11 @@ func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([
 		plans = e.plans()
 		for i, old := range plans {
 			if old.BranchID == split.BranchID {
-				plans[i] = next
+				plans[i], splitIdx = next, i
 			}
+		}
+		if splitIdx < 0 {
+			return nil, graph, proof.ErrInvalid
 		}
 	} else {
 		if err := e.schedule.checkAllocation(plans); err != nil {
@@ -305,8 +309,16 @@ func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([
 		return nil, graph, errors.New("unresolved delivered hints at triage")
 	}
 	// Validate the model's own revision transition first. A helper may have
-	// consumed that revision even while hint triage was in flight.
-	if err := e.alignRevisions(plans); err != nil {
+	// consumed that revision even while hint triage was in flight. A split
+	// never realigns unaffected sibling branches: their reviewed snapshot must
+	// keep its exact CanonicalDigest and CriticReviewSHA256.
+	if split != nil {
+		single := []proof.BlueprintBranch{plans[splitIdx]}
+		if err := e.alignRevisions(single); err != nil {
+			return nil, graph, err
+		}
+		plans[splitIdx] = single[0]
+	} else if err := e.alignRevisions(plans); err != nil {
 		return nil, graph, err
 	}
 	graph, err := e.planGraph(plans)
@@ -319,14 +331,31 @@ func (e *proofEngine) strategize(ctx context.Context, mode string, split *splitR
 		if err != nil {
 			return err
 		}
-		if split == nil && e.mode == portfolio && oneOfMode(mode, "blueprint", "replacement", "hint_triage") {
+		reviewed := split == nil && e.mode == portfolio && oneOfMode(mode, "blueprint", "replacement", "hint_triage")
+		if reviewed {
 			p, err = e.criticReviewPlan(ctx, p, mode)
 			if err != nil {
 				return err
 			}
 		}
-		if err := e.commitPlan(ctx, p, split); err != errReviseSplit {
-			return err
+		var commitErr error
+		for attempt := 0; ; attempt++ {
+			commitErr = e.commitPlan(ctx, p, split)
+			if !errors.Is(commitErr, errRealignCritic) {
+				break
+			}
+			if !reviewed || attempt >= 3 {
+				return commitErr
+			}
+			// A concurrent portfolio RPC aligned a helper after the critic
+			// review. Rebind only the critic state before retrying the commit.
+			p, err = e.criticReviewPlan(ctx, p, mode)
+			if err != nil {
+				return err
+			}
+		}
+		if commitErr != errReviseSplit {
+			return commitErr
 		}
 	}
 }
@@ -340,7 +369,10 @@ func oneOfMode(mode string, choices ...string) bool {
 	return false
 }
 
-var errReviseSplit = errors.New("revise refuted split")
+var (
+	errReviseSplit   = errors.New("revise refuted split")
+	errRealignCritic = errors.New("critic review requires realignment")
+)
 
 // Do not hold the interactive gate during the model turn. Serialize only
 // the final log replay, revision allocation and durable screens.
@@ -350,9 +382,23 @@ func (e *proofEngine) commitPlan(ctx context.Context, p proof.BlueprintPlan, spl
 	if err := e.absorbObstructions(); err != nil {
 		return err
 	}
+	preCommit := map[string]proof.BlueprintBranch{}
+	if split == nil && e.mode == portfolio {
+		for _, bp := range p.Branches {
+			preCommit[bp.BranchID] = bp
+		}
+	}
 	plans, g, err := e.previewPlan(p, split)
 	if err != nil {
 		return err
+	}
+	if split == nil && e.mode == portfolio {
+		for _, bp := range plans {
+			pre, ok := preCommit[bp.BranchID]
+			if !ok || bp.LineageID != pre.LineageID || bp.CanonicalDigest() != pre.CanonicalDigest() {
+				return errRealignCritic
+			}
+		}
 	}
 	var prior proof.BlueprintBranch
 	if split != nil {
