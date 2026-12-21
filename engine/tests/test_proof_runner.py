@@ -298,6 +298,22 @@ def test_no_readonly_write_request(tmp_path, role):
         RUN["request"](json.dumps(req).encode(), args)
 
 
+@pytest.mark.parametrize("role", sorted(RUN["RO"] | RUN["RW"]))
+def test_stage_writes_multiline_private_input_json(tmp_path, role):
+    args = config(tmp_path, role)
+    req = RUN["request"](json.dumps(wire(tmp_path, args)).encode(), args)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(mode=0o700)
+    RUN["stage"](req, evidence)
+    src = evidence / "input.json"
+    text = src.read_text(encoding="utf-8")
+    assert json.loads(text) == {k: req[k] for k in ("role", "task", "run_id")}
+    lines = text.splitlines()
+    assert len(lines) > 3 and text.endswith("\n")
+    assert max(len(line.encode("utf-8")) for line in lines) < 8192
+    assert src.stat().st_mode & 0o777 == 0o600
+
+
 def test_pc_citation_trace_requires_exact_binding():
     pc = RUN["PC"]
     files = {pc["TRACE"]: b"trace"}
@@ -315,6 +331,9 @@ def test_duplicate_and_limits(tmp_path, monkeypatch):
     raw = json.dumps(req).encode()
     with pytest.raises(ValueError):
         RUN["request"](b'{"role":"formalizer",' + raw[1:], args)
+    for malformed in (b"{", b'{"x":NaN}'):
+        with pytest.raises(ValueError):
+            RUN["request"](malformed, args)
     assert RUN["INPUT_LIMIT"] == 64 << 20 and RUN["OUTPUT_LIMIT"] == 16 << 20
     monkeypatch.setitem(GLOBALS, "INPUT_LIMIT", len(raw))
     RUN["request"](raw, args)

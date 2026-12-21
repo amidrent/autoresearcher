@@ -395,6 +395,39 @@ def test_prior_report_requires_delta_json():
         PC["check_evidence"]("drafter", {}, {"prior/rebuttal_delta.md": b"revision"})
 
 
+def test_stage_writes_multiline_readable_private_json(tmp_path):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(mode=0o700)
+    name = "04_proof/Solution/Main.lean"
+    bindings = {f"binding-{i:04d}": f"value-{i}" for i in range(4000)}
+    request = {"task": "Write the proof", "bindings": bindings,
+               "evidence": {name: base64.b64encode(b"theorem").decode()}}
+    raw = json.dumps(request, separators=(",", ":")).encode()
+    assert len(raw) > (64 << 10) and b"\n" not in raw
+    old = os.umask(0o077)
+    try:
+        assert PC["stage"](raw, "drafter", evidence) == bindings
+    finally:
+        os.umask(old)
+    src = evidence / "input.json"
+    text = src.read_text(encoding="utf-8")
+    assert json.loads(text) == {"task": "Write the proof", "bindings": bindings}
+    lines = text.splitlines()
+    assert len(lines) > 10 and text.endswith("\n")
+    assert max(len(line.encode("utf-8")) for line in lines) < 8192
+    assert src.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("raw", [b"{", b'{"task":"a","task":"b","bindings":{},"evidence":{}}',
+                                  b'{"task":NaN,"bindings":{},"evidence":{}}'])
+def test_stage_fails_closed_on_invalid_json(tmp_path, raw):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(mode=0o700)
+    with pytest.raises(ValueError):
+        PC["stage"](raw, "drafter", evidence)
+    assert not (evidence / "input.json").exists()
+
+
 def test_read_ephemeral_accepts_private_tree_group_writable_file(tmp_path):
     path = tmp_path / "output"
     path.write_bytes(b"safe")
