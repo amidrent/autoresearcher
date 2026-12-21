@@ -184,6 +184,44 @@ func TestFalsifyWarningDedupAfterCrash(t *testing.T) {
 	}
 }
 
+func TestScreenSnapshotBeforeElaboration(t *testing.T) {
+	p, path := proxyFixture(t, "formalizer")
+	g := p.gate
+	g.opts.ChallengeSHA256 = p.opts.ChallengeSHA256
+	g.check = fixtureCheck
+	g.opts.Planned = map[string]StatementRef{"aux1": {NodeID: "planned1", NodeRevision: 2, LeanStatementSHA256: digest([]byte("∀ (x : ℝ), x = x"))}}
+	before := readTest(t, path)
+	files := map[string][]byte{"Solution/Main.lean": []byte("import Challenge\ntheorem answer : True := by trivial\n"), "Solution/Math/Aux.lean": []byte("theorem aux1 (x : ℝ) : x = x := by rfl\n")}
+	out, err := g.snapshot(t.Context(), files)
+	must(t, err)
+	if len(out.Records) != 1 || out.Records[0].StatementRef != g.opts.Planned["aux1"] {
+		t.Fatal(out.Records)
+	}
+	files["Solution/Main.lean"][0] = 'x'
+	if out.Files["Solution/Main.lean"][0] != 'i' || !bytes.Equal(before, readTest(t, path)) {
+		t.Fatal("snapshot aliases branch or caller")
+	}
+	for _, invalid := range []map[string][]byte{
+		{}, {"Solution/../Bad.lean": before}, {"Solution/Challenge.lean": before}, {"Solution/B.lean": {0xff}},
+		{"Solution/A.lean": before, "Solution/Hidden.lean": []byte("axiom hidden : False")},
+	} {
+		if _, err := ScreenSnapshotBeforeElaboration(t.Context(), g.opts, invalid); err == nil {
+			t.Fatal("accepted unsafe snapshot")
+		}
+	}
+	_, err = g.snapshot(t.Context(), map[string][]byte{"Solution/A.lean": []byte("theorem aux1 (x : ℝ) : x < 0 := by sorry\n")})
+	if !errors.Is(err, ErrHelperFalsified) {
+		t.Fatal("changed planned helper bypassed falsification", err)
+	}
+	g.opts.ChallengeSHA256 = digest(nil)
+	if _, err := g.snapshot(t.Context(), out.Files); err == nil {
+		t.Fatal("unfrozen challenge")
+	}
+	if !bytes.Equal(before, readTest(t, path)) {
+		t.Fatal("trial changed branch")
+	}
+}
+
 func TestScreenStatementEditWithoutMCP(t *testing.T) {
 	p, path := proxyFixture(t, "formalizer")
 	gate := p.gate

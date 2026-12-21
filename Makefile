@@ -27,6 +27,7 @@ CI_PYTEST_STDLIB_TESTS = \
 	engine/tests/test_apollo_cascade.py \
 	engine/tests/test_aro_bench_unit.py \
 	engine/tests/test_certificates.py \
+	engine/tests/test_colab_worker.py \
 	engine/tests/test_compressor.py \
 	engine/tests/test_hypothesis_tree.py \
 	engine/tests/test_memory_graveyard.py \

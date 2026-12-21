@@ -13,11 +13,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/v6/verifier"
@@ -343,6 +345,10 @@ func (s *lakeStage) args(lr *leanRuntime, b *domainBinds) ([]string, error) {
 	return args, nil
 }
 func (s *lakeStage) compile(ctx context.Context, lr *leanRuntime, source string) error {
+	return s.compileModule(ctx, lr, source, nil)
+}
+
+func (s *lakeStage) compileModule(ctx context.Context, lr *leanRuntime, source string, diagnostics *[]LeanDiagnostic) error {
 	// Write into a fresh output directory, then freeze just the requested
 	// .olean. Not even a later sibling compiler can modify Challenge.olean.
 	if err := s.verify(); err != nil {
@@ -371,10 +377,29 @@ func (s *lakeStage) compile(ctx context.Context, lr *leanRuntime, source string)
 	if err != nil {
 		return err
 	}
-	args = append(args, "--bind-fd", fd, "/out", "--", "/opt/lean/bin/lean", "-M", "4096", "-j", "2", "--root=/workspace", "-o", "/out/result.olean", "/workspace/"+source)
-	_, err = runDomain(ctx, &b, args, nil)
-	if out.Verify() != nil {
+	args = append(args, "--bind-fd", fd, "/out", "--")
+	if diagnostics == nil {
+		args = append(args, "/opt/lean/bin/lean")
+	} else {
+		// Merge Lean's two streams *inside* the sandbox. No source bytes
+		// or paths are interpolated into the constant shell program.
+		args = append(args, "/bin/sh", "-c", `exec "$@" 2>&1`, "lean", "/opt/lean/bin/lake", "env", "lean", "--json")
+	}
+	args = append(args, "-M", "4096", "-j", "2", "--root=/workspace", "-o", "/out/result.olean", "/workspace/"+source)
+	raw, err := runDomain(ctx, &b, args, nil)
+	if out.Verify() != nil || s.verify() != nil {
 		return ErrUnsafePath
+	}
+	if diagnostics != nil {
+		parsed, parseErr := parseLeanDiagnostics(raw)
+		*diagnostics = append(*diagnostics, parsed...)
+		var exit *domainExit
+		if parseErr != nil || err != nil && (!errors.As(err, &exit) || exit.code != 1) {
+			return errors.Join(err, parseErr)
+		}
+		if slices.ContainsFunc(parsed, func(d LeanDiagnostic) bool { return d.Severity == "error" }) {
+			return ErrLeafRejected
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("precompile %s: %w", source, err)
@@ -453,6 +478,626 @@ func frozenChallenge(root, sha string) ([]byte, error) {
 		return nil, ErrInvalid
 	}
 	return raw, nil
+}
+
+// LeafObligation pins exactly one original sorry. HeaderSource is a standalone
+// theorem ending in := by; GoalSHA256 is the helper scanner's statement hash.
+// A subgoal can differ from its enclosing theorem (e.g. a local have or let).
+type LeafObligation struct {
+	BranchID, NodeID                   string
+	NodeRevision                       int
+	LeafDecl, SourceFile, SourceSHA256 string
+	HoleStart, HoleEnd                 int
+	HeaderSource, GoalSHA256           string
+}
+
+func (o LeafObligation) valid() bool {
+	return portfolioBranch(o.BranchID) && nonempty(o.NodeID) && o.NodeRevision > 0 && leanIdentifier.MatchString(o.LeafDecl) &&
+		solutionFile(o.SourceFile) && hashes(o.SourceSHA256, o.GoalSHA256) && o.HoleStart >= 0 && o.HoleEnd > o.HoleStart &&
+		o.HoleEnd-o.HoleStart == len("sorry") && nonempty(o.HeaderSource) && len(o.HeaderSource) <= 128<<10
+}
+
+type LeafVerifyOptions struct {
+	Screen                                                          HelperScreenOptions
+	Budget                                                          *Budget
+	ChallengeSHA256                                                 string
+	Obligation                                                      LeafObligation
+	CandidateTactic                                                 string
+	RunID, CallID, ModelRepo, ModelRevisionSHA, GPU, EffectiveDtype string
+	Round, CandidateIndex                                           int
+}
+
+type LeanDiagnostic struct {
+	File              string
+	Line, Column      int
+	Severity, Message string
+}
+
+type LeafVerifyResult struct {
+	Receipt                          LeafAuditReceipt
+	AssembledSource                  []byte
+	InputSHA256, AssembledFileSHA256 string
+	Diagnostics                      []LeanDiagnostic
+	AttemptedCompile                 bool
+}
+
+var (
+	ErrLeafRejected    = errors.New("Lean leaf candidate rejected")
+	leanTextDiagnostic = regexp.MustCompile(`^(.+?\.lean):([0-9]+):([0-9]+):\s*(error|warning|info):\s*(.*)$`)
+)
+
+// Lean 4.35 --json emits one object per diagnostic with a one-based line
+// and zero-based column. Also accept legacy multiline diagnostic output.
+func parseLeanDiagnostics(raw []byte) ([]LeanDiagnostic, error) {
+	var out []LeanDiagnostic
+	plain := false
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var d LeanDiagnostic
+		if strings.HasPrefix(strings.TrimSpace(line), "{") {
+			var msg struct {
+				FileName, Severity, Data, Kind string
+				Pos                            struct{ Line, Column int }
+			}
+			if json.Unmarshal([]byte(line), &msg) != nil {
+				return nil, ErrInvalid
+			}
+			d = LeanDiagnostic{msg.FileName, msg.Pos.Line, msg.Pos.Column, msg.Severity, msg.Data}
+			if msg.Kind == "hasSorry" && !strings.Contains(d.Message, "sorry") {
+				return nil, ErrInvalid
+			}
+			plain = false
+		} else if match := leanTextDiagnostic.FindStringSubmatch(line); match != nil {
+			row, e1 := strconv.Atoi(match[2])
+			col, e2 := strconv.Atoi(match[3])
+			if e1 != nil || e2 != nil {
+				return nil, ErrInvalid
+			}
+			d = LeanDiagnostic{match[1], row, col, match[4], match[5]}
+			plain = true
+		} else if plain {
+			out[len(out)-1].Message += "\n" + line
+			continue
+		} else {
+			return nil, fmt.Errorf("%w: malformed Lean diagnostic", ErrInvalid)
+		}
+		if !nonempty(d.File) || d.Line < 1 || d.Column < 0 || !oneOf(d.Severity, "error", "warning", "info", "information") {
+			return nil, ErrInvalid
+		}
+		d.File = strings.TrimPrefix(d.File, "/workspace/")
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+type holeSpan struct{ start, end int }
+
+func originalHoles(src []byte) ([]holeSpan, error) {
+	spans, _, err := leafLayout(src)
+	return spans, err
+}
+
+// Compare the assembled command inventory, not just the isolated candidate.
+// Include every column-zero head, even for syntax unknown to this scanner.
+func leafLayout(src []byte) ([]holeSpan, []string, error) {
+	count, bad := verifier.ScanStaticForbidden(string(src))
+	if len(bad) != 0 {
+		return nil, nil, ErrLeafRejected
+	}
+	var spans []holeSpan
+	var commands []string
+	tokens := scanLeanTokens(string(src))
+	for i, t := range tokens {
+		if t.kind == leanTokenIdent && t.text == "sorry" {
+			spans = append(spans, holeSpan{t.start, t.end})
+		}
+		if t.start == 0 || src[t.start-1] == '\n' || leafCommand(tokens, i) {
+			commands = append(commands, t.text)
+		}
+	}
+	// Reject admits and ambiguous/interpolated forms instead of inferring
+	// their identity from a count or compiler warning alone.
+	if len(spans) != count {
+		return nil, nil, ErrLeafRejected
+	}
+	return spans, commands, nil
+}
+
+func indentLeaf(tactic string, column int) string {
+	return strings.ReplaceAll(tactic, "\n", "\n"+strings.Repeat(" ", column))
+}
+
+func spliceLeaf(src []byte, o LeafObligation, tactic string) []byte {
+	if lines := strings.Count(tactic, "\n"); lines > 0 {
+		start := bytes.LastIndexByte(src[:o.HoleStart], '\n') + 1
+		column := utf8.RuneCount(src[start:o.HoleStart])
+		// Bound layout expansion before allocation, using the snapshot limit.
+		if column == 0 || column > (8<<20-len(src)-len(tactic))/lines {
+			return nil
+		}
+		tactic = indentLeaf(tactic, column)
+	}
+	b := make([]byte, 0, len(src)-(o.HoleEnd-o.HoleStart)+len(tactic))
+	b = append(b, src[:o.HoleStart]...)
+	b = append(b, tactic...)
+	return append(b, src[o.HoleEnd:]...)
+}
+
+func checkedSplice(src []byte, o LeafObligation, tactic string) ([]byte, []holeSpan, error) {
+	if digest(src) != o.SourceSHA256 || o.HoleEnd > len(src) || o.HoleStart < 0 || o.HoleEnd <= o.HoleStart {
+		return nil, nil, ErrUnsafePath
+	}
+	if !validLeafTactic(tactic) {
+		return nil, nil, ErrLeafRejected
+	}
+	before, commands, err := leafLayout(src)
+	if err != nil {
+		return nil, nil, err
+	}
+	k := slices.Index(before, holeSpan{o.HoleStart, o.HoleEnd})
+	if k < 0 {
+		return nil, nil, ErrInvalid
+	}
+	assembled := spliceLeaf(src, o, tactic)
+	if assembled == nil {
+		return nil, nil, ErrLeafRejected
+	}
+	delta := len(assembled) - len(src)
+	for _, edge := range []int{o.HoleStart, o.HoleEnd + delta} {
+		if edge > 0 && edge < len(assembled) && oneOf(string(assembled[edge-1:edge+1]), "--", "/-", "-/") {
+			return nil, nil, ErrLeafRejected
+		}
+	}
+	after, nextCommands, err := leafLayout(assembled)
+	if err != nil || !slices.Equal(commands, nextCommands) || len(after) != len(before)-1 ||
+		!bytes.Equal(assembled[:o.HoleStart], src[:o.HoleStart]) || !bytes.Equal(assembled[o.HoleEnd+delta:], src[o.HoleEnd:]) {
+		return nil, nil, ErrLeafRejected
+	}
+	for j, h := range before {
+		if j == k {
+			continue
+		}
+		if j < k && after[j] != h || j > k && after[j-1] != (holeSpan{h.start + delta, h.end + delta}) {
+			return nil, nil, ErrLeafRejected
+		}
+	}
+	return assembled, after, nil
+}
+
+// Warnings point at a declaration name, not at individual holes. Attribute
+// them to a declaration containing a preserved span, including the target
+// declaration itself if another hole remains there.
+func leafDiagnosticsOK(diags []LeanDiagnostic, files map[string][]byte, partial bool) bool {
+	for _, diag := range diags {
+		if diag.Severity == "error" {
+			return false
+		}
+		if diag.Severity != "warning" || !strings.Contains(diag.Message, "sorry") {
+			continue
+		}
+		if !partial || diag.File == "Challenge.lean" || !oneOf(strings.TrimSpace(diag.Message), "declaration uses `sorry`", "declaration uses 'sorry'") {
+			return false
+		}
+		decls, err := solutionDeclarations(files)
+		if err != nil {
+			return false
+		}
+		matched := false
+		for _, decl := range decls {
+			if stagedSolutionPath(files, decl.File) != diag.File || diag.Line < decl.LineStart || diag.Line > decl.LineEnd {
+				continue
+			}
+			spans, err := originalHoles(files[decl.File])
+			if err != nil {
+				return false
+			}
+			for _, h := range spans {
+				line := 1 + bytes.Count(files[decl.File][:h.start], []byte{'\n'})
+				if line >= decl.LineStart && line <= decl.LineEnd {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+type leafCheck struct {
+	files    map[string][]byte
+	expected []byte
+	target   string
+	partial  bool
+}
+
+type leafCompiler func(context.Context, LeafVerifyOptions, []byte, leafCheck) ([]LeanDiagnostic, []string, error)
+
+// Build a separate type-only module, not a type inferred from model output.
+// Its parameters include implicit and instance binders. The expected stub is
+// compiled from the host header only and its exact source is bound in .olean.
+func isolatedLeaf(o LeafVerifyOptions) (leafCheck, error) {
+	var check leafCheck
+	header, err := maskLeanComments(o.Obligation.HeaderSource)
+	if err != nil {
+		return check, ErrInvalid
+	}
+	t := scanLeanTokens(header)
+	if len(t) < 6 || t[len(t)-2].text != ":=" || t[len(t)-1].text != "by" {
+		return check, ErrInvalid
+	}
+	kind := slices.IndexFunc(t, func(tok leanScanToken) bool { return oneOf(tok.text, "theorem", "lemma") })
+	if kind < 0 || kind+5 >= len(t) || t[kind+1].kind != leanTokenIdent {
+		return check, ErrInvalid
+	}
+	name := t[kind+1].text
+	if !leanIdentifier.MatchString(name) || name != o.Obligation.LeafDecl && !strings.HasSuffix(o.Obligation.LeafDecl, "."+name) {
+		return check, ErrInvalid
+	}
+	depth, colon := 0, -1
+	for i := kind + 2; i < len(t)-2; i++ {
+		if isOpenDelim(t[i].text) {
+			depth++
+		}
+		if isCloseDelim(t[i].text) {
+			depth--
+		}
+		if depth == 0 && t[i].text == ":" {
+			colon = i
+			break
+		}
+	}
+	if colon < 0 || colon == len(t)-3 {
+		return check, ErrInvalid
+	}
+	imports := header[:t[kind].start]
+	telescope := header[t[kind+1].end:t[colon].start]
+	goal := header[t[colon].end:t[len(t)-2].start]
+	check.expected = []byte(imports + "def V6Expected " + telescope + " : Prop := (" + goal + ")\n")
+	isolated := strings.TrimSpace(header) + "\n  " + indentLeaf(o.CandidateTactic, 2) + "\n"
+	for _, source := range []string{isolated, string(check.expected)} {
+		if n, bad := verifier.ScanStaticForbidden(source); n != 0 || len(bad) != 0 {
+			return check, ErrLeafRejected
+		}
+	}
+	check.files = map[string][]byte{"Solution/ARLeaf.lean": []byte(isolated)}
+	check.target = name
+	return check, nil
+}
+
+type leafScreen struct {
+	helperGate
+	assembled func(context.Context, HelperScreenOptions, map[string][]byte) (ScreenedSolution, error)
+}
+
+// VerifyBranchLeaf returns evidence and exact bytes, never a write capability.
+// The same Domain-B compiler is used for both independent checks.
+func VerifyBranchLeaf(ctx context.Context, o LeafVerifyOptions) (LeafVerifyResult, error) {
+	if o.Screen.Falsifier.Budget == nil {
+		o.Screen.Falsifier.Budget = o.Budget
+	}
+	g := leafScreen{newHelperGate(o.Screen), ScreenSnapshotBeforeElaboration}
+	return verifyBranchLeaf(ctx, o, g, compileLeafDomain)
+}
+
+func verifyBranchLeaf(ctx context.Context, o LeafVerifyOptions, g leafScreen, compile leafCompiler) (LeafVerifyResult, error) {
+	var out LeafVerifyResult
+	ob := o.Obligation
+	if o.RunID == "" {
+		o.RunID = filepath.Base(o.Screen.RunRoot)
+	}
+	if !ob.valid() || o.Screen.BranchID != ob.BranchID || !oneOf(o.Screen.SolutionPath, "", ".branches/"+ob.BranchID+"/Solution") ||
+		!validLeaf(o.CallID, ob.BranchID, ob.NodeID, ob.LeafDecl, ob.NodeRevision, o.Round) || o.CandidateIndex < 0 ||
+		o.Budget == nil || !hashes(o.ChallengeSHA256) || o.EffectiveDtype == "uninitialized" ||
+		colabRate(o.ModelRepo, o.ModelRevisionSHA, o.GPU, o.EffectiveDtype) == 0 {
+		return out, ErrInvalid
+	}
+	if !validLeafTactic(o.CandidateTactic) {
+		return out, ErrLeafRejected
+	}
+	challenge, err := frozenChallenge(o.Screen.RunRoot, o.ChallengeSHA256)
+	if err != nil {
+		return out, err
+	}
+	g.opts.ChallengeSHA256 = o.ChallengeSHA256
+	snapshot, err := g.screen(ctx, ob.SourceFile)
+	if err != nil {
+		return out, err
+	}
+	src := snapshot.Files[ob.SourceFile]
+	if ob.HoleEnd > len(src) || digest(src) != ob.SourceSHA256 {
+		return out, ErrUnsafePath
+	}
+	decls, err := solutionDeclarations(snapshot.Files)
+	if err != nil {
+		return out, err
+	}
+	line := 1 + bytes.Count(src[:ob.HoleStart], []byte{'\n'})
+	bound := false
+	for _, decl := range decls {
+		if decl.Name == ob.LeafDecl && decl.File == ob.SourceFile && line >= decl.LineStart && line <= decl.LineEnd {
+			bound = true
+		}
+	}
+	if !bound {
+		return out, ErrInvalid
+	}
+	isolated, err := isolatedLeaf(o)
+	if err != nil {
+		return out, err
+	}
+	const isolatedPath = "Solution/ARLeaf.lean"
+	headers, err := g.static(ctx, map[string]string{isolatedPath: string(isolated.files[isolatedPath])})
+	if err != nil || len(headers) != 1 || headers[0].Name != isolated.target || digest([]byte(headers[0].Statement)) != ob.GoalSHA256 {
+		return out, errors.Join(ErrInvalid, err)
+	}
+	out.AttemptedCompile = true
+	first, axioms, err := compile(ctx, o, challenge, isolated)
+	out.Diagnostics = first
+	if err != nil {
+		return out, err
+	}
+	if !standardAxioms(axioms) || !leafDiagnosticsOK(first, isolated.files, false) {
+		return out, ErrLeafRejected
+	}
+	assembled, remaining, err := checkedSplice(src, ob, o.CandidateTactic)
+	if err != nil {
+		return out, err
+	}
+	files := maps.Clone(snapshot.Files)
+	files[ob.SourceFile] = assembled
+	// The declaration parser returns stable SolutionKey order. Only proof
+	// contents and source positions may change, never declaration identities.
+	next, err := solutionDeclarations(files)
+	if err != nil || len(next) != len(decls) {
+		return out, ErrLeafRejected
+	}
+	for i, d := range decls {
+		if d.File != next[i].File || d.Name != next[i].Name || d.Kind != next[i].Kind || d.Visibility != next[i].Visibility {
+			return out, ErrLeafRejected
+		}
+	}
+	screened, err := g.assembled(ctx, g.opts, files)
+	if err != nil {
+		return out, err
+	}
+	second := leafCheck{files: screened.Files, target: ob.LeafDecl, partial: len(remaining) > 0}
+	diags, more, err := compile(ctx, o, challenge, second)
+	out.Diagnostics = append(out.Diagnostics, diags...)
+	if err != nil {
+		return out, err
+	}
+	if !leafDiagnosticsOK(diags, screened.Files, second.partial) || !standardAxioms(more) {
+		return out, ErrLeafRejected
+	}
+	axioms = append(slices.Clone(axioms), more...)
+	if len(axioms) == 0 {
+		axioms = []string{}
+	}
+	slices.Sort(axioms)
+	out.Receipt = LeafAuditReceipt{
+		SchemaVersion: LeafAuditReceiptSchema, RunID: o.RunID, CallID: o.CallID, Round: o.Round,
+		BranchID: ob.BranchID, NodeID: ob.NodeID, NodeRevision: ob.NodeRevision, LeafDecl: ob.LeafDecl,
+		GoalSHA256: ob.GoalSHA256, CandidateIndex: o.CandidateIndex, CandidateSHA256: digest([]byte(o.CandidateTactic)),
+		AssembledFile: ob.SourceFile, AssembledFileSHA256: digest(assembled), SorryBefore: len(remaining) + 1, SorryAfter: len(remaining),
+		IsolatedPassed: true, AssembledPassed: true, Axioms: slices.Compact(axioms), ModelRepo: o.ModelRepo,
+		ModelRevisionSHA: o.ModelRevisionSHA, GPU: o.GPU, EffectiveDtype: o.EffectiveDtype, VerifiedUTC: utcStamp(time.Now()),
+	}
+	if err := out.Receipt.Validate(); err != nil {
+		return LeafVerifyResult{}, err
+	}
+	out.InputSHA256, out.AssembledSource, out.AssembledFileSHA256 = ob.SourceSHA256, assembled, out.Receipt.AssembledFileSHA256
+	return out, nil
+}
+
+// Reuse the repository's pure-data auditor (no solution imports in the
+// checker itself, no extension initializers) and its exact comparator. Only
+// the driver's entry point differs: a partial branch has preserved holes.
+const leafAuditDriver = `
+end V6Auditor
+open V6Auditor
+
+def main (args : List String) : IO UInt32 := do
+  let mode :: target :: mods := args | return 1
+  let some decl := parseName target | return 1
+  Lean.initSearchPath (← Lean.findSysroot)
+  let mut imports : Array Import := #[]
+  for mod in mods do
+    let some name := parseName mod | return 1
+    imports := imports.push { module := name }
+  let env ← Lean.importModules imports {} (plugins := #[]) (leakEnv := false) (loadExts := false)
+  let some (.thmInfo thm) := env.find? decl | return 1
+  let some origin := env.getModuleIdxFor? decl | return 1
+  let mut localProof := false
+  let mut cache : AxiomState := {}
+  for m in imports do
+    let some idx := env.getModuleIdx? m.module | return 1
+    if idx == origin && m.module.toString != "Challenge" then localProof := true
+    for n in env.header.moduleData[idx.toNat]!.constNames do
+      let some ci := env.find? n | return 1
+      if ci.isUnsafe || (ci.isPartial && !isBenignCompilerUnsafeRec env idx n) then return 1
+      if Lean.isExtern env n || (Lean.Compiler.getImplementedBy? env n).isSome then return 1
+      if let .axiomInfo _ := ci then return 1
+      let (axs, next) := collectAxiomsFor env cache n
+      cache := next
+      for ax in axs do
+        if mode == "holes" && m.module.toString != "Challenge" && ax.toString == "sorryAx" then continue
+        unless ["propext", "Classical.choice", "Quot.sound"].contains ax.toString do return 1
+  unless localProof do return 1
+  if mode == "isolated" then
+    let some expected ← helperGoal "/workspace/.lake/build/lib/lean/V6Expected.lean" | return 1
+    let findLocal := fun n => if env.getModuleIdxFor? n == some origin then env.find? n else none
+    let some actual := inlineLocalAuxProofs decl findLocal thm.type | return 1
+    unless thm.levelParams == expected.levelParams && exprAlphaEq actual expected.unfolded do return 1
+  let (axs, _) := collectAxiomsFor env cache decl
+  let names := (axs.toList.map Name.toString).filter (· != "sorryAx")
+  IO.println ("AR_LEAF_OK|" ++ String.intercalate "," names)
+  return 0
+`
+
+func leafAuditor(rt ToolRuntime) ([]byte, error) {
+	repo, _, err := rt.roots()
+	if err != nil {
+		return nil, err
+	}
+	d, err := pinDir(repo, false, true)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	raw, err := d.ReadFile("internal/v6/verifier/auditor.lean", toolLimit)
+	if err != nil || digest(raw) != "3e6ecb0b0c60418530f2a5ea8c8ca5e8de3900cdf6e3fabcadf2358112a2ab25" {
+		return nil, ErrUnsafePath
+	}
+	prefix, _, ok := bytes.Cut(raw, []byte("def runAudit (cli : CliArgs)"))
+	if !ok {
+		return nil, ErrInvalid
+	}
+	return append(bytes.Clone(prefix), leafAuditDriver...), nil
+}
+
+func leafOrder(files map[string][]byte) ([]string, error) {
+	deps := map[string][]string{}
+	for path, raw := range files {
+		staged := stagedSolutionPath(files, path)
+		if _, found := deps[staged]; found {
+			return nil, ErrInvalid
+		}
+		deps[staged] = nil
+		for _, mod := range verifier.ParseImports(string(raw)) {
+			if mod == "Solution" || strings.HasPrefix(mod, "Solution.") {
+				child := strings.ReplaceAll(mod, ".", "/") + ".lean"
+				if child == staged {
+					return nil, ErrInvalid
+				}
+				deps[staged] = append(deps[staged], child)
+			}
+		}
+	}
+	for _, children := range deps {
+		for _, child := range children {
+			if _, ok := deps[child]; !ok {
+				return nil, ErrInvalid
+			}
+		}
+	}
+	return verifier.TopoSortModules(deps)
+}
+
+func (s *lakeStage) leafTool(ctx context.Context, lr *leanRuntime, argv ...string) ([]byte, error) {
+	if err := s.verify(); err != nil {
+		return nil, err
+	}
+	var b domainBinds
+	defer b.close()
+	args, err := s.args(lr, &b)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, "--")
+	raw, err := runDomain(ctx, &b, append(args, argv...), nil)
+	if check := s.verify(); check != nil {
+		return nil, check
+	}
+	return raw, err
+}
+
+func compileLeafDomain(ctx context.Context, o LeafVerifyOptions, challenge []byte, check leafCheck) (diags []LeanDiagnostic, axioms []string, err error) {
+	rt := o.Screen.Falsifier.Runtime
+	lr, err := loadLeanRuntime(rt)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer lr.close()
+	audit, err := leafAuditor(rt)
+	if err != nil {
+		return nil, nil, err
+	}
+	order, err := leafOrder(check.files)
+	if err != nil {
+		return nil, nil, err
+	}
+	s, err := newLakeStage(o.Screen.RunRoot, o.Screen.BranchID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { err = errors.Join(err, s.close()) }()
+	const manifest = `{"version":"1.2.0","name":"proofBranch","packages":[],"packagesDir":".lake/packages","lakeDir":".lake","fixedToolchain":true}`
+	for name, data := range map[string][]byte{"lean-toolchain": lr.pin, "lakefile.toml": []byte(lakeProject), "lake-manifest.json": []byte(manifest), "Challenge.lean": challenge, "LeafAudit.lean": audit} {
+		if err = s.publish(name, data); err != nil {
+			return nil, nil, err
+		}
+	}
+	for path, data := range check.files {
+		if err = s.publish(stagedSolutionPath(check.files, path), data); err != nil {
+			return nil, nil, err
+		}
+	}
+	lease, err := o.Budget.AcquireBatch(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { err = errors.Join(err, lease.Close()) }()
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	if err = s.compileModule(ctx, lr, "Challenge.lean", &diags); err != nil {
+		return diags, nil, err
+	}
+	mode := "complete"
+	if check.expected != nil {
+		mode = "isolated"
+		stub := string(check.expected)
+		if err = s.publish(buildPath+"/V6Expected.lean", check.expected); err != nil {
+			return diags, nil, err
+		}
+		if err = s.publish("V6Expected.lean", []byte(stub+"\ndef V6ExpectedSource : String := "+strconv.Quote(stub)+"\n")); err != nil {
+			return diags, nil, err
+		}
+		if err = s.compileModule(ctx, lr, "V6Expected.lean", &diags); err != nil {
+			return diags, nil, err
+		}
+	} else if check.partial {
+		mode = "holes"
+	}
+	modules := []string{"Challenge"}
+	for _, path := range order {
+		if err = s.compileModule(ctx, lr, path, &diags); err != nil {
+			return diags, nil, err
+		}
+		modules = append(modules, strings.ReplaceAll(strings.TrimSuffix(path, ".lean"), "/", "."))
+	}
+	if !leafDiagnosticsOK(diags, check.files, check.partial) {
+		return diags, nil, ErrLeafRejected
+	}
+	argv := []string{"/opt/lean/bin/lean", "-M", "4096", "-j", "2", "--run", "/workspace/LeafAudit.lean", mode, check.target}
+	raw, err := s.leafTool(ctx, lr, append(argv, modules...)...)
+	if err != nil {
+		var exit *domainExit
+		if errors.As(err, &exit) && exit.code == 1 && len(raw) == 0 {
+			return diags, nil, ErrLeafRejected
+		}
+		return diags, nil, fmt.Errorf("leaf auditor: %w", err)
+	}
+	list, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "AR_LEAF_OK|")
+	if !ok {
+		return diags, nil, ErrLeafRejected
+	}
+	if list != "" {
+		axioms = strings.Split(list, ",")
+	}
+	if !standardAxioms(axioms) {
+		return diags, nil, ErrLeafRejected
+	}
+	if !check.partial {
+		if _, err = s.leafTool(ctx, lr, append([]string{"/opt/lean/bin/leanchecker"}, modules...)...); err != nil {
+			return diags, nil, fmt.Errorf("leaf leanchecker: %w", err)
+		}
+	}
+	return diags, axioms, nil
 }
 
 // BranchRepairOptions selects one controller-owned branch and a relative
