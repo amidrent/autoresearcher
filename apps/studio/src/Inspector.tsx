@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { Check, Copy, MessageSquarePlus, WrapText } from 'lucide-react'
-import { consumers, currentSource, excerpt, nodeEvidence, warningDeclaration, type Declaration } from './model'
+import { consumers, currentSource, excerpt, formatMetric, nodeEvidence, warningDeclaration, type Declaration } from './model'
 import { defaultIntent, sourceTarget } from './drafts'
 import { useReadingPosition, useStudy } from './study'
 import { display } from './safety'
@@ -101,7 +101,7 @@ function Dependencies({ node }: { node: Declaration }) {
     ? run.falsify_warnings?.filter(w => warningDeclaration(lean, w)?.id === node.id) : undefined
   return <div className="dependencies">
     {warnings?.map((w, i) => <details key={`${w.warning_id}:${i}`}>
-      <summary className="warn">SOFT_WARNING · {display(w.defect_class)} · normalized margin {w.normalized_margin}</summary>
+      <summary className="warn">SOFT_WARNING · {display(w.defect_class)} · normalized margin {formatMetric(w.normalized_margin)}</summary>
       <div>{display(w.branch_id)} · revision {w.node_revision} · advisory only</div>
       {w.detail && <p>{display(w.detail)}</p>}
     </details>)}

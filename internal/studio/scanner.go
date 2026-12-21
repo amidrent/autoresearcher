@@ -66,11 +66,14 @@ var (
 	errRotation   = errors.New("run artifact rotated")
 	errConflict   = errors.New("artifact integrity conflict")
 	runtimeWords  = regexp.MustCompile("(?i), session `[^`\\n]+`|/home/[^\\s\"'`]*|\\b(?:herdr|bb|ssh|cloud-worker|cloud-hub|hc-space)\\b")
-	runtimeFields = regexp.MustCompile(`(?i)\b(?:session_id|worker_template|(?:\w+_)?signature|sandbox_backend)\b`)
+	runtimeFields = regexp.MustCompile(`(?i)\b(?:session_id|worker_template|sandbox_backend)\b`)
+	signatureWord = regexp.MustCompile(`(?i)\b(?:\w+_)?signature\b`)
 	privateField  = regexp.MustCompile(`(?i)\b(?:\w+_)?(?:tab_id|signatures?|payload|candidate_points?|verified_leaf_bindings|secrets?|token|password|api_key|private_key)\b`)
 	privateValue  = regexp.MustCompile(privateField.String() + `["']?\s*[:=][^\n]*`)
 	hostPath      = regexp.MustCompile(`(?i)(^|[\s=:"'\x60(\[{,])(?:[a-z]:[/\\]|\\\\[^\s\\]+\\|(?:~|\.\.?)?/[^/\s"'\x60]+/|var/private/)[^\s"'\x60]*`)
 	publicID      = regexp.MustCompile(`^[\p{L}\p{M}\p{N}_.:'-]{1,256}$`)
+	helperPath    = regexp.MustCompile(`^[\p{L}\p{M}\p{N}_'/-]+$`)
+	helperDecl    = regexp.MustCompile(`^[\p{L}_][\p{L}\p{M}\p{N}_'!?]*(?:\.[\p{L}_][\p{L}\p{M}\p{N}_'!?]*)*$`)
 	stageFiles    = [7][]string{
 		{admission.ProblemPath, admission.ChallengePath}, {admission.ClearancePath},
 		{admission.ScriptPath, admission.ReceiptPath, admission.ScorecardPath},
@@ -81,8 +84,16 @@ var (
 )
 
 func sha(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
-func cleanText(text string) string {
+func cleanRuntime(text string) string {
 	return runtimeFields.ReplaceAllString(runtimeWords.ReplaceAllString(text, ""), "")
+}
+
+func cleanText(text string) string {
+	return signatureWord.ReplaceAllString(cleanRuntime(text), "")
+}
+
+func publicKey(k string) bool {
+	return cleanText(k) == k && !privateField.MatchString(k) && !hostPath.MatchString(k)
 }
 
 // Project only after binding checks. Never scrub an encoded JSON string (an
@@ -98,7 +109,7 @@ func cleanValue(v any) any {
 		}
 	case map[string]any:
 		for k, e := range x {
-			if cleanText(k) != k || privateField.MatchString(k) || hostPath.MatchString(k) {
+			if !publicKey(k) {
 				delete(x, k)
 				continue
 			}
@@ -925,7 +936,21 @@ func (p *proofProjection) graphNodes(raw []byte) map[string]*proof.ProofNode {
 }
 
 func publicIdentifier(s string) bool {
-	return publicID.MatchString(s) && cleanText(s) == s && !privateField.MatchString(s)
+	return publicID.MatchString(s) && publicKey(s)
+}
+
+func publicWarningNode(w proof.FalsifyWarning) bool {
+	if publicIdentifier(w.NodeID) {
+		return true
+	}
+	// helperGate uses <branch>:Solution/<module>.lean#<decl>. Bind the
+	// prefix to the branch already checked by FalsifyWarning.Validate.
+	rest, ok := strings.CutPrefix(w.NodeID, w.BranchID+":Solution/")
+	if !ok || len(w.NodeID) > 256 || !publicKey(w.NodeID) || hostPath.MatchString(rest) {
+		return false
+	}
+	module, decl, ok := strings.Cut(rest, ".lean#")
+	return ok && fs.ValidPath(module) && helperPath.MatchString(module) && helperDecl.MatchString(decl)
 }
 
 func mappedDeclaration(w proof.FalsifyWarning, n *proof.ProofNode) string {
@@ -947,7 +972,7 @@ func (p *proofProjection) warnings(raw []byte, nodes map[string]*proof.ProofNode
 			break
 		}
 		var w proof.FalsifyWarning
-		if jsonv2.Unmarshal(line, &w) != nil || w.Validate() != nil || !publicIdentifier(w.NodeID) {
+		if jsonv2.Unmarshal(line, &w) != nil || w.Validate() != nil || !publicWarningNode(w) {
 			p.warn("Malformed falsifier warning.")
 			continue
 		}
@@ -1144,6 +1169,15 @@ func documentPath(name string) string {
 	return documentPaths[name]
 }
 
+// Both Lean endpoints serve the same source. Keep the legacy runtime scrub
+// for in-progress edits, but never treat Lean identifiers as metadata fields.
+func (r *snapshot) leanSource(source string) string {
+	if r.Stages[4] == "complete" {
+		return source
+	}
+	return cleanRuntime(source)
+}
+
 func (r *snapshot) document(name string) ([]byte, string, error) {
 	path := documentPath(name)
 	if path == "" {
@@ -1156,7 +1190,9 @@ func (r *snapshot) document(name string) ([]byte, string, error) {
 	if r.docConflict(path) {
 		return nil, "", errConflict
 	}
-	if path != pdfFile {
+	if strings.HasSuffix(path, ".lean") {
+		b = []byte(r.leanSource(string(b)))
+	} else if path != pdfFile {
 		b = []byte(cleanText(string(b)))
 	}
 	return b, r.Files[path], nil

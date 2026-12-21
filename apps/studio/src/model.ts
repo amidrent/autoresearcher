@@ -74,6 +74,7 @@ export const tabs = ['Lean', 'Verify', 'Paper', 'Notes'] as const
 export type Tab = typeof tabs[number]
 export const stages = ['Intake', 'Novelty', 'Falsify', 'Proof', 'Verify', 'Paper', 'Referee']
 export const two = (n: number) => String(n).padStart(2, '0')
+export const formatMetric = (n: number) => Number.isFinite(n) ? String(n) : '—'
 export const stageNumber = (run: Summary) => run.stages.findLastIndex(s => s !== 'missing') + 1
 export const range = (span: Span) => `L${span.start}–${span.end}`
 export const excerpt = (source: string, span: Span) => source.split('\n').slice(span.start - 1, span.end).join('\n')

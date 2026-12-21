@@ -179,7 +179,12 @@ func newExample(t *testing.T) exampleRun {
 
 func (x exampleRun) proof(t *testing.T) {
 	t.Helper()
-	x.write(t, mainSolution, exampleSolution)
+	x.proofWithSource(t, exampleSolution)
+}
+
+func (x exampleRun) proofWithSource(t *testing.T, source string) {
+	t.Helper()
+	x.write(t, mainSolution, source)
 	x.json(t, metaFile, pipeline.RunMeta{Status: "proved", WallMinutes: 12})
 	x.json(t, guardFile, pipeline.GuardState{})
 	x.json(t, auditFile, verifier.Receipt{Status: "verified", ComparatorPass: true, LeancheckerPass: true, ChallengeSHA256: x.digest(t, admission.ChallengePath),
@@ -349,6 +354,33 @@ func TestFalsifyWarningsUseOnlyCurrentGraphRevision(t *testing.T) {
 	r = scanned(t, s, x.id)
 	equal(t, len(r.FalsifyWarnings), 500)
 	equal(t, len(r.OptionalProjectionWarnings), 1)
+}
+
+func TestUnplannedHelperWarningIDs(t *testing.T) {
+	const prefix = "b01:Solution/Main.lean#"
+	limit := prefix + strings.Repeat("x", 256-len(prefix))
+	for _, id := range []string{prefix + "Solution.aux_bound", "b01:Solution/Core/Bounds.lean#Solution.α₂'", limit} {
+		var p proofProjection
+		w := warningFixture(t, id, 1)
+		p.warnings([]byte(warningLines(t, w)), nil)
+		equal(t, len(p.OptionalProjectionWarnings), 0)
+		equal(t, len(p.FalsifyWarnings), 1)
+		equal(t, p.FalsifyWarnings[0].NodeID, id)
+		equal(t, p.FalsifyWarnings[0].MappedDecl, "")
+	}
+	for _, id := range []string{
+		"b01:Solution/../etc/passwd#x", "b01:Solution/../Main.lean#x", "b01:/var/private/Main.lean#x",
+		"b01:Solution//Main.lean#x", "b01:Solution/./Main.lean#x", `b01:Solution/Core\Main.lean#x`,
+		"b01:Solution/var/private/Main.lean#x", "b01:Solution/Main.txt#x", "b02:Solution/Main.lean#x",
+		prefix, prefix + "x#y", prefix + "x\ny", prefix + "../x", prefix + "controller_tab_id", limit + "x",
+	} {
+		t.Run(id, func(t *testing.T) {
+			var p proofProjection
+			p.warnings([]byte(warningLines(t, warningFixture(t, id, 1))), nil)
+			equal(t, len(p.FalsifyWarnings), 0)
+			equal(t, strings.Join(p.OptionalProjectionWarnings, ","), "Malformed falsifier warning.")
+		})
+	}
 }
 
 func TestCriticOrderAndCumulativeProverAttribution(t *testing.T) {

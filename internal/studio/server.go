@@ -320,7 +320,22 @@ func (s *Server) lean(r *http.Request) (any, error) {
 	if run.leanConflict() {
 		return nil, errConflict
 	}
-	return projection(run.lean), nil
+	// Only this typed source map bypasses metadata redaction. An arbitrary
+	// "sources" key in a diagnostic must not grant the same exemption.
+	idx := run.lean
+	idx.Sources = nil
+	view, ok := projection(idx).(map[string]any)
+	if !ok {
+		return nil, errConflict
+	}
+	sources := make(map[string]string, len(run.lean.Sources))
+	for file, source := range run.lean.Sources {
+		if publicKey(file) {
+			sources[file] = run.leanSource(source)
+		}
+	}
+	view["sources"] = sources
+	return view, nil
 }
 
 func (s *Server) document(w http.ResponseWriter, r *http.Request) {

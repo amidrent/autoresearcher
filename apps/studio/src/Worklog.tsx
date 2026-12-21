@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
-import { currentSource, date, excerpt, isStale, outcome, outcomeLabel, paperNames, pretty, range, receiptPassed, reviewLabel, runPath, stages, theorem, warningDeclaration, type Annotation, type Run, type Verdict, type WorkEvent } from './model'
+import { currentSource, date, excerpt, formatMetric, isStale, outcome, outcomeLabel, paperNames, pretty, range, receiptPassed, reviewLabel, runPath, stages, theorem, warningDeclaration, type Annotation, type Run, type Verdict, type WorkEvent } from './model'
 import { hintThreads, needsAttention, prerequisites, primaryActivity, referencedResults, stageFiles, type Filter, type Thread } from './evidence'
 import { partialResult } from './graph'
 import { useData } from './live'
@@ -72,7 +72,7 @@ function ProofAdvisories({ attention }: { attention: boolean }) {
     {run.falsify_warnings?.map((w, i) => {
       const node = warningDeclaration(lean, w)
       return <details key={`${w.warning_id}:${i}`}>
-        <summary><span className="event-state warn">SOFT_WARNING</span> · {display(w.defect_class)} · normalized margin {w.normalized_margin}</summary>
+        <summary><span className="event-state warn">SOFT_WARNING</span> · {display(w.defect_class)} · normalized margin {formatMetric(w.normalized_margin)}</summary>
         <div>{display(w.node_id)} · revision {w.node_revision} · advisory only</div>
         {w.detail && <p>{display(w.detail)}</p>}
         {node && currentSource(run, lean, node.file) && <button className="link" onClick={() => jump(node.id)}>Open {display(node.id)} →</button>}

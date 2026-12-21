@@ -167,6 +167,30 @@ func TestServerSharedMatrixAndWorklog(t *testing.T) {
 	equal(t, list.Runs[0].WavesDisplay, 1)
 }
 
+func TestLeanSourceMatchesDocumentAndDigest(t *testing.T) {
+	a := testAPI(t, true)
+	const file = "Solution/Core/Main.lean"
+	const source = exampleSolution + `/-ok-/
+def token : Nat := 1
+lemma g (signature : Fin n -> Int) : signature = signature := rfl
+`
+	a.x.write(t, mainSolution, source)
+	for _, verified := range []bool{false, true} {
+		if verified {
+			a.x.proofWithSource(t, source)
+		}
+		equal(t, scanned(t, a.s.scanner, a.x.id).HistoricalComplete, verified)
+		for _, session := range []Session{a.owner, a.advisor} {
+			idx := decodeResponse[LeanIndex](t, a.call(session, "GET {run}/lean", "", 200))
+			equal(t, idx.Sources[file], source)
+			equal(t, idx.FileDigests[file], sha([]byte(idx.Sources[file])))
+			doc := a.call(session, "GET {run}/documents/"+file, "", 200)
+			equal(t, doc.Body.String(), source)
+			equal(t, doc.Header().Get("X-Artifact-SHA256"), idx.FileDigests[file])
+		}
+	}
+}
+
 func assertProjectionKeys(t *testing.T, raw json.RawMessage, fields string) {
 	t.Helper()
 	var object map[string]json.RawMessage
@@ -188,7 +212,11 @@ func TestProofProjectionWireAndAdvisorPrivacy(t *testing.T) {
 	equal(t, slices.Equal(before, a.s.revisions(t.Context())), false)
 	// Unknown metadata and unsafe directory entry names must not be reflected
 	// through the older shared run projection or a file error, either.
+	problem := a.x.signed.P
+	problem.Statement = "Review /tmp/private-proof\ncontroller_tab_id=hidden-control-tab\nsignature: private-sig"
+	a.x.json(t, admission.ProblemPath, problem)
 	a.x.write(t, metaFile, `{"status":"proved","signature":"private-sig","controller_tab_id":"hidden-control-tab",
+		"sources":{"untrusted":"signature: private-sig"},
 		"raw_payload":"private-payload","candidate_point":{"x":"hidden-coordinate"},"secret":"private-field",
 		"diagnostics":["/tmp/private-proof","var/private/private-proof","C:\\private-proof","controller_tab_id=hidden-control-tab","signature: private-sig"]}`)
 	a.x.write(t, proofDir+criticDir+"/private-filename.json", `{"signature":"private-sig"}`)
