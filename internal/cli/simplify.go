@@ -124,7 +124,7 @@ func (w *proofOutput) Write(p []byte) (int, error) {
 // The executable is pinned across exec; a workspace path or another family's
 // shim must not be substituted between mode validation and process launch.
 func simplifyShim(trust, role, family string) (*os.File, error) {
-	if role != "simplify-editor" && role != "simplify-finder" || family != "google" && family != "openai" {
+	if role != "simplify-editor" && role != "simplify-finder" || family != "google" && family != "openai" && family != "deepseek" {
 		return nil, proof.ErrInvalid
 	}
 	dir := filepath.Join(trust, "runners")

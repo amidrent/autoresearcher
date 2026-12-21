@@ -26,10 +26,10 @@ PC = runpy.run_path(str(Path(__file__).with_name("ar-pc-runner.py")))
 TRANSPORT = PC["TRANSPORT"]
 call, decode, canonical = PC["call"], PC["decode"], PC["canonical"]
 INPUT_LIMIT, OUTPUT_LIMIT = 64 << 20, 16 << 20
-RO = {"strategist", "simplify-finder"}
+RO = {"strategist", "simplify-finder", "critic"}
 RW = {"formalizer", "simplify-editor"}
-KEYS = PC["KEYS"]  # All six trust keys are required even though proof has only two routes.
-MODELS = {key: PC["MODELS"][key] for key in ("openai", "google")}
+KEYS = PC["KEYS"]  # All six trust keys are required even for proof-only routes.
+MODELS = {key: PC["MODELS"][key] for key in ("openai", "google", "deepseek")}
 REQUEST = {"schema_version", "controller_tab_id", "run_id", "role", "family", "model", "task",
            "evidence_files", "rw_dir", "tool_socket", "timeout_sec"}
 MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*")
@@ -41,7 +41,7 @@ EVIDENCE = {"Challenge.lean", "01_intake/Challenge.lean", "01_intake/problem.jso
             "04_proof/falsify_log.jsonl", "04_proof/falsify_warnings.jsonl", "04_proof/obstructions.jsonl",
             "04_proof/hints_inbox.json", "04_proof/blueprint_plan.json", "04_proof/proof_graph.json",
             "04_proof/citations_trace.json", "04_proof/run_meta.json", "04_proof/guard_state.json",
-            "05_verify/audit-receipt.json"}
+            "04_proof/candidate_blueprint.json", "05_verify/audit-receipt.json"}
 
 
 def configuration():
@@ -74,6 +74,7 @@ def request(raw, args):
         raise ValueError
     for name, value in files.items():
         if (name not in EVIDENCE and not SOLUTION.fullmatch(name) and
+                not re.fullmatch(r"04_proof/critic_reviews/[0-9]+_l[0-9]{2}_r[01]\.json", name) and
                 not re.fullmatch(r"04_proof/retrieved_refs/q-[0-9]{3}\.json", name)):
             raise ValueError
         if not isinstance(value, str) or args.role in RW and SOLUTION.fullmatch(name):
@@ -83,7 +84,7 @@ def request(raw, args):
             raise ValueError
         files[name] = data
     rw, sock = req["rw_dir"], req["tool_socket"]
-    if bool(rw) != (args.role in RW) or args.role in RW and not sock or args.role == "strategist" and sock:
+    if bool(rw) != (args.role in RW) or args.role in RW and not sock or args.role in {"strategist", "critic"} and sock:
         raise ValueError
     if rw:
         path = Path(rw)

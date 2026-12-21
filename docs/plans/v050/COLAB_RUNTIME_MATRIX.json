@@ -1,0 +1,178 @@
+{
+  "schema_version": "ar.colab_runtime_matrix.v2",
+  "measured_utc": "2026-12-21T02:11:00Z",
+  "colab_cli_version_tested": "0.8.0",
+  "eligible_gpus_observed": [
+    "H100",
+    "G4",
+    "A100",
+    "L4",
+    "T4"
+  ],
+  "transport": {
+    "mode": "colab_oauth2_upload_exec_download",
+    "allow_colab_url": false,
+    "kernel_persistent_across_exec": true,
+    "assign_env": {
+      "COLAB_CLI_ASSIGN_RETRIES": "1",
+      "COLAB_CLI_RETRY_BACKOFF": "3"
+    },
+    "banner_stripping_required": true,
+    "banner_prefixes": [
+      "[colab] A new version of Colab CLI is available",
+      "[colab] Run 'colab update'",
+      "[colab] To silence this check",
+      "[colab] Pruned ",
+      "Warning: Could not read the OAuth token from the OS keyring",
+      "Warning: Could not save the OAuth token to the OS keyring"
+    ],
+    "sessions_active_regex": "^\\[([^\\]]+)\\]\\s+(\\S+)\\s*\\|\\s*Hardware:\\s*(\\S+)\\s*\\|\\s*Shape:\\s*(\\S+)\\s*\\|\\s*Variant:\\s*(\\S+)",
+    "sessions_empty_marker": "No active sessions found on server.",
+    "usage_balance_regex": "Current balance:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*compute units",
+    "usage_rate_regex": "Usage rate:\\s*([0-9]+(?:\\.[0-9]+)?)/hr",
+    "usage_assignments_regex": "Active assignments:\\s*([0-9]+)",
+    "remote_self_destruct_api": "google.colab.runtime.unassign",
+    "remote_self_destruct_verified_live": true,
+    "subcommand_timeouts_sec": {
+      "usage": 30,
+      "sessions": 30,
+      "new": 120,
+      "upload": 60,
+      "exec_init": 600,
+      "exec_generate": 300,
+      "download": 120,
+      "stop": 60
+    }
+  },
+  "cu_policy": {
+    "unit": "milli_cu",
+    "downscale_threshold_mcu": 1375000,
+    "account_reserve_floor_mcu": 50000,
+    "standard_run_cap_mcu": 30000,
+    "moonshot_run_cap_mcu": 80000,
+    "allow_budget_downgrade_to_8b": false,
+    "allow_503_cascade_to_8b": true,
+    "poll_interval_sec": 180,
+    "remote_idle_self_destruct_sec": 900,
+    "remote_wall_self_destruct_sec": 5700,
+    "observed_billing_lag_sec": 115
+  },
+  "models": {
+    "goedel_v2_32b": {
+      "hf_repo": "Goedel-LM/Goedel-Prover-V2-32B",
+      "hf_revision_sha": "851bf85d329b0f819e1a44db30e05d16e07d15c0",
+      "architecture": "Qwen3ForCausalLM",
+      "gated": false,
+      "safetensors_shards": 14,
+      "default_max_model_len": 16384,
+      "sampling_defaults": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "max_tokens": 4096,
+        "pass_n_standard": 16,
+        "pass_n_moonshot": 32,
+        "max_repair_rounds": 3
+      }
+    },
+    "goedel_v2_8b": {
+      "hf_repo": "Goedel-LM/Goedel-Prover-V2-8B",
+      "hf_revision_sha": "dfd02e6271a58375dfbf3ece0175277cf6b6a89a",
+      "architecture": "Qwen3ForCausalLM",
+      "gated": false,
+      "safetensors_shards": 4,
+      "total_weight_bytes": 16381470720,
+      "default_max_model_len": 16384,
+      "sampling_defaults": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "max_tokens": 4096,
+        "pass_n_standard": 16,
+        "pass_n_moonshot": 32,
+        "max_repair_rounds": 3
+      }
+    }
+  },
+  "tiers": {
+    "tier_32b": {
+      "model_key": "goedel_v2_32b",
+      "gpu_cascade_order": [
+        "H100",
+        "A100"
+      ],
+      "capacity_fallback_tier": "tier_8b",
+      "precision_rules": {
+        "vram_ge_75gb_sm_ge_89": "fp8_per_tensor",
+        "vram_ge_75gb_sm_lt_89": "bfloat16"
+      },
+      "conservative_cu_per_hr_mcu": 15000,
+      "reserve_margin_mcu": 10000,
+      "next_poll_margin_mcu": 1000,
+      "teardown_margin_mcu": 500,
+      "preflight_status": "pending_live_preflight_503",
+      "preflight_probes": [
+        {
+          "gpu": "H100",
+          "high_mem": false,
+          "http_status": 503,
+          "cu_spent_mcu": 0
+        },
+        {
+          "gpu": "A100",
+          "high_mem": true,
+          "http_status": 503,
+          "cu_spent_mcu": 0
+        },
+        {
+          "gpu": "A100",
+          "high_mem": false,
+          "http_status": 503,
+          "cu_spent_mcu": 0
+        }
+      ]
+    },
+    "tier_8b": {
+      "model_key": "goedel_v2_8b",
+      "gpu_cascade_order": [
+        "L4"
+      ],
+      "capacity_fallback_tier": "",
+      "precision_rules": {
+        "vram_ge_20gb_sm_ge_89": "fp8_per_tensor",
+        "vram_ge_20gb_sm_lt_89": "bfloat16"
+      },
+      "measured_cu_per_hr_mcu": 2730,
+      "conservative_cu_per_hr_mcu": 3000,
+      "reserve_margin_mcu": 4000,
+      "next_poll_margin_mcu": 250,
+      "teardown_margin_mcu": 150,
+      "preflight_status": "verified_live",
+      "live_measurements": {
+        "gpu_name": "NVIDIA L4",
+        "vram_total_mib": 23034,
+        "vram_peak_mib": 19268,
+        "compute_cap": [8, 9],
+        "python_version": "3.13.18",
+        "torch_version": "2.14.1+cu130",
+        "vllm_version": "0.35.0",
+        "effective_quantization": "fp8_per_tensor",
+        "provision_sec": 3.7,
+        "uv_install_vllm_sec": 15.26,
+        "hf_download_sec": 57.6,
+        "vllm_load_sec": 245.01,
+        "pass4_sec": 54.52,
+        "pass16_sec": 47.33,
+        "pass16_total_gen_tokens": 14220,
+        "pass16_tok_per_sec": 300.44,
+        "pass16_valid_lean_blocks": 16,
+        "local_lean4_compile_passed": 3,
+        "local_lean4_compile_tested": 3,
+        "local_lean4_standard_axioms_only": true,
+        "session_cu_billed_mcu": 290,
+        "session_cu_theoretical_mcu": 380,
+        "orphan_sessions_after_stop": 0
+      }
+    }
+  }
+}

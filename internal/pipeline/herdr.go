@@ -71,7 +71,8 @@ func privateRunnerDirs(trust, dir string) error {
 }
 
 func proofShim(trust string, req runnerRequest) (*os.File, error) {
-	if !slices.Contains([]string{"formalizer", "strategist", "simplify-finder", "simplify-editor"}, req.Role) || req.Family != "openai" && req.Family != "google" {
+	if !slices.Contains([]string{"formalizer", "strategist", "critic", "simplify-finder", "simplify-editor"}, req.Role) ||
+		!slices.Contains([]string{"openai", "google", "deepseek"}, req.Family) || req.Role == "critic" && (req.ToolSocket != "" || req.RWDir != "") {
 		return nil, proof.ErrInvalid
 	}
 	dir := filepath.Join(trust, "runners")
@@ -196,11 +197,16 @@ func (e *proofEngine) bindRequest(ctx context.Context, req *runnerRequest) error
 		req.Model = "gpt-6.3-astra"
 	case "google":
 		req.Model = "gemini-4-neon"
+	case "deepseek":
+		req.Model = "deepseek-v4.1-flash"
 	default:
 		return proof.ErrInvalid
 	}
-	if !slices.Contains(e.families, req.Family) {
-		return errors.New("unenrolled proof runner")
+	if !slices.Contains(e.families, req.Family) || len(proof.AvailablePCFamilies(e.auth.Policy, e.families)) < 2 {
+		return errors.New("unenrolled proof runner or insufficient PC family independence")
+	}
+	if req.Role == "critic" && (e.mode != portfolio || req.Family != e.problem.ProverFamily || req.ToolSocket != "" || req.RWDir != "") {
+		return proof.ErrInvalid
 	}
 	deadline, ok := ctx.Deadline()
 	if !ok {
@@ -213,9 +219,21 @@ func (e *proofEngine) bindRequest(ctx context.Context, req *runnerRequest) error
 	return nil
 }
 
+type runnerOutcome struct {
+	TabID             string
+	Launched, Retired bool
+	Raw               []byte
+}
+
 func (e *proofEngine) callRunner(ctx context.Context, req runnerRequest) ([]byte, error) {
+	out, err := e.callRunnerWithOutcome(ctx, req)
+	return out.Raw, err
+}
+
+func (e *proofEngine) callRunnerWithOutcome(ctx context.Context, req runnerRequest) (runnerOutcome, error) {
+	var out runnerOutcome
 	if err := e.bindRequest(ctx, &req); err != nil {
-		return nil, err
+		return out, err
 	}
 	// The simplifier has already enrolled its own simplify_launch record.
 	polish := req.Role == "simplify-finder" || req.Role == "simplify-editor"
@@ -223,15 +241,13 @@ func (e *proofEngine) callRunner(ctx context.Context, req runnerRequest) ([]byte
 		req.ControllerTabID = "ar-proof-" + strings.ToLower(rand.Text())[:20]
 	}
 	event := proof.RunLedgerEntry{Event: "worker_launched", Family: req.Family, Role: req.Role, Epoch: e.guard.WavesCompleted, ControllerTabID: req.ControllerTabID}
+	out.TabID = req.ControllerTabID
 	if !polish {
 		if err := e.appendEvent(event); err != nil {
-			return nil, err
+			return out, err
 		}
 	}
-	return e.dispatchRole(ctx, req, event, polish)
-}
-
-func (e *proofEngine) dispatchRole(ctx context.Context, req runnerRequest, event proof.RunLedgerEntry, polish bool) ([]byte, error) {
+	out.Launched = true
 	var raw []byte
 	var err error
 	if e.tools.actor != nil {
@@ -240,20 +256,22 @@ func (e *proofEngine) dispatchRole(ctx context.Context, req runnerRequest, event
 		raw, err = invokeProofShim(ctx, e.auth.TrustDir, req)
 		if err != nil {
 			if check := e.retireTab(req.ControllerTabID); check != nil {
-				return nil, fmt.Errorf("cannot confirm runner retirement: %w", check)
+				return out, fmt.Errorf("cannot confirm runner retirement: %w", check)
 			}
 		}
 	}
 	if !polish {
 		event.Event = "worker_retired"
 		if logErr := e.appendEvent(event); logErr != nil {
-			return nil, logErr
+			return out, logErr
 		}
 	}
+	out.Retired = true
 	if len(raw) > 16<<20 {
-		return nil, proof.ErrInvalid
+		return out, proof.ErrInvalid
 	}
-	return raw, errors.Join(err, ctx.Err())
+	out.Raw = raw
+	return out, errors.Join(err, ctx.Err())
 }
 
 // Simplify owns the reservation, pass limits, and disposable passN/Solution

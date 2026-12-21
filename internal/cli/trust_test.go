@@ -415,7 +415,7 @@ func TestTrustInitAdditiveCrashRecovery(t *testing.T) {
 				clean()
 				trustMode(t, shim, 0700)
 				entries, err := os.ReadDir(filepath.Join(dir, "runners"))
-				if err != nil || len(entries) != 4+4+20+8 {
+				if err != nil || len(entries) != 4+4+20+15 {
 					t.Fatal("incorrect installed runner inventory")
 				}
 			}
@@ -1030,11 +1030,11 @@ func TestTrustProofInstallAndOfflineIndex(t *testing.T) {
 		}
 	}
 	shims, err := filepath.Glob(filepath.Join(trust, "runners", "proof-*"))
-	if err != nil || len(shims) != 8 {
+	if err != nil || len(shims) != 15 {
 		t.Fatal("wrong proof runner inventory", err)
 	}
-	for _, family := range []string{"google", "openai"} {
-		for _, role := range []string{"strategist", "formalizer", "simplify-finder", "simplify-editor"} {
+	for _, family := range []string{"google", "openai", "deepseek"} {
+		for _, role := range []string{"strategist", "formalizer", "critic", "simplify-finder", "simplify-editor"} {
 			name := filepath.Join(trust, "runners", "proof-"+role+"-"+family)
 			trustMode(t, name, 0700)
 			body := trustRead(t, name)

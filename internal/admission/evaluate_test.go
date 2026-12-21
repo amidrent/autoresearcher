@@ -2,6 +2,7 @@ package admission_test
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"os"
 	"path/filepath"
 	"strings"
@@ -379,6 +380,30 @@ func TestScorecardReplayAndArchival(t *testing.T) {
 	testkeys.Write(t, r.Path(a.ScorecardPath), bad)
 	if a.CheckScorecard(r.Dir, got) == nil {
 		t.Fatal("forged scorecard accepted")
+	}
+}
+
+func TestDeepSeekOnlyStandard(t *testing.T) {
+	r := runfixture.New(t)
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.K.P.SchemaVersion = 3
+	r.K.P.RedTeamPubs["deepseek"] = pub
+	r.P.ProverFamily, r.P.ProverModel = "deepseek", "deepseek-v4.1-flash"
+	r.K.P.ModelFamilyMap[r.P.ProverModel] = r.P.ProverFamily
+	testkeys.Write(t, r.K.Config.PolicyPath, r.K.P)
+	r.Rebind(t)
+	if got := evaluate(t, r, a.Admitted); got.WorkerTemplate != "pi-deepseek-persist" {
+		t.Fatal(got.WorkerTemplate)
+	}
+	r.P.Mode = a.Moonshot
+	r.P.BudgetCap = a.BudgetCap{MaxWallMinutes: 90, MaxWaves: 3, StallWaves: 1, RequireBarrierArtifactOnStop: true}
+	r.WriteProblem(t)
+	evaluate(t, r, a.Reject)
+	if _, err := a.ValidateIntake(r.Dir, r.K.Config.PolicyPath); err == nil {
+		t.Fatal("moonshot DeepSeek prover accepted")
 	}
 }
 

@@ -24,7 +24,11 @@ import (
 )
 
 func proofOptions(r *runfixture.Run, command string) ProofOptions {
-	return ProofOptions{RunDir: r.Dir, PolicyPath: r.K.Config.PolicyPath, WorkerCmd: command, PollInterval: 5 * time.Millisecond}
+	o := ProofOptions{RunDir: r.Dir, PolicyPath: r.K.Config.PolicyPath, WorkerCmd: command, PollInterval: 5 * time.Millisecond}
+	if r.P.Mode == admission.Moonshot {
+		o.StrategistFamily = "google"
+	}
+	return o
 }
 
 const runaway = `set -eu
@@ -422,7 +426,7 @@ func TestHerdrTransport(t *testing.T) {
 				r.P.ProverFamily, r.P.ProverModel, r.P.ReviewerFamily = family, "gpt-6.3-astra-persistent", "google"
 				r.Rebind(t)
 			}
-			moonshot(t, r)
+			admitMoonshot(t, r)
 			bin := fakeHerdr(t, r.Dir, family == "openai")
 			o := proofOptions(r, "")
 			o.LeanRoot = filepath.Join(t.TempDir(), `Lean "root" ' \ $(printf wrong); end`)

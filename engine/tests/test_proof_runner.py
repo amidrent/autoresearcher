@@ -10,6 +10,7 @@ import runpy
 import socket
 import stat
 import sys
+import unittest
 from types import SimpleNamespace
 
 import pytest
@@ -30,11 +31,37 @@ def wire(root, args):
                 role=args.role, family=args.family, model=args.model, task="Inspect the goal.",
                 evidence_files={"Challenge.lean": base64.b64encode(b"def goal : Prop := True").decode()},
                 rw_dir=str(root / rw[args.role]) if args.role in rw else "",
-                tool_socket=str(root / "tools/ar-tools.sock") if args.role != "strategist" else "", timeout_sec=60)
+                tool_socket=str(root / "tools/ar-tools.sock") if args.role not in {"strategist", "critic"} else "", timeout_sec=60)
 
 
 def stage(root, args):
     return RUN["request"](json.dumps(wire(root, args)).encode(), args)
+
+
+class ProofRouteContract(unittest.TestCase):
+    """Keep the CLI smoke check runnable with unittest discovery as well as pytest."""
+
+    def test_closed_role_and_model_matrix(self):
+        models = {"openai": "gpt-6.3-astra", "google": "gemini-4-neon", "deepseek": "deepseek-v4.1-flash"}
+        self.assertEqual(RUN["MODELS"], models)
+        self.assertEqual(RUN["RO"], {"critic", "strategist", "simplify-finder"})
+        self.assertEqual(RUN["RW"], {"formalizer", "simplify-editor"})
+        root = Path("/fixture")
+        for family, model in models.items():
+            for role in RUN["RO"] | RUN["RW"]:
+                with self.subTest(role=role, family=family):
+                    args = config(root, role, family)
+                    self.assertEqual(stage(root, args)["model"], model)
+                    changed = dict(wire(root, args), model="unapproved")
+                    with self.assertRaises(ValueError):
+                        RUN["request"](json.dumps(changed).encode(), args)
+
+    def test_critic_rejects_tool_socket(self):
+        root = Path("/fixture")
+        args = config(root, "critic", "deepseek")
+        req = dict(wire(root, args), tool_socket=str(root / "ar-tools.sock"))
+        with self.assertRaises(ValueError):
+            RUN["request"](json.dumps(req).encode(), args)
 
 
 @pytest.fixture
@@ -52,12 +79,12 @@ def turn(tmp_path):
         yield args, req, rw, sock
 
 
-def test_only_two_proof_routes_but_six_trust_keys(tmp_path, monkeypatch):
+def test_three_proof_routes_but_six_trust_keys(tmp_path, monkeypatch):
     trust = tmp_path / "trust"
     trust.mkdir(mode=0o700)
     keys = trust / "keys"
     keys.mkdir(mode=0o700)
-    assert set(RUN["MODELS"]) == {"google", "openai"}
+    assert set(RUN["MODELS"]) == {"google", "openai", "deepseek"}
     expected = {role + ".ed25519" for role in ("owner", "sweep", "redteam-google", "redteam-openai",
                                               "redteam-anthropic", "redteam-deepseek")}
     assert set(RUN["KEYS"]) == expected
@@ -83,8 +110,27 @@ def test_only_two_proof_routes_but_six_trust_keys(tmp_path, monkeypatch):
         RUN["configuration"]()
     (keys / "extra").unlink()
     argv[-3:] = ["deepseek", "--model", "deepseek-v4.1-flash"]
+    assert RUN["configuration"]().family == "deepseek"
+    argv[-1] = "unapproved"
     with pytest.raises(ValueError):
         RUN["configuration"]()
+
+
+@pytest.mark.parametrize("family", sorted(RUN["MODELS"]))
+def test_critic_evidence_and_isolation(tmp_path, family):
+    args = config(tmp_path, "critic", family)
+    raw = wire(tmp_path, args)
+    allowed = ("04_proof/candidate_blueprint.json", "04_proof/critic_reviews/1_l01_r0.json",
+               "04_proof/critic_reviews/12_l99_r1.json")
+    raw["evidence_files"] = dict.fromkeys(allowed, "e30=")
+    assert RUN["request"](json.dumps(raw).encode(), args)["evidence_files"] == dict.fromkeys(allowed, b"{}")
+    for key, path in (("tool_socket", "ar-tools.sock"), ("rw_dir", "Solution")):
+        with pytest.raises(ValueError):
+            RUN["request"](json.dumps({**raw, key: str(tmp_path / path)}).encode(), args)
+    for bad in ("1_l01_r2.json", "1_b01_r0.json", "1_l1_r0.json", "../1_l01_r0.json", "1_l01_r0.json.bak"):
+        raw["evidence_files"] = {"04_proof/critic_reviews/" + bad: "e30="}
+        with pytest.raises(ValueError):
+            RUN["request"](json.dumps(raw).encode(), args)
 
 
 @pytest.mark.parametrize("name", ["04_proof/falsify_warnings.jsonl", "04_proof/falsify_log.jsonl",
@@ -114,7 +160,7 @@ def test_strategist_prompt_allows_only_controller_mediated_lookups():
     assert "Never delegate, contact external services or disclose private material." not in prompt
 
 
-@pytest.mark.parametrize("role", ["formalizer", "simplify-finder", "simplify-editor"])
+@pytest.mark.parametrize("role", ["formalizer", "simplify-finder", "simplify-editor", "critic"])
 def test_non_strategist_prompt_forbids_external_contact(role):
     prompt = RUN["prompt"](role, "nonce")
     assert "Never delegate, contact external services or disclose private material." in prompt
@@ -122,7 +168,7 @@ def test_non_strategist_prompt_forbids_external_contact(role):
 
 
 @pytest.mark.parametrize("role", sorted(RUN["RO"] | RUN["RW"]))
-@pytest.mark.parametrize("family", ["google", "openai"])
+@pytest.mark.parametrize("family", sorted(RUN["MODELS"]))
 def test_namespace_and_role_tools(tmp_path, role, family):
     args = config(tmp_path, role, family)
     req = stage(tmp_path, args)
@@ -137,7 +183,8 @@ def test_namespace_and_role_tools(tmp_path, role, family):
     assert cmd[cmd.index("--model") + 1] == args.model
     assert cmd[cmd.index("--session-dir") + 1] == "/out/transcript"
     assert "--no-session" not in cmd and "--no-skills" in cmd
-    assert cmd[cmd.index("--provider") + 1] == ("openai" if family == "openai" else "google-ai-ultra")
+    providers = {"openai": "openai", "google": "google-ai-ultra", "deepseek": "opencode-go"}
+    assert cmd[cmd.index("--provider") + 1] == providers[family]
     mounts = [cmd[i:i+3] for i, name in enumerate(cmd) if name.startswith(("--bind", "--ro-bind"))]
     assert ["--ro-bind", str(evidence), str(evidence)] in mounts
     assert [m for m in mounts if m[0] == "--bind"] == [["--bind", str(out), "/out"]]
@@ -147,16 +194,17 @@ def test_namespace_and_role_tools(tmp_path, role, family):
     for secret in ("credentials.env", "observer.token", "04_proof/.strategist_token"):
         assert any(m[:2] == ["--ro-bind", "/dev/null"] and m[2].endswith(secret) for m in mounts)
     tools = cmd[cmd.index("--tools") + 1]
-    assert ("ar_tools" in tools.split(",")) == (role != "strategist")
+    has_tools = role not in {"strategist", "critic"}
+    assert ("ar_tools" in tools.split(",")) == has_tools
     assert "bash" not in tools
     if role in RUN["RO"]:
         assert "--bind-fd" not in cmd
-        assert tools == ("read,grep,find,ls" if role == "strategist" else "read,grep,find,ls,ar_tools")
+        assert tools == ("read,grep,find,ls,ar_tools" if has_tools else "read,grep,find,ls")
     else:
         assert ["--bind-fd", "@solution", str(evidence / "Solution")] in mounts
         assert tools == "read,grep,find,ls,write,edit,ar_tools"
-    assert (["--ro-bind-fd", "@socket", "/run/ar-tools.sock"] in mounts) == (role != "strategist")
-    assert ("--extension" in cmd) == (role != "strategist")
+    assert (["--ro-bind-fd", "@socket", "/run/ar-tools.sock"] in mounts) == has_tools
+    assert ("--extension" in cmd) == has_tools
 
 
 def test_tool_adapter_contract_and_zero_dependencies():

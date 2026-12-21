@@ -1,6 +1,8 @@
 package proof
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -25,13 +27,48 @@ func readTest(t testing.TB, path string) []byte {
 	return data
 }
 
+func TestPinnedWriteImmutable(t *testing.T) {
+	root := t.TempDir()
+	d, err := PinDir(root)
+	must(t, err)
+	defer d.Close()
+	const path = "04_proof/critic_reviews/1_l01_r0.json"
+	type result struct {
+		data string
+		err  error
+	}
+	results := make(chan result, 8)
+	for i := range cap(results) {
+		go func() {
+			data := string(rune('a' + i))
+			results <- result{data, d.WriteImmutable(path, []byte(data))}
+		}()
+	}
+	winner := ""
+	for range cap(results) {
+		r := <-results
+		if r.err == nil && winner == "" {
+			winner = r.data
+		} else if !errors.Is(r.err, fs.ErrExist) {
+			t.Fatal("expected one publisher and no replacement", r.err)
+		}
+	}
+	got, err := d.ReadFile(path, 1)
+	must(t, err)
+	st, err := os.Stat(filepath.Join(root, path))
+	must(t, err)
+	if winner == "" || string(got) != winner || st.Mode() != 0600 {
+		t.Fatal("wrong immutable file", winner, string(got), st.Mode())
+	}
+}
+
 func TestPinnedIO(t *testing.T) {
 	tmp := t.TempDir()
 	root, err := PinDir(tmp)
 	must(t, err)
 	defer root.Close()
-	for _, reserved := range []string{ledgerName, obstructionsName, falsifyName, warningsName, mutationLock} {
-		if root.WriteAtomic("sub/"+reserved, nil) == nil {
+	for _, reserved := range []string{ledgerName, obstructionsName, falsifyName, warningsName, "colab_egress.jsonl", mutationLock} {
+		if root.WriteAtomic("sub/"+reserved, nil) == nil || root.WriteImmutable("sub/"+reserved, nil) == nil {
 			t.Fatal("replaceable authority", reserved)
 		}
 	}

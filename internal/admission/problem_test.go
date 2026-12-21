@@ -2,12 +2,56 @@ package admission_test
 
 import (
 	"crypto/ed25519"
+	"errors"
 	"testing"
 
 	a "autoresearcher/internal/admission"
 	"autoresearcher/internal/admission/testdata/runfixture"
 	"autoresearcher/internal/novelty/testdata/testkeys"
 )
+
+func TestColabAuthMatrix(t *testing.T) {
+	yes, no := true, false
+	for _, private := range []*bool{nil, &no, &yes} {
+		for _, allow := range []*bool{nil, &no, &yes} {
+			p := a.Problem{PrivateSource: private, AllowColabProver: allow}
+			for _, cli := range []bool{false, true} {
+				want := a.ColabAuthDecision{Source: "default_denied"}
+				var wantErr error
+				switch {
+				case allow == &no && cli:
+					wantErr = a.ErrColabExplicitlyDenied
+				case allow == &no:
+					want.Source = "intake_denied"
+				case allow == &yes:
+					want.Allowed, want.Source = true, "intake_opt_in"
+				case private == &yes && cli:
+					wantErr = a.ErrColabPrivateRequiresIntakeOptIn
+				case private == &yes:
+					want.Source = "private_default_denied"
+				case cli:
+					want.Allowed, want.Source = true, "cli_flag"
+				}
+				got, err := a.ResolveColabAuth(p, cli)
+				if !errors.Is(err, wantErr) || err == nil && got != want || err != nil && got.Allowed {
+					t.Fatalf("private=%v opt-in=%v flag=%v: %+v %v", private, allow, cli, got, err)
+				}
+			}
+		}
+	}
+	r := runfixture.New(t)
+	r.P.PrivateSource, r.P.AllowColabProver, r.P.PublicBenchmark = &no, &no, false
+	r.WriteProblem(t)
+	p, err := a.LoadProblem(r.Dir)
+	if err != nil || p.IsPrivateSource() || p.PrivateSource == nil || p.AllowColabProver == nil || *p.AllowColabProver {
+		t.Fatal("explicit false did not round-trip", err)
+	}
+	r.P.PrivateSource, r.P.PublicBenchmark = &yes, true
+	r.WriteProblem(t)
+	if _, err := a.LoadProblem(r.Dir); err == nil || r.P.Validate() == nil {
+		t.Fatal("private benchmark accepted")
+	}
+}
 
 func TestIntakeRejectsAuxiliaryProver(t *testing.T) {
 	r := runfixture.New(t)

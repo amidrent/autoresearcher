@@ -116,8 +116,28 @@ func (e *proofEngine) metaFor(status string, elapsed time.Duration) RunMeta {
 	return RunMeta{ProverFamily: e.problem.ProverFamily, ContributingFamilies: e.families, StrategistFamily: e.options.StrategistFamily, Stage4Mode: e.mode, WallMinutes: minutes, WavesUsed: e.guard.WavesCompleted, Status: status}
 }
 
+// The pre-critic planner commits lineage-free portfolio plans. Keep those
+// snapshots on the v1 wire rather than certify an unreviewed branch as v2.
+// v1 sealing independently rejects any critic/Colab ledger or disk evidence.
+func (e *proofEngine) publicationSchema() string {
+	if e.mode != portfolio || !present(e.root, blueprintPath) || present(e.root, proofDir+"/candidate_blueprint.json") {
+		return proof.ProofProvenanceSchema
+	}
+	var plan proof.BlueprintPlan
+	raw, err := e.pin.ReadFile(blueprintPath, 64<<20)
+	if err != nil || proof.Decode(raw, &plan) != nil || len(plan.Branches) == 0 {
+		return proof.ProofProvenanceSchema
+	}
+	for _, b := range plan.Branches {
+		if b.LineageID != "" || b.BranchID == fastPass {
+			return proof.ProofProvenanceSchema
+		}
+	}
+	return proof.ProofProvenanceSchemaV1
+}
+
 func (e *proofEngine) provenance(m RunMeta) proof.ProofProvenance {
-	return proof.ProofProvenance{SchemaVersion: proof.ProofProvenanceSchema, EngineVersion: version.BaseVersion(), RunID: e.problem.RunID, ChallengeSHA256: e.problem.ChallengeSHA256,
+	return proof.ProofProvenance{SchemaVersion: e.publicationSchema(), EngineVersion: version.BaseVersion(), RunID: e.problem.RunID, ChallengeSHA256: e.problem.ChallengeSHA256,
 		ProverFamily: m.ProverFamily, ContributingFamilies: m.ContributingFamilies, StrategistFamily: m.StrategistFamily, Stage4Mode: m.Stage4Mode, Status: m.Status, Authoritative: e.options.WorkerCmd == ""}
 }
 
@@ -455,7 +475,7 @@ func (e *proofEngine) sealStop(status string, elapsed time.Duration) (RunMeta, e
 		return RunMeta{}, err
 	}
 	m := e.metaFor(status, elapsed)
-	if err := m.checkFamilies(e.problem); err != nil {
+	if err := m.checkFamilies(e.problem, e.policy); err != nil {
 		return RunMeta{}, err
 	}
 	if err := e.writeJSON(guardPath, e.guard); err != nil {
@@ -507,6 +527,7 @@ func (e *proofEngine) publishWin(ctx context.Context, w *winner) (RunMeta, error
 	if err != nil {
 		return RunMeta{}, err
 	}
+	gen.Provenance.SchemaVersion = e.publicationSchema()
 	if err = e.lease.CommitGeneration(e.auth, gen); err != nil {
 		return RunMeta{}, err
 	}
@@ -577,14 +598,21 @@ func (e *proofEngine) recoverRun() (RunMeta, error) {
 		return RunMeta{}, errors.New("missing committed proof generation")
 	}
 	e.families = state.families
-	e.options.StrategistFamily = ""
-	if len(state.families) > 1 {
-		e.options.StrategistFamily = "google"
+	e.options.StrategistFamily = state.strategist
+	if state.strategist == "" && len(state.families) == 2 {
+		// Legacy enrollment had no role. Only the non-prover could plan.
+		for _, family := range state.families {
+			if family != e.problem.ProverFamily {
+				e.options.StrategistFamily = family
+			}
+		}
 	}
-	if state.epochs > 1 {
+	if state.mode != "" {
+		e.mode = state.mode
+	} else if state.epochs > 1 {
 		e.mode = portfolio
 	}
-	if err := e.metaFor(interrupted, 0).checkFamilies(e.problem); err != nil {
+	if err := e.metaFor(interrupted, 0).checkFamilies(e.problem, e.policy); err != nil {
 		return RunMeta{}, err
 	}
 	if err := e.retirePending(state, false); err != nil {

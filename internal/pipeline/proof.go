@@ -73,22 +73,37 @@ func (g GuardState) valid(p admission.Problem, m RunMeta) bool {
 		g.BestSorryCount >= 0 && g.ConsecutiveStallWaves >= 0 && g.ConsecutiveStallWaves <= min(g.WavesCompleted, cap.StallWaves)
 }
 
-// proofFamilies is the launch matrix. The sole cross-family route consumes
-// both available proving families; it is valid for Stage 5, not for the PC.
-func proofFamilies(p admission.Problem, strategist string) ([]string, error) {
-	if (p.Mode == admission.Standard || p.Mode == admission.Moonshot) && (p.ProverFamily == "google" || p.ProverFamily == "openai") {
-		if strategist == "" || strategist == p.ProverFamily {
-			return []string{p.ProverFamily}, nil
-		}
-		if p.Mode == admission.Moonshot && p.ProverFamily == "openai" && strategist == "google" {
-			return []string{"google", "openai"}, nil
-		}
+// Verification retains the original single-family MOONSHOT routes and
+// three-family trust inventories. Neither grants authority for a new launch.
+func verifyProofFamilies(p admission.Problem, strategist string, policy novelty.Policy) ([]string, error) {
+	if policy.RedTeamPubs[p.ProverFamily] == nil || p.WorkerTemplate() == "" || p.Mode != admission.Standard && p.Mode != admission.Moonshot {
+		return nil, errors.New("unauthorized proof mode or prover family")
 	}
-	return nil, errors.New("unauthorized proof mode, prover or strategist family")
+	if strategist == "" || strategist == p.ProverFamily {
+		return []string{p.ProverFamily}, nil
+	}
+	if p.Mode == admission.Moonshot && p.ProverFamily == "openai" && strategist == "google" && policy.RedTeamPubs[strategist] != nil {
+		return []string{"google", "openai"}, nil
+	}
+	return nil, errors.New("unauthorized strategist family")
 }
 
-func (m RunMeta) checkFamilies(p admission.Problem) error {
-	want, err := proofFamilies(p, m.StrategistFamily)
+func liveProofFamilies(p admission.Problem, strategist string, policy novelty.Policy) ([]string, error) {
+	families, err := verifyProofFamilies(p, strategist, policy)
+	if err != nil {
+		return nil, err
+	}
+	if p.Mode == admission.Moonshot && (p.ProverFamily != "openai" || strategist != "google") {
+		return nil, errors.New("MOONSHOT requires openai prover and google strategist family")
+	}
+	if len(proof.AvailablePCFamilies(policy, families)) < 2 {
+		return nil, errors.New("insufficient PC family independence")
+	}
+	return families, nil
+}
+
+func (m RunMeta) checkFamilies(p admission.Problem, policy novelty.Policy) error {
+	want, err := verifyProofFamilies(p, m.StrategistFamily, policy)
 	if err != nil || m.ProverFamily != p.ProverFamily {
 		return errors.New("invalid proof family route")
 	}
@@ -96,7 +111,7 @@ func (m RunMeta) checkFamilies(p admission.Problem) error {
 	slices.Sort(got)
 	switch m.Stage4Mode {
 	case "": // Only an owner-attested archive can use the legacy projection.
-		if got == nil && m.StrategistFamily == "" && m.SimplifyOutcome == "" {
+		if got == nil && p.ProverFamily != "deepseek" && m.StrategistFamily == "" && m.SimplifyOutcome == "" {
 			return nil
 		}
 	case "fast_pass":
@@ -110,7 +125,7 @@ func (m RunMeta) checkFamilies(p admission.Problem) error {
 	case "imported_verified":
 		// No Strategist turn is launched on import. Even a STANDARD
 		// destination must retain both families of an inherited proof.
-		if m.StrategistFamily == "" && m.Status == proved && (slices.Equal(got, want) || slices.Equal(got, []string{"google", "openai"})) {
+		if m.StrategistFamily == "" && m.Status == proved && slices.Contains(got, p.ProverFamily) && (slices.Equal(got, want) || slices.Equal(got, []string{"google", "openai"})) {
 			return nil
 		}
 	}
@@ -135,7 +150,10 @@ func (r *run) proof() error {
 	if err != nil || !guard.valid(r.problem, r.meta) {
 		return errors.New("inconsistent proof budget or guard")
 	}
-	if err := r.meta.checkFamilies(r.problem); err != nil {
+	if r.meta.Stage4Mode == "" && !r.archival {
+		return errors.New("missing proof provenance")
+	}
+	if err := r.meta.checkFamilies(r.problem, r.evidencePolicy()); err != nil {
 		return err
 	}
 	if err := r.proofArtifacts(); err != nil {
@@ -154,10 +172,11 @@ func (r *run) proof() error {
 func (r *run) signedProof(guard GuardState, metaHash, guardHash string) error {
 	var p proof.ProofProvenance
 	var err error
+	policy := r.evidencePolicy()
 	if r.lease != nil {
-		p, err = r.lease.VerifyProvenance(r.policy)
+		p, err = r.lease.VerifyProvenance(policy)
 	} else {
-		p, err = proof.VerifyProvenance(r.root.Name(), r.policy)
+		p, err = proof.VerifyProvenance(r.root.Name(), policy)
 	}
 	if err != nil {
 		return fmt.Errorf("proof provenance: %w", err)
@@ -168,11 +187,30 @@ func (r *run) signedProof(guard GuardState, metaHash, guardHash string) error {
 		p.RunMetaSHA256 != metaHash || p.GuardStateSHA256 != guardHash {
 		return errors.New("unauthorized or mismatched proof provenance")
 	}
+	if p.ColabEgressSHA256 != "" {
+		records, err := readEvidenceLog[proof.ColabEgressRecord](r.root, proofDir+"/colab_egress.jsonl", p.ColabEgressSHA256)
+		if err != nil {
+			return err
+		}
+		if err := checkColabAuthorization(r.problem, records); err != nil {
+			return err
+		}
+	}
 	if err := r.checkTerminal(p, guard); err != nil {
 		return fmt.Errorf("proof provenance: %w", err)
 	}
 	r.bindingsV2.CitationsTraceSHA256 = p.CitationsTraceSHA256
 	r.boundAuditHash = p.AuditReceiptSHA256
+	return nil
+}
+
+func checkColabAuthorization(p admission.Problem, records []proof.ColabEgressRecord) error {
+	for _, rec := range records {
+		decision, err := admission.ResolveColabAuth(p, rec.AuthorizationSource == "cli_flag")
+		if err != nil || !rec.AllowColabProver || !decision.Allowed || decision.Source != rec.AuthorizationSource {
+			return errors.Join(errors.New("unauthorized Colab egress"), err)
+		}
+	}
 	return nil
 }
 
@@ -230,103 +268,18 @@ func (r *run) proofArtifacts() error {
 type ledgerState struct {
 	families                   []string
 	pending                    map[string]proof.RunLedgerEntry
-	seen                       map[string]bool
+	mode, strategist           string
 	epochs                     int
 	imported, testOnly, polish bool
 	lastRecovery               string
 }
 
 func replayLedger(entries []proof.RunLedgerEntry) (ledgerState, error) {
-	s := ledgerState{pending: map[string]proof.RunLedgerEntry{}, seen: map[string]bool{}}
-	for _, event := range entries {
-		if err := s.apply(event); err != nil {
-			return s, fmt.Errorf("ledger sequence %d: %w", event.Seq, err)
-		}
-	}
-	slices.Sort(s.families)
-	return s, nil
-}
-
-func (s *ledgerState) apply(e proof.RunLedgerEntry) error {
-	switch e.Event {
-	case "contributor_enrolled":
-		return s.enroll(e)
-	case "import_event":
-		s.imported = true
-	case "epoch_reserved":
-		return s.reserve(e.Epoch)
-	case "worker_launched", "simplify_launch":
-		return s.launch(e)
-	case "worker_retired":
-		return s.retire(e)
-	case "simplify_rollback":
-		s.polish = true
-	case "recovery_preserved_proved", "recovery_interrupted":
-		return s.recovered(e.Event)
-	default:
-		return proof.ErrInvalid
-	}
-	return nil
-}
-
-func (s *ledgerState) enroll(e proof.RunLedgerEntry) error {
-	if s.imported || s.epochs != 0 || s.lastRecovery != "" || slices.Contains(s.families, e.Family) {
-		return proof.ErrInvalid
-	}
-	s.families = append(s.families, e.Family)
-	s.testOnly = s.testOnly || e.Role == "local_test"
-	return nil
-}
-
-func (s *ledgerState) proofOpen() bool { return !s.imported && !s.polish && s.lastRecovery == "" }
-
-func (s *ledgerState) reserve(epoch int) error {
-	if !s.proofOpen() || epoch != s.epochs+1 || len(s.families) == 0 || len(s.pending) > 0 {
-		return errors.New("invalid epoch reservation")
-	}
-	s.epochs = epoch
-	return nil
-}
-
-func (s *ledgerState) launch(e proof.RunLedgerEntry) error {
-	if e.Event == "simplify_launch" {
-		s.polish = true
-		if e.ControllerTabID == "" {
-			return nil
-		} // deterministic compressor
-	} else if !s.proofOpen() || s.epochs < 1 || !slices.Contains(s.families, e.Family) || e.Epoch != 0 && e.Epoch != s.epochs {
-		return errors.New("unreserved proof worker")
-	}
-	if s.seen[e.ControllerTabID] || !tabName.MatchString(e.ControllerTabID) {
-		return errors.New("invalid controller tab identity")
-	}
-	s.seen[e.ControllerTabID] = true
-	s.pending[e.ControllerTabID] = e
-	return nil
-}
-
-func (s *ledgerState) retire(e proof.RunLedgerEntry) error {
-	launch, ok := s.pending[e.ControllerTabID]
-	if !ok || launch.Event != "worker_launched" || e.Family != "" && launch.Family != e.Family || e.Epoch != 0 && launch.Epoch != e.Epoch || e.Role != "" && launch.Role != e.Role {
-		return errors.New("unmatched proof worker retirement")
-	}
-	delete(s.pending, e.ControllerTabID)
-	return nil
-}
-
-func (s *ledgerState) recovered(event string) error {
-	if s.lastRecovery != "" && s.lastRecovery != event {
-		return proof.ErrInvalid
-	}
-	s.lastRecovery = event
-	if event == "recovery_preserved_proved" {
-		for id, launch := range s.pending {
-			if launch.Event == "simplify_launch" {
-				delete(s.pending, id)
-			}
-		}
-	}
-	return nil
+	s, err := proof.ReplayRunLedger(entries)
+	return ledgerState{
+		families: s.Families, pending: s.Pending, mode: s.CurrentMode, strategist: s.StrategistFamily,
+		epochs: s.Epochs, imported: s.Imported, testOnly: s.TestOnly, polish: s.Polish, lastRecovery: s.LastRecovery,
+	}, err
 }
 
 func (r *run) checkTerminal(p proof.ProofProvenance, guard GuardState) error {
