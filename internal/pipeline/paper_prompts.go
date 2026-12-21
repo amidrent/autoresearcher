@@ -79,10 +79,14 @@ func (p *paperFactory) paperTask(c int, repair *paper.Contour0AttemptReceipt) (s
 		if repair != nil {
 			fmt.Fprintln(&task, "Mechanical repair: correct these diagnostics, retaining the scientific content. Return the complete replacement file set.")
 		}
+		oracle, err := p.draftOracle(&task)
+		if err != nil {
+			return "", err
+		}
 		data = struct {
 			Repair *paper.Contour0AttemptReceipt `json:"repair,omitzero"`
 			Oracle *tablecheck.Metrics           `json:"oracle,omitzero"`
-		}{repair, p.draftOracle(&task)}
+		}{repair, oracle}
 	default:
 		fmt.Fprintln(&task, reviewerBrief)
 		if c >= 2 {
@@ -117,16 +121,30 @@ func (p *paperFactory) paperTask(c int, repair *paper.Contour0AttemptReceipt) (s
 	return task.String(), nil
 }
 
-func (p *paperFactory) draftOracle(task *strings.Builder) *tablecheck.Metrics {
+func (p *paperFactory) draftOracle(task *strings.Builder) (*tablecheck.Metrics, error) {
+	if isAroBenchProblem(p.problem) {
+		if p.aroMetrics == nil {
+			m, err := paper.RunAroBench(p.ctx, p.tools)
+			if err != nil {
+				return nil, fmt.Errorf("ARO draft oracle: %w", err)
+			}
+			p.aroMetrics = m
+		}
+		fmt.Fprintln(task, `Include exactly one numerical table with \label{tab:aro-bench}. Copy all eight headers (write C\&CG in TeX), row keys I1 through I6 and every verified cell verbatim from the aro-bench oracle. These are worst-case inventory costs to minimize on the finite vertices. Distinguish static dispatch, current-observation affine and causal OU-ARO feedback from full-information K-Adapt (two complete trajectories) and the C&CG lower bound. Do not claim a general theorem from these data.`)
+		return p.aroMetrics, nil
+	}
 	id := strings.ToLower(p.problem.RunID + " " + p.problem.ProblemID)
 	for _, producer := range []string{"bsu-t1-noisy-adr", "star-convex"} {
 		if strings.Contains(id, producer) {
 			fmt.Fprintln(task, "Use this registered builtin_go oracle. Include every table with its exact headers, row keys and cells. For each comment_tag scalar put % @metric:NAME on its own line immediately before the single matching value in prose.")
-			m, _ := tablecheck.BuiltinMetrics(producer)
-			return &m
+			m, ok := tablecheck.BuiltinMetrics(producer)
+			if !ok {
+				return nil, fmt.Errorf("unregistered draft oracle %s", producer)
+			}
+			return &m, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func escapePromptJSON(s string) string {

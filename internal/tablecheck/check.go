@@ -13,7 +13,13 @@ import (
 	"strings"
 )
 
+const (
+	AroBenchProducer = "aro-bench"
+	AroBenchLabel    = "tab:aro-bench"
+)
+
 var (
+	aroCost   = regexp.MustCompile(`^[0-9]+\.[0-9]{4}$`)
 	decimal   = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
 	tolerance = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 	integer   = regexp.MustCompile(`^[+-]?[0-9]+$`)
@@ -115,6 +121,43 @@ func splitLine(line string) (string, string) {
 	}
 	return line, ""
 }
+
+// ValidateAroBenchMetrics closes the inventory before any values reach the
+// drafter. Instance is the row key; every other column must have one check.
+func ValidateAroBenchMetrics(m Metrics) error {
+	if m.Version != "ar.metrics.v1" || m.Producer != AroBenchProducer || !digest.MatchString(m.Digest) || len(m.Tables) != 1 || len(m.Scalars) != 0 {
+		return errors.New("invalid ARO metrics inventory")
+	}
+	t := m.Tables[0]
+	headers := [...]string{"Instance", "T", "Gamma", "Static RO", "ADR", "K-Adapt", "C&CG", "OU-ARO"}
+	if t.Label != AroBenchLabel || len(t.Skip) != 0 || len(t.Headers) != len(headers) || len(t.Cells) != 6*(len(headers)-1) {
+		return errors.New("invalid ARO table dimensions")
+	}
+	for i, name := range headers {
+		if t.Headers[i] != (Header{Col: i + 1, Contains: name}) {
+			return fmt.Errorf("invalid ARO header %d", i+1)
+		}
+	}
+	return validateAroCells(t.Cells)
+}
+
+func validateAroCells(cells []Cell) error {
+	parameters := [...][2]string{
+		{"2.0000", "1.0000"}, {"2.0000", "1.5000"}, {"3.0000", "1.5000"},
+		{"3.0000", "2.0000"}, {"4.0000", "1.5000"}, {"4.0000", "2.0000"},
+	}
+	for i, c := range cells {
+		row, col := i/7, i%7
+		if c.Row != fmt.Sprintf("I%d", row+1) || c.Col != col+2 || c.Rule != (Rule{Mode: "abs", Abs: "0.0005"}) {
+			return fmt.Errorf("invalid ARO cell %d", i)
+		}
+		if !aroCost.MatchString(c.Expected) || col < 2 && c.Expected != parameters[row][col] {
+			return fmt.Errorf("invalid ARO value %s column %d", c.Row, c.Col)
+		}
+	}
+	return nil
+}
+
 func Check(tex string, m Metrics) error {
 	if m.Version != "ar.metrics.v1" || m.Producer == "" || !digest.MatchString(m.Digest) || len(m.Tables)+len(m.Scalars) == 0 {
 		return errors.New("invalid metrics identity or empty checks")
@@ -134,6 +177,15 @@ func Check(tex string, m Metrics) error {
 		}
 	}
 	clean := strings.Join(lines, "\n")
+	if m.Producer == AroBenchProducer {
+		if err := ValidateAroBenchMetrics(m); err != nil {
+			return err
+		}
+		labels, err := TableLabels(tex)
+		if err != nil || !slices.Equal(labels, []string{AroBenchLabel}) || len(tags) != 0 {
+			return errors.New("unexpected ARO table or scalar inventory")
+		}
+	}
 	seen := map[string]bool{}
 	for _, t := range m.Tables {
 		if seen[t.Label] || t.Label == "" || len(t.Cells) == 0 {
@@ -207,7 +259,22 @@ func unwrap(s string) string {
 		}
 	}
 }
+
+// The literal C\&CG in TeX denotes one C&CG header, not two columns.
+func aroColumns(raw string) []string {
+	var cols []string
+	start := 0
+	for i, ch := range raw {
+		if ch == '&' && (i == 0 || raw[i-1] != '\\') {
+			cols = append(cols, strings.ReplaceAll(raw[start:i], `\&`, "&"))
+			start = i + 1
+		}
+	}
+	return append(cols, strings.ReplaceAll(raw[start:], `\&`, "&"))
+}
+
 func checkTable(tex string, t Table, producer string) error {
+	aro := producer == AroBenchProducer
 	star, bsu := producer == "star-convex", producer == "bsu-t1-noisy-adr"
 	key := `\label{` + t.Label + `}`
 	if strings.Count(tex, key) != 1 {
@@ -239,7 +306,12 @@ func checkTable(tex string, t Table, producer string) error {
 		if raw == "" {
 			continue
 		}
-		cols := strings.Split(raw, "&")
+		var cols []string
+		if aro && !data {
+			cols = aroColumns(raw)
+		} else {
+			cols = strings.Split(raw, "&")
+		}
 		if len(cols) != width {
 			return fmt.Errorf("row width %d, expected %d", len(cols), width)
 		}
@@ -252,6 +324,9 @@ func checkTable(tex string, t Table, producer string) error {
 		}
 		data = true
 		k := unwrap(cols[0])
+		if aro && cols[0] != fmt.Sprintf("I%d", len(rows)+1) {
+			return fmt.Errorf("unexpected ARO row %q", cols[0])
+		}
 		if k == "" || rows[k] != nil || skip[k] {
 			return fmt.Errorf("invalid or duplicate row %q", k)
 		}
@@ -264,12 +339,15 @@ func checkTable(tex string, t Table, producer string) error {
 	if len(headers) == 0 || star && (len(headers) != 2 || len(rows) != 10 || !skip["Slope"]) {
 		return errors.New("unexpected header or horizon rows")
 	}
+	if aro && (len(headers) != 1 || width != 8 || len(rows) != 6) {
+		return errors.New("unexpected ARO table dimensions")
+	}
 	if bsu && (len(headers) != 1 || width != len(t.Headers) || len(rows)*width != len(t.Cells)) {
 		return errors.New("unexpected BSU table dimensions")
 	}
 	names := map[int]string{}
 	for _, h := range t.Headers {
-		if h.Col < 1 || h.Col > width || h.Contains == "" || !strings.Contains(headers[0][h.Col-1], h.Contains) || (star || bsu) && headers[0][h.Col-1] != h.Contains {
+		if h.Col < 1 || h.Col > width || h.Contains == "" || !strings.Contains(headers[0][h.Col-1], h.Contains) || (star || bsu || aro) && headers[0][h.Col-1] != h.Contains {
 			return fmt.Errorf("header col %d expected %s", h.Col, h.Contains)
 		}
 		names[h.Col] = h.Contains

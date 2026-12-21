@@ -70,6 +70,7 @@ type paperFactory struct {
 	trust                              string
 	invoke                             paperActor
 	tools                              paper.ToolOptions
+	aroMetrics                         *tablecheck.Metrics
 	bib                                paper.BibOptions
 	interrupt                          func(string) error
 	profileHash, sourcesHash, modeHash string
@@ -389,13 +390,18 @@ func (p *paperFactory) checkAttemptInputs(a paper.Contour0AttemptReceipt) ([]pap
 
 var stage3Producer = regexp.MustCompile(`(?m)^% ar-stage3-producer: ([a-zA-Z0-9_.-]+)\r?$`)
 
-func paperTables(tex []byte) []paper.TableCheckV2 {
+func paperTables(tex []byte, prob admission.Problem) []paper.TableCheckV2 {
 	labels, _ := tablecheck.TableLabels(string(tex)) // mechanical gate diagnoses malformed tables
 	checks := []paper.TableCheckV2{}
 	producer := stage3Producer.FindAllSubmatch(tex, 2)
 	for _, label := range labels {
 		c := paper.TableCheckV2{Label: label, Authority: paper.BuiltinGo}
 		switch label {
+		case tablecheck.AroBenchLabel:
+			if isAroBenchProblem(prob) {
+				c.Authority, c.Producer = paper.AroBenchOracle, tablecheck.AroBenchProducer
+				c.ProducerScript, c.ScriptSHA256 = paper.AroBenchScript, paper.AroBenchScriptSHA256
+			}
 		case "tab:pep":
 			c.Producer = "star-convex"
 		case "tab:phase", "tab:transition", "tab:separation":
@@ -419,7 +425,7 @@ func (p *paperFactory) runMechanics(figures []paper.FigureInput) (paper.Mechanic
 		return paper.MechanicalResult{}, err
 	}
 	return paper.RunMechanicalChecks(p.ctx, p.root, paper.MechanicalOptions{RunID: p.problem.RunID, Round: p.round, Attempt: p.attempt,
-		VenueProfile: p.opts.VenueProfile, FigureInputs: figures, TableChecks: paperTables(tex), SweepPub: p.policy.SweepPub, Bib: p.bib, Tools: p.tools,
+		VenueProfile: p.opts.VenueProfile, FigureInputs: figures, TableChecks: paperTables(tex, p.problem), SweepPub: p.policy.SweepPub, Bib: p.bib, Tools: p.tools,
 		CitationsTraceSHA256: p.bindingsV2.CitationsTraceSHA256})
 }
 

@@ -20,6 +20,7 @@ import (
 	"autoresearcher/internal/admission"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
+	"autoresearcher/internal/tablecheck"
 )
 
 // Only transport boundaries are fake. These tests exercise the real Stage 5
@@ -991,6 +992,189 @@ func TestPaperOwnerSigningChecksEntirePrefix(t *testing.T) {
 	requireMissing(t, h, htmlPath, refDir+"c1_review.json", v3Prefix+"round_receipt.json")
 	h.put(ownerOverridePath, old)
 	h.run(t, paper.ArchiveOnly, 4)
+}
+
+func TestAroBenchAdmissionThroughStage7(t *testing.T) {
+	testAroBenchRoute(t, "2026-12-ellipsoidal", false) // match ProblemID alone
+}
+
+func TestAroBenchMixedIdentifierPrecedence(t *testing.T) {
+	testAroBenchRoute(t, "2026-12-star-convex-aro2", true)
+}
+
+func testAroBenchRoute(t *testing.T, id string, repair bool) {
+	t.Helper()
+	r := aroRun(t, id)
+	prob, err := admission.LoadProblem(r.Dir)
+	must(t, err)
+	manifest, err := prob.ToCandidateManifest()
+	must(t, err)
+	if prob.RunID != id || manifest.Track != "track4" || manifest.DomainProfile != "optimization" || manifest.ProblemID != "btn-aro2-ellipsoidal-aarc" {
+		t.Fatal("not an admitted optimization identity", prob)
+	}
+	f := paperFixtureForRun(t, r, "")
+	must(t, os.Remove(f.Path(v3Profile)))
+	must(t, os.Remove(f.Path("06_paper")))
+	h := offlinePaperFor(t, f)
+	tex, m := aroTable()
+	raw := v3Bytes(t, m)
+	calls, drafts := 0, 0
+	h.services.tools.VenvSitePackages = t.TempDir()
+	h.services.tools.Run = func(ctx context.Context, dir string, argv []string) (paper.ToolOutput, error) {
+		cmd := argv[slices.Index(argv, "--")+1:]
+		if cmd[0] != "python3" {
+			return h.tool(ctx, dir, argv)
+		}
+		calls++
+		want := []string{"python3", "-B"}
+		if calls%2 == 0 {
+			want = append(want, "-O")
+		}
+		want = append(want, paper.AroBenchScript, "--emit-table-metrics", "table_metrics.json")
+		if !slices.Equal(cmd, want) || digest(load(t, filepath.Join(dir, paper.AroBenchScript))) != m.Digest {
+			t.Fatalf("wrong oracle replay %d: %v", calls, cmd)
+		}
+		return paper.ToolOutput{}, os.WriteFile(filepath.Join(dir, "table_metrics.json"), raw, 0600)
+	}
+	h.services.actor = func(ctx context.Context, role, family string, req paperRequest) ([]byte, error) {
+		if role == "drafter" {
+			drafts++
+			if calls != 2*drafts || !strings.Contains(req.Task, `\label{tab:aro-bench}`) || !strings.Contains(req.Task, string(raw)) || strings.Contains(req.Task, "builtin_go") {
+				t.Fatalf("draft %d did not use the cached ARO oracle (%d executions)", drafts, calls)
+			}
+		}
+		return h.actor(ctx, role, family, req)
+	}
+	h.mutateDraft = func(files map[string][]byte) {
+		table := tex
+		if repair && drafts == 1 {
+			table = strings.Replace(tex, "179.5000", "999.0000", 1)
+		}
+		files["paper.tex"] = bytes.Replace(files["paper.tex"], []byte(`\end{document}`), []byte(table+`\end{document}`), 1)
+	}
+	h.run(t, paper.ReadyForArXiv, 0)
+	wantDrafts := 1
+	if repair {
+		wantDrafts++
+	}
+	if drafts != wantDrafts || calls != 2+2*drafts {
+		t.Fatalf("want one draft replay pair plus one pair per attempt; drafts=%d calls=%d", drafts, calls)
+	}
+	checkAroBenchSeal(t, h, raw)
+}
+
+func checkAroBenchSeal(t *testing.T, h *offlinePaper, raw []byte) {
+	t.Helper()
+	build := artifact[paper.BuildMetaV2](t, h.Run, buildPath)
+	records := artifact[paper.Contour0Envelope](t, h.Run, v3Contour).Receipt.TableReplays
+	want := paper.TableCheckV2{Authority: paper.AroBenchOracle, Label: "tab:aro-bench", Producer: "aro-bench",
+		ProducerScript: "scripts/ar-aro-bench.py", ScriptSHA256: paper.AroBenchScriptSHA256, MetricsPath: v3Metrics, MetricsSHA256: digest(raw)}
+	if !slices.Equal(build.TableChecks, []paper.TableCheckV2{want}) || !bytes.Equal(load(t, h.Path(v3Metrics)), raw) || len(records) != 1 {
+		t.Fatal("incorrect sealed oracle", build.TableChecks, records)
+	}
+	if records[0].Authority != paper.AroBenchOracle || records[0].OptimizedMetricsSHA256 != digest(raw) || records[0].MetricsSHA256 != digest(raw) {
+		t.Fatal("missing dual replay binding", records)
+	}
+	// Stage 1 requires a workspace boundary and Stage 2 rechecks both public
+	// registries. Supply only those data files, no checkout, script or Python.
+	workspace := t.TempDir()
+	for _, name := range []string{"research/v6/do_not_duplicate_2026_12.json", "domains/ogu_aro/graveyard_witnesses/registry.json"} {
+		dest := filepath.Join(workspace, name)
+		must(t, os.MkdirAll(filepath.Dir(dest), 0700))
+		must(t, os.WriteFile(dest, load(t, filepath.Join("../..", name)), 0600))
+	}
+	t.Chdir(workspace)
+	t.Setenv("PATH", t.TempDir())
+	runCheck(t, h.Run, 7, 0, "")
+	runCheck(t, h.Run, 7, 0, archive(t, h.Run, h.P.TargetDecl))
+}
+
+func TestAroBenchSelection(t *testing.T) {
+	tex, m := aroTable()
+	if site := os.Getenv("AR_TEST_ARO_SITE_PACKAGES"); site != "" {
+		t.Run("host-bwrap", func(t *testing.T) {
+			live, err := paper.RunAroBench(t.Context(), paper.ToolOptions{VenvSitePackages: site})
+			must(t, err)
+			must(t, tablecheck.Check(tex, *live))
+			raw := v3Bytes(t, live)
+			if !bytes.Equal(raw, v3Bytes(t, m)) {
+				t.Fatal("host oracle differs from the offline process fixture")
+			}
+			t.Logf("dual HiGHS replay: %d bytes, SHA-256 %s", len(raw), digest(raw))
+		})
+	}
+	valid := admission.Problem{Track: "track4", DomainProfile: "optimization", RunID: "case4-ARO-moonshot"}
+	checks := paperTables([]byte(tex), valid)
+	if len(checks) != 1 || checks[0].Authority != paper.AroBenchOracle {
+		t.Fatal(checks)
+	}
+	for _, prob := range []admission.Problem{
+		{DomainProfile: "optimization", ProblemID: "parabolic-gd"},
+		{DomainProfile: "optimization", RunID: "btn-std1-conic-aarc"},
+		{DomainProfile: "optimization", ProblemID: "wave3a-quasar-gd"},
+		{DomainProfile: "optimization", RunID: "aromatic"},
+		{DomainProfile: "bsu-control", ProblemID: "btn-aro2-ellipsoidal-aarc"},
+	} {
+		r := &run{problem: prob}
+		p := &paperFactory{pcHistory: &pcHistory{run: r}}
+		got, err := p.draftOracle(&strings.Builder{})
+		must(t, err)
+		if got != nil || paperTables([]byte(tex), prob)[0].Authority == paper.AroBenchOracle || r.authorizeOracle(checks[0], m) == nil {
+			t.Fatal("selected ARO for", prob)
+		}
+	}
+	r := &run{problem: valid}
+	must(t, r.authorizeOracle(checks[0], m))
+	for _, field := range []string{"path", "producer", "metrics producer", "metrics digest", "coordinated digest"} {
+		c, metrics := checks[0], m
+		switch field {
+		case "path":
+			c.ProducerScript = admission.ScriptPath
+		case "producer":
+			c.Producer = "star-convex"
+		case "metrics producer":
+			metrics.Producer = "grid"
+		case "metrics digest":
+			metrics.Digest = digest(nil)
+		case "coordinated digest":
+			metrics.Digest, c.ScriptSHA256 = digest(nil), digest(nil)
+		}
+		if err := r.authorizeOracle(c, metrics); err == nil {
+			t.Fatal("authorized altered", field)
+		}
+	}
+}
+
+func TestAroBenchDraftFailsClosed(t *testing.T) {
+	for _, defect := range []string{"dependency", "optimized bytes", "digest", "producer", "scalar"} {
+		t.Run(defect, func(t *testing.T) {
+			r := &run{problem: admission.Problem{DomainProfile: "optimization", RunID: "bsu-t1-noisy-adr-aro"}}
+			p := &paperFactory{ctx: t.Context(), pcHistory: &pcHistory{run: r}, opts: PaperOptions{VenueProfile: "formal-math"}}
+			p.tools.LookPath = func(name string) (string, error) { return name, nil }
+			p.tools.VenvSitePackages = t.TempDir()
+			p.tools.Run = func(_ context.Context, dir string, argv []string) (paper.ToolOutput, error) {
+				_, m := aroTable()
+				switch defect {
+				case "dependency":
+					return paper.ToolOutput{ExitCode: 2}, nil
+				case "digest":
+					m.Digest = digest(nil)
+				case "producer":
+					m.Producer = "grid"
+				case "scalar":
+					m.Scalars = []tablecheck.Scalar{{Name: "extra"}}
+				case "optimized bytes":
+					if slices.Contains(argv, "-O") {
+						m.Tables[0].Cells[3].Expected = "99.0000"
+					}
+				}
+				return paper.ToolOutput{}, os.WriteFile(filepath.Join(dir, "table_metrics.json"), v3Bytes(t, m), 0600)
+			}
+			if task, err := p.paperTask(drafterRole, nil); err == nil || !strings.Contains(err.Error(), "ARO draft oracle") || task != "" || p.aroMetrics != nil {
+				t.Fatalf("failed oracle fell back to builtin: %v", err)
+			}
+		})
+	}
 }
 
 func TestPaperBuiltinOracleAndRepair(t *testing.T) {

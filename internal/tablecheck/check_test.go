@@ -3,6 +3,7 @@ package tablecheck
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"os"
 	"os/exec"
@@ -101,6 +102,86 @@ func TestScalarScope(t *testing.T) {
 		}
 	}
 }
+func aroTableFixture() (string, Metrics) {
+	tab := Table{Label: "tab:aro-bench", Skip: []string{}}
+	names := []string{"Instance", "T", "Gamma", "Static RO", "ADR", "K-Adapt", "C&CG", "OU-ARO"}
+	for i, name := range names {
+		tab.Headers = append(tab.Headers, Header{Col: i + 1, Contains: name})
+	}
+	var tex strings.Builder
+	tex.WriteString(`\begin{table}\label{tab:aro-bench}\begin{tabular}{lrrrrrrr}
+\toprule Instance & T & Gamma & Static RO & ADR & K-Adapt & C\&CG & OU-ARO \\
+\midrule`)
+	for i, gamma := range []float64{1, 1.5, 1.5, 2, 1.5, 2} {
+		key := fmt.Sprintf("I%d", i+1)
+		fmt.Fprintf(&tex, "\n%s", key)
+		for j, v := range []float64{float64(2 + i/2), gamma, 110, 92, 97, 90, 91} {
+			fmt.Fprintf(&tex, " & %.4f", v)
+			tab.Cells = append(tab.Cells, Cell{key, j + 2, fmt.Sprintf("%.4f", v), Rule{Mode: "abs", Abs: "0.0005"}})
+		}
+		tex.WriteString(` \\`)
+	}
+	tex.WriteString(`\bottomrule\end{tabular}\end{table}`)
+	return tex.String(), Metrics{Version: "ar.metrics.v1", Producer: "aro-bench", Digest: strings.Repeat("a", 64), Tables: []Table{tab}, Scalars: []Scalar{}}
+}
+
+func TestAroBenchClosedTeX(t *testing.T) {
+	tex, m := aroTableFixture()
+	if err := Check(tex, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := Check(strings.Replace(tex, "110.0000", "110.0005", 1), m); err != nil {
+		t.Fatal(err)
+	}
+	for name, bad := range map[string]string{
+		"extra row":      strings.Replace(tex, `\bottomrule`, `I7 & 4 & 2 & 1 & 2 & 3 & 4 & 5 \\ \bottomrule`, 1),
+		"extra column":   strings.ReplaceAll(strings.Replace(tex, "lrrrrrrr", "lrrrrrrrr", 1), ` \\`, ` & 8 \\`),
+		"missing policy": strings.Replace(tex, " & 97.0000", "", 1),
+		"swapped":        strings.Replace(tex, "Static RO & ADR", "ADR & Static RO", 1),
+		"renamed":        strings.Replace(tex, "K-Adapt", "K-Adapt 2", 1),
+		"raw ampersand":  strings.Replace(tex, `C\&CG`, `C&CG`, 1),
+		"duplicate":      strings.Replace(tex, "I6", "I5", 1),
+		"wrong value":    strings.Replace(tex, "110.0000", "110.0006", 1),
+		"extra tag":      tex + "\n% @metric:invented\n42",
+		"extra table":    tex + `\begin{table}\label{tab:extra}\begin{tabular}{r}1\\\end{tabular}\end{table}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if bad == tex || Check(bad, m) == nil {
+				t.Fatal("accepted uncovered table data")
+			}
+		})
+	}
+}
+
+func TestAroBenchClosedMetrics(t *testing.T) {
+	for name, mutate := range map[string]func(*Table){
+		"renamed":        func(tab *Table) { tab.Headers[3].Contains = "Static" },
+		"swapped":        func(tab *Table) { tab.Headers[3], tab.Headers[4] = tab.Headers[4], tab.Headers[3] },
+		"missing header": func(tab *Table) { tab.Headers = tab.Headers[:7] },
+		"missing policy": func(tab *Table) { tab.Cells = tab.Cells[:41] },
+		"duplicate":      func(tab *Table) { tab.Cells[1] = tab.Cells[0] },
+		"extra column":   func(tab *Table) { tab.Cells = append(tab.Cells, Cell{Row: "I6", Col: 9}) },
+		"skipped row":    func(tab *Table) { tab.Skip = []string{"I7"} },
+		"row alias":      func(tab *Table) { tab.Cells[0].Row = "I0" },
+		"wrong gamma":    func(tab *Table) { tab.Cells[1].Expected = "1.0001" },
+		"tolerance":      func(tab *Table) { tab.Cells[5].Abs = "100" },
+		"label":          func(tab *Table) { tab.Label = "tab:other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			tex, m := aroTableFixture()
+			mutate(&m.Tables[0])
+			if ValidateAroBenchMetrics(m) == nil || Check(tex, m) == nil {
+				t.Fatal("accepted altered ARO metrics")
+			}
+		})
+	}
+	tex, m := aroTableFixture()
+	m.Scalars = []Scalar{{Name: "invented", Type: "context_substring", Anchor: "Invented", Value: "42", Rule: Rule{Mode: "exact_int"}}}
+	if Check(tex+"\nInvented 42", m) == nil {
+		t.Fatal("accepted an invented scalar even though its prose matches")
+	}
+}
+
 func TestMakeIsolatedParent(t *testing.T) {
 	if os.Getenv("AR_TABLE_PARENT") != "" {
 		t.Fatal("recursive make regression")

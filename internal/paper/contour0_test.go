@@ -2,6 +2,7 @@ package paper
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -379,6 +380,113 @@ func TestN8bRespectBothRegisteredOracles(t *testing.T) {
 			r, err = RunMechanicalChecks(t.Context(), root, o)
 			if err != nil || !hasCode(r.Attempt.Findings, C0TableCheckFail) {
 				t.Fatal(r.Attempt, err)
+			}
+		})
+	}
+}
+
+func TestAroBenchScriptSHA256MatchesRepo(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join("../..", AroBenchScript))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sumBytes(script); got != AroBenchScriptSHA256 || !IsAuthorizedAroBenchSHA256(got) || IsAuthorizedAroBenchSHA256(sumBytes(nil)) {
+		t.Fatalf("ARO release pin %q does not authenticate %q", AroBenchScriptSHA256, got)
+	}
+}
+
+func TestAroBenchRejectBeforeExecution(t *testing.T) {
+	original, err := os.ReadFile(filepath.Join("../..", AroBenchScript))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, defect := range []string{"modified", "symlink", "producer", "path", "label", "script hash", "stage3 alias", "site symlink"} {
+		t.Run(defect, func(t *testing.T) {
+			repo, site := t.TempDir(), t.TempDir()
+			name := filepath.Join(repo, AroBenchScript)
+			if err := os.Mkdir(filepath.Dir(name), 0700); err != nil {
+				t.Fatal(err)
+			}
+			c := TableCheckV2{Authority: AroBenchOracle, Producer: "aro-bench", Label: "tab:aro-bench", ProducerScript: AroBenchScript}
+			script := original
+			switch defect {
+			case "modified":
+				script = append(bytes.Clone(original), '\n')
+			case "symlink":
+				target, err := filepath.Abs(filepath.Join("../..", AroBenchScript))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, name); err != nil {
+					t.Fatal(err)
+				}
+			case "producer":
+				c.Producer = "grid"
+			case "path":
+				c.ProducerScript = admission.ScriptPath
+			case "label":
+				c.Label = "tab:other"
+			case "script hash":
+				c.ScriptSHA256 = sumBytes(nil)
+			case "stage3 alias":
+				c.Authority, c.ProducerScript = Stage3FalsifyOracle, admission.ScriptPath
+			case "site symlink":
+				link := filepath.Join(repo, "site-packages")
+				if err := os.Symlink(site, link); err != nil {
+					t.Fatal(err)
+				}
+				site = link
+			}
+			if defect != "symlink" {
+				if err := os.WriteFile(name, script, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			o := ToolOptions{RepoRoot: repo, VenvSitePackages: site, LookPath: func(string) (string, error) {
+				t.Fatal("reached tool preflight without authorization")
+				return "", nil
+			}}
+			r := MechanicalResult{build: BuildMetaV2{TableChecks: []TableCheckV2{c}}}
+			if _, err := r.computeMetrics(t.Context(), nil, MechanicalOptions{Tools: o}); err == nil || defect != "site symlink" && !errors.Is(err, errUnauthorized) {
+				t.Fatalf("invalid oracle accepted or wrong rejection: %v", err)
+			}
+		})
+	}
+}
+
+func TestAroBenchDualReplayFailures(t *testing.T) {
+	for _, defect := range []string{"missing dependency", "optimized exit", "malformed"} {
+		t.Run(defect, func(t *testing.T) {
+			o := ToolOptions{VenvSitePackages: t.TempDir(), LookPath: func(s string) (string, error) { return s, nil }}
+			var dirs []string
+			o.Run = func(_ context.Context, dir string, argv []string) (ToolOutput, error) {
+				if slices.Contains(dirs, dir) {
+					t.Fatal("reused Python workspace")
+				}
+				dirs = append(dirs, dir)
+				cmd := []string{"python3", "-B"}
+				if len(dirs) == 2 {
+					cmd = append(cmd, "-O")
+				}
+				cmd = append(cmd, AroBenchScript, "--emit-table-metrics", "table_metrics.json")
+				if !slices.Equal(argv[slices.Index(argv, "--")+1:], cmd) {
+					t.Fatal(argv)
+				}
+				script, err := os.ReadFile(filepath.Join(dir, AroBenchScript))
+				if err != nil || sumBytes(script) != AroBenchScriptSHA256 {
+					t.Fatal("wrong script snapshot")
+				}
+				if defect == "missing dependency" || defect == "optimized exit" && len(dirs) == 2 {
+					return ToolOutput{ExitCode: 2, Stderr: []byte("No module named scipy")}, nil
+				}
+				return ToolOutput{}, os.WriteFile(filepath.Join(dir, "table_metrics.json"), []byte("not JSON"), 0600)
+			}
+			want := 2
+			if defect == "missing dependency" {
+				want = 1
+			}
+			if m, err := RunAroBench(t.Context(), o); m != nil || !errors.Is(err, errTableMismatch) || len(dirs) != want {
+				t.Fatalf("replay: %v, %v, %d calls", m, err, len(dirs))
 			}
 		})
 	}

@@ -783,6 +783,13 @@ func (r *run) stage3Oracle(hash string) bool {
 	return err == nil && ed25519.Verify(r.evidencePolicy().SweepPub, append([]byte("autoresearcher/v6/falsify/v1\x00"), b...), sig)
 }
 
+var aroProblemToken = regexp.MustCompile(`(?i)(?:^|[^a-z])aro(?:[0-9]+)?(?:$|[^a-z])`)
+
+func isAroBenchProblem(p admission.Problem) bool {
+	return p.DomainProfile == "optimization" &&
+		(aroProblemToken.MatchString(p.RunID) || aroProblemToken.MatchString(p.ProblemID))
+}
+
 func (r *run) checkOracles(s *sealedPaper, prefix string, tables map[string]bool) error {
 	m := s.meta
 	raw, err := s.pinned(r.root, prefix, "table_metrics.json", m.TableMetricsSHA256, maxSource)
@@ -815,7 +822,7 @@ func (r *run) checkOracles(s *sealedPaper, prefix string, tables map[string]bool
 		if c.Authority != first.Authority || c.Producer != first.Producer || c.ProducerScript != first.ProducerScript || c.ScriptSHA256 != first.ScriptSHA256 {
 			return errors.New("C0_TABLE_UNAUTHORIZED_PRODUCER: mixed metrics authorities")
 		}
-		if c.Authority == paper.Stage3FalsifyOracle && a.OptimizedMetricsSHA256 != m.TableMetricsSHA256 {
+		if (c.Authority == paper.Stage3FalsifyOracle || c.Authority == paper.AroBenchOracle) && a.OptimizedMetricsSHA256 != m.TableMetricsSHA256 {
 			return errors.New("C0_TABLE_CHECK_FAIL: optimized oracle replay mismatch")
 		}
 		if a.Authority != c.Authority || a.Producer != c.Producer || a.Label != c.Label ||
@@ -834,8 +841,18 @@ func (r *run) authorizeOracle(c paper.TableCheckV2, metrics tablecheck.Metrics) 
 		if builtin && c.ProducerScript == "" && c.ScriptSHA256 == "" {
 			return nil
 		}
+	case paper.AroBenchOracle:
+		// Archive replay needs only the admitted identity, signed evidence and
+		// release pin, never a checkout, virtual environment or Python process.
+		if isAroBenchProblem(r.problem) && c.Label == tablecheck.AroBenchLabel &&
+			c.Producer == tablecheck.AroBenchProducer && c.ProducerScript == paper.AroBenchScript &&
+			shaPattern.MatchString(c.ScriptSHA256) && paper.IsAuthorizedAroBenchSHA256(c.ScriptSHA256) &&
+			metrics.Producer == tablecheck.AroBenchProducer && metrics.Digest == c.ScriptSHA256 {
+			return nil
+		}
 	case paper.Stage3FalsifyOracle:
-		if !builtin && c.ProducerScript == admission.ScriptPath && r.stage3Oracle(c.ScriptSHA256) {
+		if !builtin && c.Producer != tablecheck.AroBenchProducer && c.Label != tablecheck.AroBenchLabel &&
+			c.ProducerScript == admission.ScriptPath && r.stage3Oracle(c.ScriptSHA256) {
 			if metrics.Digest != c.ScriptSHA256 {
 				return errors.New("C0_TABLE_CHECK_FAIL: Stage 3 metrics identity mismatch")
 			}

@@ -22,6 +22,7 @@ import (
 	"autoresearcher/internal/admission"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/tablecheck"
+	"autoresearcher/internal/v6/tracks"
 )
 
 const (
@@ -436,24 +437,82 @@ func (r *MechanicalResult) authorizedScript(root *os.Root, pub ed25519.PublicKey
 	return script, nil
 }
 
+func readAroScript(repo string) ([]byte, error) {
+	dir, err := pinToolDir(filepath.Join(repo, filepath.Dir(AroBenchScript)))
+	if err != nil {
+		return nil, errUnauthorized
+	}
+	defer dir.Close()
+	root, err := os.OpenRoot(fmt.Sprintf("/proc/self/fd/%d", dir.Fd()))
+	if err != nil {
+		return nil, errUnauthorized
+	}
+	defer root.Close()
+	// readProofFile checks O_NOFOLLOW, regular-file identity and bounded size.
+	script, err := readProofFile(root, filepath.Base(AroBenchScript), 4<<20)
+	if err != nil || !IsAuthorizedAroBenchSHA256(sumBytes(script)) {
+		return nil, errUnauthorized
+	}
+	return script, nil
+}
+
+// RunAroBench is shared by drafting and Contour 0. Only the former caches its
+// result; sealing always requires a fresh pair of byte-identical executions.
+func RunAroBench(ctx context.Context, o ToolOptions) (*tablecheck.Metrics, error) {
+	repo := o.RepoRoot
+	if repo == "" {
+		var err error
+		repo, err = tracks.FindRepoRoot("")
+		if err != nil {
+			return nil, errUnauthorized
+		}
+	}
+	script, err := readAroScript(repo)
+	if err != nil {
+		return nil, err
+	}
+	o.aroSite, err = o.pinSitePackages(repo)
+	if err != nil {
+		return nil, fmt.Errorf("ARO site-packages: %w", err)
+	}
+	defer o.aroSite.Close()
+	raw, err := o.dualReplay(ctx, script)
+	if err != nil {
+		return nil, err
+	}
+	m, err := tablecheck.Decode(raw)
+	if err != nil || !IsAuthorizedAroBenchSHA256(m.Digest) || tablecheck.ValidateAroBenchMetrics(m) != nil {
+		return nil, errTableMismatch
+	}
+	canonical, err := novelty.Canonical(m)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return nil, errTableMismatch
+	}
+	return &m, nil
+}
+
 func replayPython(ctx context.Context, o ToolOptions, script []byte, optimized bool) ([]byte, error) {
 	dir, err := os.MkdirTemp("", "ar-c0-oracle-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	if err := os.Mkdir(filepath.Join(dir, "03_falsify"), 0700); err != nil {
+	name := admission.ScriptPath
+	if o.aroSite != nil {
+		name = AroBenchScript
+	}
+	if err := os.Mkdir(filepath.Join(dir, filepath.Dir(name)), 0700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(dir, admission.ScriptPath), script, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, name), script, 0600); err != nil {
 		return nil, err
 	}
 	argv := []string{"python3", "-B"}
 	if optimized {
 		argv = append(argv, "-O")
 	}
-	argv = append(argv, admission.ScriptPath, "--emit-table-metrics", "table_metrics.json")
-	out, err := o.isolated(ctx, dir, []string{admission.ScriptPath}, argv...)
+	argv = append(argv, name, "--emit-table-metrics", "table_metrics.json")
+	out, err := o.isolated(ctx, dir, []string{name}, argv...)
 	if err != nil {
 		return nil, err
 	}
@@ -472,7 +531,11 @@ func validateAuthority(c TableCheckV2) bool {
 	case BuiltinGo:
 		return tablecheck.IsBuiltinProducer(c.Producer) && c.ProducerScript == "" && c.ScriptSHA256 == ""
 	case Stage3FalsifyOracle:
-		return validLabel(c.Producer) && !tablecheck.IsBuiltinProducer(c.Producer) && c.ProducerScript == admission.ScriptPath
+		return validLabel(c.Producer) && !tablecheck.IsBuiltinProducer(c.Producer) && c.ProducerScript == admission.ScriptPath &&
+			c.Producer != tablecheck.AroBenchProducer && c.Label != tablecheck.AroBenchLabel
+	case AroBenchOracle:
+		return c.Label == tablecheck.AroBenchLabel && c.Producer == tablecheck.AroBenchProducer && c.ProducerScript == AroBenchScript &&
+			(c.ScriptSHA256 == "" || IsAuthorizedAroBenchSHA256(c.ScriptSHA256))
 	}
 	return false
 }
@@ -497,6 +560,17 @@ func (r *MechanicalResult) computeMetrics(ctx context.Context, root *os.Root, o 
 		}
 		return novelty.Canonical(m)
 	}
+	if first.Authority == AroBenchOracle {
+		if len(checks) != 1 {
+			return nil, errUnauthorized
+		}
+		m, err := RunAroBench(ctx, o.Tools)
+		if err != nil {
+			return nil, err
+		}
+		checks[0].ScriptSHA256 = AroBenchScriptSHA256
+		return novelty.Canonical(m)
+	}
 	script, err := r.authorizedScript(root, o.SweepPub)
 	if err != nil {
 		return nil, err
@@ -508,14 +582,18 @@ func (r *MechanicalResult) computeMetrics(ctx context.Context, root *os.Root, o 
 		}
 		checks[i].ScriptSHA256 = sha
 	}
-	if err := o.Tools.preflight("bwrap", "python3"); err != nil {
+	return o.Tools.dualReplay(ctx, script)
+}
+
+func (o ToolOptions) dualReplay(ctx context.Context, script []byte) ([]byte, error) {
+	if err := o.preflight("bwrap", "python3"); err != nil {
 		return nil, err
 	}
-	normal, err := replayPython(ctx, o.Tools, script, false)
+	normal, err := replayPython(ctx, o, script, false)
 	if err != nil {
 		return nil, err
 	}
-	optimized, err := replayPython(ctx, o.Tools, script, true)
+	optimized, err := replayPython(ctx, o, script, true)
 	if err != nil {
 		return nil, err
 	}
@@ -545,7 +623,8 @@ func (r *MechanicalResult) tables(ctx context.Context, root *os.Root, o Mechanic
 	sha := sumBytes(raw)
 	if len(checks) > 0 {
 		m, err := tablecheck.Decode(raw)
-		if err != nil || m.Producer != checks[0].Producer || len(m.Tables) != len(labels) || checks[0].Authority == Stage3FalsifyOracle && m.Digest != checks[0].ScriptSHA256 {
+		python := checks[0].Authority == Stage3FalsifyOracle || checks[0].Authority == AroBenchOracle
+		if err != nil || m.Producer != checks[0].Producer || len(m.Tables) != len(labels) || python && m.Digest != checks[0].ScriptSHA256 {
 			return errTableMismatch
 		}
 		byLabel := map[string]bool{}
@@ -564,7 +643,7 @@ func (r *MechanicalResult) tables(ctx context.Context, root *os.Root, o Mechanic
 			delete(byLabel, c.Label)
 			checks[i].MetricsSHA256, checks[i].MetricsPath = sha, metricsFile
 			replay := TableReplayRecord{Authority: c.Authority, Producer: c.Producer, Label: c.Label, ScriptSHA256: c.ScriptSHA256, MetricsSHA256: sha}
-			if c.Authority == Stage3FalsifyOracle {
+			if python {
 				replay.OptimizedMetricsSHA256 = sha
 			}
 			r.replays = append(r.replays, replay)
