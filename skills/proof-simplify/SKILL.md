@@ -70,7 +70,10 @@ cosmetic edits:
   referenced by its active context, and the type header (never the proof body) of any
   `private theorem`/`private lemma` referenced by that effective public interface, and rejects any
   drift. Escaped Lean identifiers are compared by canonical components (`«pair».fst` references
-  `pair`, while `«a.b».c` does not reference `a`). A theorem/lemma type header is closed-world: when
+  `pair`, while `«a.b».c` does not reference `a`), and a leading `_root_` qualification is ignored
+  (`_root_.Solution.Input` references `Solution.Input`). Identifiers inside Lean interpolated strings
+  (`s!"{tag}"`, `m!"..."`, `f!"..."`) are part of the dependency closure; ordinary string literals
+  are not treated as code. A theorem/lemma type header is closed-world: when
   no top-level `:=` exists or any unparenthesized binding, branch, lambda or tactic introducer
   (`let`, `letI`, `have`, `suffices`, `match`, `fun`, `λ`, `do`, `by`, `where`, `|`) appears before
   the first top-level `:=`, the entire normalized declaration span is frozen. Parenthesized or
@@ -85,8 +88,10 @@ cosmetic edits:
   ordered set, so pruning a duplicate persistent `open` in the same scope is allowed; removing a
   unique `open`, reordering distinct opens or moving a declaration across an `open` boundary is
   rejected. A top-level directive ending in `in` is command-local: it applies only to the immediate
-  next declaration or command, is never pushed into the persistent stack or deduplicated, and
-  shifting it onto another declaration is rejected.
+  next declaration or command, is never pushed into the persistent stack, is consumed by that
+  command (including an intervening non-`in` context command such as `open Nat`), and shifting it
+  onto another declaration is rejected. An `open` governed by a pending command-local directive is
+  never deduplicated against an earlier `open` in the same scope.
 
 ## Unconditional anti-golf rules (both roles, every file)
 

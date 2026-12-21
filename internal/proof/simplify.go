@@ -896,7 +896,7 @@ func (s *simplifier) publishGeneration() error {
 // Preserve historical nodes and their identities, not stale locations in
 // rewritten files. Removed helpers become unmaterialized superseded nodes.
 func (s *simplifier) refreshGraph(graph *ProofGraph) error {
-	decls, err := paper.SolutionDeclarations(s.best.files)
+	decls, err := solutionDeclarations(s.best.files)
 	if err != nil {
 		return err
 	}
@@ -904,7 +904,7 @@ func (s *simplifier) refreshGraph(graph *ProofGraph) error {
 	for _, f := range s.audit.SolutionFiles {
 		original[f.Path] = s.baseline[f.Path]
 	}
-	old, err := paper.SolutionDeclarations(original)
+	old, err := solutionDeclarations(original)
 	if err != nil {
 		return err
 	}
@@ -1029,8 +1029,53 @@ func (f *sourceFile) span(start, end int) (string, error) {
 	return f.stripped[lo:hi], nil
 }
 
-func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord, error) {
+// solutionDeclarations obtains declaration spans from paper.SolutionDeclarations.
+// The upstream parser does not accept Lean 4 command-local include/omit
+// directives, which are valid top-level context syntax consumed by this
+// package's own context walker. When parsing fails, blank only such directive
+// lines while preserving byte offsets and line numbers, then retry.
+func solutionDeclarations(files map[string][]byte) ([]paper.LeanDecl, error) {
 	decls, err := paper.SolutionDeclarations(files)
+	if err == nil {
+		return decls, nil
+	}
+	cleaned := make(map[string][]byte, len(files))
+	changed := false
+	for name, raw := range files {
+		next, didChange := blankCommandLocalIncludeOmit(raw)
+		if didChange {
+			changed = true
+		}
+		cleaned[name] = next
+	}
+	if !changed {
+		return nil, err
+	}
+	return paper.SolutionDeclarations(cleaned)
+}
+
+func blankCommandLocalIncludeOmit(raw []byte) ([]byte, bool) {
+	stripped := stripLeanComments(string(raw))
+	out := bytes.Clone(raw)
+	changed, offset := false, 0
+	for _, line := range strings.SplitAfter(stripped, "\n") {
+		content := strings.TrimSuffix(line, "\n")
+		fields := strings.Fields(strings.TrimLeft(content, " \t\r"))
+		if len(fields) > 0 && (fields[0] == "include" || fields[0] == "omit") {
+			for k := offset; k < offset+len(line); k++ {
+				if out[k] != '\n' {
+					out[k] = ' '
+				}
+			}
+			changed = true
+		}
+		offset += len(line)
+	}
+	return out, changed
+}
+
+func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord, error) {
+	decls, err := solutionDeclarations(files)
 	if err != nil {
 		return nil, err
 	}
@@ -1184,12 +1229,15 @@ func splitLeanName(name string) []string {
 
 func canonicalIdentComponents(ident string) []string {
 	parts := splitLeanName(ident)
-	components := make([]string, len(parts))
-	for i, part := range parts {
+	components := make([]string, 0, len(parts))
+	for _, part := range parts {
 		if strings.HasPrefix(part, "«") && strings.HasSuffix(part, "»") && len(part) >= len("«»") {
 			part = part[len("«") : len(part)-len("»")]
 		}
-		components[i] = part
+		components = append(components, part)
+	}
+	for len(components) > 0 && components[0] == "_root_" {
+		components = components[1:]
 	}
 	return components
 }
@@ -1227,12 +1275,180 @@ func tokenReferencesName(tokens map[string]bool, name string) bool {
 
 func identifierSet(text string) map[string]bool {
 	set := make(map[string]bool)
+	skipUntil := 0
 	for _, token := range scanLeanTokens(text) {
+		if token.start < skipUntil {
+			continue
+		}
 		if token.kind == leanTokenIdent {
 			set[token.text] = true
 		}
+		if token.kind == leanTokenLiteral && token.start > 0 && text[token.start-1] == '!' && token.start < len(text) && text[token.start] == '"' {
+			skipUntil = collectInterpolatedIdentifiers(text, token.start, set)
+		}
 	}
 	return set
+}
+
+// collectInterpolatedIdentifiers scans a Lean interpolated string starting at
+// its opening quote and unions identifiers from every { ... } expression.
+// Ordinary string literals are never treated as code.
+func collectInterpolatedIdentifiers(src string, quote int, set map[string]bool) int {
+	for i := quote + 1; i < len(src); {
+		switch src[i] {
+		case '\\':
+			i = skipLeanEscape(src, i)
+		case '"':
+			return i + 1
+		case '{':
+			expr, next, ok := scanLeanInterpolationExpr(src, i+1)
+			if !ok {
+				i++
+				continue
+			}
+			for id := range identifierSet(expr) {
+				set[id] = true
+			}
+			i = next
+		default:
+			_, w := utf8.DecodeRuneInString(src[i:])
+			if w <= 0 {
+				w = 1
+			}
+			i += w
+		}
+	}
+	return len(src)
+}
+
+func skipLeanEscape(src string, i int) int {
+	if i+1 >= len(src) {
+		return len(src)
+	}
+	_, w := utf8.DecodeRuneInString(src[i+1:])
+	if w <= 0 {
+		w = 1
+	}
+	return i + 1 + w
+}
+
+func skipNestedInterpolatedString(src string, quote int) int {
+	for i := quote + 1; i < len(src); {
+		switch src[i] {
+		case '\\':
+			i = skipLeanEscape(src, i)
+		case '"':
+			return i + 1
+		case '{':
+			_, next, ok := scanLeanInterpolationExpr(src, i+1)
+			if !ok {
+				i++
+				continue
+			}
+			i = next
+		default:
+			_, w := utf8.DecodeRuneInString(src[i:])
+			if w <= 0 {
+				w = 1
+			}
+			i += w
+		}
+	}
+	return len(src)
+}
+
+func skipLeanStringLiteral(src string, i int) int {
+	if i > 0 && src[i-1] == '!' {
+		return skipNestedInterpolatedString(src, i)
+	}
+	return leanQuotedEnd(src, i, '"')
+}
+
+func scanLeanInterpolationExpr(src string, start int) (string, int, bool) {
+	depth := 1
+	for i := start; i < len(src); {
+		if i+1 < len(src) && src[i] == '-' && src[i+1] == '-' {
+			i += 2
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
+			i += 2
+			for d := 1; i < len(src) && d > 0; {
+				if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
+					i += 2
+					d++
+				} else if i+1 < len(src) && src[i] == '-' && src[i+1] == '/' {
+					i += 2
+					d--
+				} else {
+					_, w := utf8.DecodeRuneInString(src[i:])
+					if w <= 0 {
+						w = 1
+					}
+					i += w
+				}
+			}
+			continue
+		}
+		if src[i] == 'r' && (i == 0 || !leanIdentRuneBefore(src, i)) {
+			if end := leanRawStringEnd(src, i); end > i {
+				i = end
+				continue
+			}
+		}
+		if src[i] == '"' {
+			i = skipLeanStringLiteral(src, i)
+			continue
+		}
+		if src[i] == '\'' {
+			if end := leanCharEnd(src, i); end > i {
+				i = end
+				continue
+			}
+		}
+		if src[i] == '«' {
+			_, w := utf8.DecodeRuneInString(src[i:])
+			if w <= 0 {
+				w = 1
+			}
+			i += w
+			for i < len(src) {
+				if src[i] == '\n' {
+					break
+				}
+				rr, ww := utf8.DecodeRuneInString(src[i:])
+				if ww <= 0 {
+					ww = 1
+				}
+				i += ww
+				if rr == '»' {
+					break
+				}
+			}
+			continue
+		}
+		switch src[i] {
+		case '{':
+			depth++
+			i++
+		case '}':
+			depth--
+			if depth == 0 {
+				return src[start:i], i + 1, true
+			}
+			i++
+		default:
+			_, w := utf8.DecodeRuneInString(src[i:])
+			if w <= 0 {
+				w = 1
+			}
+			i += w
+		}
+	}
+	return "", len(src), false
 }
 
 // canonicalFingerprint rejects an unexpectedly empty normalized declaration
@@ -1946,7 +2162,7 @@ func scanContextCommands(sf *sourceFile, decls []paper.LeanDecl) ([]contextComma
 	return commands, nil
 }
 
-func applyContextCommand(stack []activeContextScope, cmd contextCommand) []activeContextScope {
+func applyContextCommand(stack []activeContextScope, cmd contextCommand, governed bool) []activeContextScope {
 	if cmd.localIn {
 		return stack
 	}
@@ -1963,10 +2179,11 @@ func applyContextCommand(stack []activeContextScope, cmd contextCommand) []activ
 		if cur.opens == nil {
 			cur.opens = make(map[string]bool)
 		}
-		if !cur.opens[cmd.text] {
-			cur.opens[cmd.text] = true
-			cur.seq = append(cur.seq, cmd.text)
+		if !governed && cur.opens[cmd.text] {
+			return stack
 		}
+		cur.opens[cmd.text] = true
+		cur.seq = append(cur.seq, cmd.text)
 		return stack
 	default:
 		cur := &stack[len(stack)-1]
@@ -2065,7 +2282,11 @@ func declarationActiveContextSnapshots(files map[string][]byte, decls []paper.Le
 				case cmd.localIn:
 					pendingLocalIn = append(pendingLocalIn, cmd.text)
 				case cmd.isContext:
-					stack = applyContextCommand(stack, cmd)
+					governed := len(pendingLocalIn) > 0
+					stack = applyContextCommand(stack, cmd, governed)
+					if governed {
+						pendingLocalIn = nil
+					}
 				default:
 					pendingLocalIn = nil
 				}
@@ -2098,10 +2319,12 @@ func declarationActiveContexts(files map[string][]byte, decls []paper.LeanDecl, 
 
 // contextDirectives extracts the ordered normalized sequence of top-level
 // context-affecting directives outside declaration bodies for each file that
-// declares at least one non-private declaration. Repeated open directives in
-// the same active scope collapse to their first occurrence.
+// declares at least one non-private declaration. Genuinely free-standing
+// repeated open directives in the same active scope collapse to their first
+// occurrence; an open governed by a preceding command-local ... in directive
+// is never deduplicated and the directive is consumed by that command.
 func contextDirectives(files map[string][]byte) (map[string][]string, error) {
-	decls, err := paper.SolutionDeclarations(files)
+	decls, err := solutionDeclarations(files)
 	if err != nil {
 		return nil, err
 	}
@@ -2123,30 +2346,52 @@ func contextDirectives(files map[string][]byte) (map[string][]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		commands, err := scanContextCommands(sf, byFile[name])
+		commands, err := scanTopLevelCommands(sf, byFile[name])
 		if err != nil {
 			return nil, err
 		}
+		fileDecls := slices.Clone(byFile[name])
+		slices.SortFunc(fileDecls, func(a, b paper.LeanDecl) int {
+			switch {
+			case a.LineStart < b.LineStart:
+				return -1
+			case a.LineStart > b.LineStart:
+				return 1
+			}
+			return 0
+		})
 		stack := []activeContextScope{{}}
-		var sequence []string
+		var sequence, pendingLocalIn []string
+		declIndex := 0
 		for _, cmd := range commands {
-			if cmd.localIn {
-				sequence = append(sequence, cmd.text)
+			for declIndex < len(fileDecls) && fileDecls[declIndex].LineStart < cmd.line {
+				pendingLocalIn = nil
+				declIndex++
+			}
+			if !cmd.isContext {
+				pendingLocalIn = nil
 				continue
 			}
+			if cmd.localIn {
+				sequence = append(sequence, cmd.text)
+				pendingLocalIn = append(pendingLocalIn, cmd.text)
+				continue
+			}
+			governed := len(pendingLocalIn) > 0
+			pendingLocalIn = nil
 			if cmd.keyword == "open" {
 				cur := &stack[len(stack)-1]
 				if cur.opens == nil {
 					cur.opens = make(map[string]bool)
 				}
-				if cur.opens[cmd.text] {
+				if !governed && cur.opens[cmd.text] {
 					continue
 				}
 				cur.opens[cmd.text] = true
 				sequence = append(sequence, cmd.text)
 				continue
 			}
-			stack = applyContextCommand(stack, cmd)
+			stack = applyContextCommand(stack, cmd, governed)
 			sequence = append(sequence, cmd.text)
 		}
 		if len(sequence) > 0 {
@@ -2159,7 +2404,7 @@ func contextDirectives(files map[string][]byte) (map[string][]string, error) {
 // Public declarations must remain reachable, not just survive as unused
 // declarations beside an inlined target. Follow private bridges as well.
 func publicSurface(files map[string][]byte, target string) (map[string]string, error) {
-	decls, err := paper.SolutionDeclarations(files)
+	decls, err := solutionDeclarations(files)
 	if err != nil {
 		return nil, err
 	}
