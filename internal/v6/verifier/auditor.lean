@@ -1,5 +1,7 @@
 import Lean.Environment
 import Lean.Util.Path
+import Lean.Util.InstantiateLevelParams
+import Lean.Util.ReplaceExpr
 import Lean.Compiler.ExternAttr
 import Lean.Compiler.ImplementedByAttr
 
@@ -213,6 +215,34 @@ def matchesSuffix (n : Name) (suffix : String) : Bool :=
   let s := n.toString
   s == suffix || s.endsWith ("." ++ suffix)
 
+/-- Check whole name components, including any nested auxiliary proofs. -/
+private def isOwnedAuxProof (owner : Name) : Name → Bool
+  | .str parent part =>
+    match part.dropPrefix? "_proof_" with
+    | some digits => !digits.isEmpty && digits.all Char.isDigit &&
+        (parent == owner || isOwnedAuxProof owner parent)
+    | none => false
+  | _ => false
+
+/-- Lean hoists proofs such as `Nat.AtLeastTwo 2` under the enclosing declaration.
+    Expand one layer per pass, never unfolding ordinary constants or imports. -/
+private def inlineLocalAuxProofs (owner : Name) (findLocal : Name → Option ConstantInfo)
+    (e : Expr) : Option Expr :=
+  go 16 e
+where
+  auxProof? (n : Name) : Option TheoremVal := do
+    guard (isOwnedAuxProof owner n)
+    let some (.thmInfo t) := findLocal n | none
+    return t
+  go (fuel : Nat) (expr : Expr) : Option Expr := do
+    unless expr.getUsedConstants.any (fun n => (auxProof? n).isSome) do return expr
+    let fuel + 1 := fuel | none
+    let expanded := expr.replace fun sub => do
+      let .const n ls := sub | none
+      let t ← auxProof? n
+      return t.value.instantiateLevelParams t.levelParams ls
+    go fuel expanded
+
 /-- The controller compiles the stub separately, without Solution on LEAN_PATH.
     Read its isolated data directly, never resolving the obligation in the candidate's
     environment. The compiler input embeds the exact source to prevent stale pairings. -/
@@ -223,7 +253,8 @@ def helperGoal (file : System.FilePath) : IO (Option GoalInfo) := do
   unless marker.value == mkStrLit src do return none
   let some (.defnInfo d) := data.constants.find? (·.name == `V6Expected) | return none
   unless returnsProp d.type do return none
-  let unfolded := buildUnfoldedDefGoal d.type d.value
+  let some unfolded := inlineLocalAuxProofs d.name (fun n => data.constants.find? (·.name == n))
+      (buildUnfoldedDefGoal d.type d.value) | return none
   -- A stub-local constant could have the same name but a different meaning
   -- in Solution. Only constants from shared imports may occur in the type.
   for n in unfolded.getUsedConstants do
@@ -364,8 +395,14 @@ def runAudit (cli : CliArgs) : IO UInt32 := do
     return ← reject "STATEMENT_DRIFT" s!"declaration_not_theorem:{proofName}"
 
   -- 3. Exact SafeVerify / Comparator theorem signature check (including parameterized def goals).
+  let mut proofType := proofInfo.type
+  if cli.helperMode then
+    let findLocal := fun n => if env.getModuleIdxFor? n == some proofModIdx then env.find? n else none
+    let some expanded := inlineLocalAuxProofs proofName findLocal proofType |
+      return ← reject "STATEMENT_DRIFT" s!"type_or_level_mismatch:{proofName}"
+    proofType := expanded
   let typeMatches :=
-    exprAlphaEq proofInfo.type goal.unfolded ||
+    exprAlphaEq proofType goal.unfolded ||
     (match goal.applied? with
      | some appGoal => exprAlphaEq proofInfo.type appGoal
      | none => false)

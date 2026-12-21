@@ -743,8 +743,52 @@ func socTerm(t *IRTerm) bool {
 // Bottom-up facts used only for domain routing, not proof or feasibility.
 type geometry struct{ linear, get, sum, mulVec bool }
 
-func inspectIR(t *IRTerm, depth int, bounded bool, tags, ops map[string]bool, indices map[string]string) geometry {
-	requireIR(depth < 64)
+// A left-associative chain can be much deeper than the parser call stack.
+// Carry scoped indices down the tree and merge geometry on the way back up.
+func inspectIR(ir *SubLemmaIR, tags, ops map[string]bool, indices map[string]string) {
+	type frame struct {
+		term    *IRTerm
+		indices map[string]string
+		bounded bool
+		next    int
+		facts   geometry
+	}
+	visited := 0
+	enter := func(t *IRTerm, scope map[string]string, bounded bool) frame {
+		visited++
+		requireIR(visited <= 2048)
+		ops[t.Op] = true
+		if t.Sort == "Real" || oneOf(t.Op, "sqrt", "pi_norm", "euclid_norm") {
+			delete(tags, "discrete")
+		}
+		return frame{term: t, indices: scopedIndices(t, scope), bounded: bounded,
+			facts: geometry{true, t.Op == "vec_get", t.Op == "fin_sum", t.Op == "mul_vec"}}
+	}
+	var stack []frame
+	for _, root := range append(slices.Clip(ir.Assumptions), ir.Conclusion) {
+		stack = append(stack, enter(root, indices, false))
+		for len(stack) > 0 {
+			f := &stack[len(stack)-1]
+			if f.next < len(f.term.Args) {
+				child := f.term.Args[f.next]
+				f.next++
+				stack = append(stack, enter(child, f.indices, f.bounded || f.term.Op == "fin_forall"))
+				continue
+			}
+			child := finishGeometry(f.term, f.facts, f.bounded, tags)
+			stack = stack[:len(stack)-1]
+			if len(stack) > 0 {
+				g := &stack[len(stack)-1].facts
+				g.linear = g.linear && child.linear
+				g.get = g.get || child.get
+				g.sum = g.sum || child.sum
+				g.mulVec = g.mulVec || child.mulVec
+			}
+		}
+	}
+}
+
+func scopedIndices(t *IRTerm, indices map[string]string) map[string]string {
 	// A comparison can precede the indexing that resolves either operand.
 	// Check it after inference, without treating equality as dimension evidence.
 	if oneOf(t.Op, "fin_forall", "fin_exists", "fin_sum") {
@@ -764,18 +808,10 @@ func inspectIR(t *IRTerm, depth int, bounded bool, tags, ops map[string]bool, in
 			requireIR(indices[b.Value] == dim)
 		}
 	}
-	ops[t.Op] = true
-	if t.Sort == "Real" || oneOf(t.Op, "sqrt", "pi_norm", "euclid_norm") {
-		delete(tags, "discrete")
-	}
-	g := geometry{true, t.Op == "vec_get", t.Op == "fin_sum", t.Op == "mul_vec"}
-	for _, a := range t.Args {
-		child := inspectIR(a, depth+1, bounded || t.Op == "fin_forall", tags, ops, indices)
-		g.linear = g.linear && child.linear
-		g.get = g.get || child.get
-		g.sum = g.sum || child.sum
-		g.mulVec = g.mulVec || child.mulVec
-	}
+	return indices
+}
+
+func finishGeometry(t *IRTerm, g geometry, bounded bool, tags map[string]bool) geometry {
 	if arithPrecedence[t.Op] == 50 {
 		if socTerm(t.Args[0]) || socTerm(t.Args[1]) {
 			tags["soc"] = true
@@ -809,10 +845,7 @@ func (p *arithParser) classify() {
 			indices[v.Name] = v.DimM
 		}
 	}
-	for _, a := range ir.Assumptions {
-		inspectIR(a, 0, false, tags, ops, indices)
-	}
-	inspectIR(ir.Conclusion, 0, false, tags, ops, indices)
+	inspectIR(ir, tags, ops, indices)
 	if !p.extended {
 		return
 	}

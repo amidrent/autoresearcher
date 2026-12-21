@@ -72,16 +72,20 @@ def _require(ok: bool) -> None:
         raise Unsupported("invalid type, dimension or scope")
 
 
-def _walk(t: Term, depth: int = 0):
-    _require(depth < 64)
-    yield t
-    for child in t.get("args", ()):
-        yield from _walk(child, depth + 1)
+def _walk(*roots: Term):
+    # Left-associative chains can be much deeper than the parser call stack.
+    stack = list(reversed(roots))
+    visited = 0
+    while stack:
+        term = stack.pop()
+        visited += 1
+        _require(visited <= 2048)
+        yield term
+        stack.extend(reversed(term.get("args", ())))
 
 
 def _terms(ir: Term):
-    for root in [*ir["assumptions"], ir["conclusion"]]:
-        yield from _walk(root)
+    return _walk(*ir["assumptions"], ir["conclusion"])
 
 
 def is_discrete(ir: Term) -> bool:
@@ -677,7 +681,7 @@ def translate_lean_statement(statement: str) -> SubLemmaIR:
         assumptions=parser.assumptions,
         conclusion=conclusion,
     )
-    terms = list(_terms(ir))  # Enforce AST depth on left-associative chains too.
+    terms = list(_terms(ir))  # One node budget across assumptions and conclusion.
     if parser.extended:
         _classify(ir, parser.types, terms)
     return ir

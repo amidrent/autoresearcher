@@ -19,6 +19,7 @@ func TestRefutationKernel(t *testing.T) {
 		pass             bool
 	}{
 		{"∀ n : ℕ, n = 0", "by intro h; exact (by decide : ¬ ((1 : Nat) = 0)) (h 1)", true},
+		{"∀ (x : ℝ), x = 1 / 2 → x ≥ 1", "by intro h; have bad := h (1 / 2) rfl; norm_num at bad", true},
 		{"∀ n : ℕ, n < 0 → n = 0", "by intro h; exact (by decide : ¬ ((1 : Nat) = 0)) (h 1 (by decide))", false},
 		{"True", "by sorry", false}, {"True", "by exact fake\naxiom fake : False", false},
 	} {
@@ -26,6 +27,9 @@ func TestRefutationKernel(t *testing.T) {
 		slug := "ar_refute_" + sha[:8]
 		decl := "Solution.Vault." + slug + ".refutation"
 		prefix := "import Mathlib.Data.Nat.Notation\n\n"
+		if strings.Contains(tc.statement, "ℝ") {
+			prefix = "import Mathlib.Basic.Real.Basic\nimport Mathlib.Tactic.NormNum\n\n"
+		}
 		ty := "¬ (" + tc.statement + ")"
 		o := RefutationOptions{Slug: slug, Decl: decl, StatementSHA256: sha, LeanRoot: os.Getenv("AR_V6_TEST_LEAN_ROOT"), Timeout: 30 * time.Second, MaxCPUSeconds: 30, MaxASBytes: 32 << 30, ExpectedType: []byte(prefix + "def V6Expected : Prop := " + ty + "\n"), Source: []byte(prefix + "theorem " + decl + " : " + ty + " := " + tc.proof + "\n")}
 		if tc.pass {
@@ -41,6 +45,26 @@ func TestRefutationKernel(t *testing.T) {
 		if (err == nil) != tc.pass || tc.pass && (!r.LeancheckerPass || !r.ComparatorPass || !r.SandboxEnforced || r.ExpectedTypeSHA256 != sha256Hex(o.ExpectedType) || r.ChallengeSHA256 != sha256Hex([]byte(RefutationChallenge))) {
 			t.Fatalf("%+v %v", r, err)
 		}
+	}
+}
+
+func TestHelperRejectsStubLocalDefinitions(t *testing.T) {
+	// Exercise the compiled auditor, not VerifyRefutation's single-declaration source filter.
+	const decl = "Solution.Vault.base.fact"
+	for _, name := range []string{"helperLocal", "V6Expected._proof_1"} {
+		t.Run(name, func(t *testing.T) {
+			h := HelperOptions{
+				Options:      Options{LeanRoot: os.Getenv("AR_V6_TEST_LEAN_ROOT"), Timeout: 30 * time.Second},
+				Slug:         "base",
+				Decl:         decl,
+				Source:       []byte("theorem " + decl + " : True := trivial\n"),
+				ExpectedType: []byte("def " + name + " : Prop := True\ndef V6Expected : Prop := " + name + "\n"),
+			}
+			r, err := verifyHelper(t.Context(), h, true)
+			if err == nil || r.FailureCode != "STATEMENT_DRIFT" || r.FailureDetail != "invalid_expected_obligation" {
+				t.Fatalf("expected stub-local rejection: %+v %v", r, err)
+			}
+		})
 	}
 }
 

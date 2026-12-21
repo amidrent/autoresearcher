@@ -285,6 +285,7 @@ func TestBranchRepairGate(t *testing.T) {
 			defer budget.Close()
 			o.Budget = budget
 			o.Screen.Falsifier.Runtime.RuntimeRoot = filepath.Dir(filepath.Dir(lean))
+			o.Screen.Falsifier.Authority = testAuthority(t)
 			challenge := []byte("import Mathlib.Data.Real.Basic\ndef target : Prop := True\n")
 			o.ChallengeSHA256 = digest(challenge)
 			writeTest(t, filepath.Join(o.Screen.RunRoot, "01_intake/Challenge.lean"), challenge)
@@ -300,6 +301,12 @@ func TestBranchRepairGate(t *testing.T) {
 				t.Fatal(res.Replacements, string(res.Source))
 			}
 			t.Log("partial progress", res.SorryBefore, res.SorryAfter, res.Replacements)
+			// With HOME isolated and ELAN_HOME unset, kernel replay needs the pinned
+			// binaries on PATH, not the Elan proxies in ~/.elan/bin.
+			lr, err := loadLeanRuntime(o.Screen.Falsifier.Runtime)
+			must(t, err)
+			defer lr.close()
+			t.Setenv("PATH", filepath.Join(lr.toolchain.path, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
 			writeTest(t, helper, []byte("import Challenge\ntheorem helper : False := by sorry\n"))
 			if _, err := RepairBranchFile(t.Context(), o); !errors.Is(err, ErrHelperFalsified) {
 				t.Fatal("edited helper reached APOLLO", err)
@@ -326,6 +333,7 @@ func TestDomainBPreflight(t *testing.T) {
 			defer b.Close()
 			opts.Budget = b
 			opts.Screen.Falsifier.Runtime.RuntimeRoot = filepath.Dir(filepath.Dir(lean))
+			opts.Screen.Falsifier.Authority = testAuthority(t)
 			challenge := "import Mathlib.Data.Real.Basic\ndef target : Prop := True\n"
 			opts.ChallengeSHA256 = digest([]byte(challenge))
 			writeTest(t, filepath.Join(opts.Screen.RunRoot, "01_intake/Challenge.lean"), []byte(challenge))

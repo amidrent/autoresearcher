@@ -65,6 +65,28 @@ func TestLeanToFalsifyIR(t *testing.T) {
 	}
 }
 
+func TestLongSumIRParity(t *testing.T) {
+	statement := "∀ (x y : ℤ), " + strings.Repeat("x * y + ", 96) + "x ≥ 0"
+	ir, err := TranslateSubLemma(checkSpec(statement))
+	must(t, err)
+	if got := ir.SHA256(); got != "6b813de0e753ad007f61f3413feac5b4df9a151bfcc7208ca348d8848ccbe291" {
+		t.Fatalf("long sum wire drift: %s", got)
+	}
+}
+
+func TestIRNodeBudget(t *testing.T) {
+	leaf := &IRTerm{Op: "True", Sort: "Prop"}
+	ir := SubLemmaIR{Conclusion: leaf, Assumptions: slices.Repeat([]*IRTerm{leaf}, 2047)}
+	inspectIR(&ir, map[string]bool{}, map[string]bool{}, nil)
+	ir.Assumptions = append(ir.Assumptions, leaf)
+	defer func() {
+		if r := recover(); r != ErrUnsupportedStatement {
+			t.Fatalf("expected node budget rejection, got %v", r)
+		}
+	}()
+	inspectIR(&ir, map[string]bool{}, map[string]bool{}, nil)
+}
+
 func TestWireGoldens(t *testing.T) {
 	rows := strings.Split(strings.TrimSpace(wireGoldens), "\n")
 	if len(rows) != 17 {

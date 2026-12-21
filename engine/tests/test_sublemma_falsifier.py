@@ -70,6 +70,24 @@ def test_z3_nonliteral_power_is_unknown():
             assert out["verdict"] == "inconclusive_unknown" and not out["witness_replayed"]
 
 
+def test_long_sum_ir_go_parity():
+    statement = "∀ (x y : ℤ), " + "x * y + " * 96 + "x ≥ 0"
+    ir = lean.translate_lean_statement(statement)
+    assert (
+        lean.canonical_hash(ir)
+        == "6b813de0e753ad007f61f3413feac5b4df9a151bfcc7208ca348d8848ccbe291"
+    )
+
+
+def test_ir_node_budget():
+    leaf = {"op": "True", "sort": "Prop"}
+    ir = {"assumptions": [leaf] * 2047, "conclusion": leaf}
+    assert len(list(lean._terms(ir))) == 2048
+    ir["assumptions"].append(leaf)
+    with pytest.raises(lean.Unsupported):
+        list(lean._terms(ir))
+
+
 def test_closed_typed_ir_go_parity():
     ir = lean.translate_lean_statement(TYPED)
     assert ir["schema_version"] == "ar.sublemma_ir.v1"
