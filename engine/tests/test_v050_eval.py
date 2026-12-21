@@ -402,19 +402,22 @@ class TestRelease(unittest.TestCase):
         return g
 
     @classmethod
-    def interrupted(cls, signal):
+    def interrupted(cls, signal, *, gpu='L4', cascade=None):
         run = 'recovered-' + signal.lower()
         session = 'ar-leaf-' + digest(run.encode())[:8] + '-session1'
         # The controller can be terminated during provisioning, before the
         # first intent. Such a session has a cost, not a verified leaf.
-        model = dict(model_id=TINY[0], model_revision_sha=TINY[1], gpu='L4', effective_dtype='uninitialized',
-                     calls=0, verified_leaves=0, verified_leaf_bindings=[], cumulative_cu_milli=50, cumulative_cu=0.05)
+        (repo, revision), rate, charge = (TINY, 3000, 50) if gpu == 'L4' else (LARGE, 15000, 250)
+        model = dict(model_id=repo, model_revision_sha=revision, gpu=gpu, effective_dtype='uninitialized',
+                     calls=0, verified_leaves=0, verified_leaf_bindings=[], cumulative_cu_milli=charge, cumulative_cu=charge/1000)
         settlement = dict(schema_version='ar.colab_egress.v1', run_id=run, epoch=1, session_name=session,
-                          allow_colab_prover=True, authorization_source='cli_flag', model_repo=TINY[0],
-                          model_revision_sha=TINY[1], gpu='L4', effective_dtype='uninitialized', phase='session_settled',
+                          allow_colab_prover=True, authorization_source='cli_flag', model_repo=repo,
+                          model_revision_sha=revision, gpu=gpu, effective_dtype='uninitialized', phase='session_settled',
                           timestamp_utc=NOW, session_started_utc='2026-12-21T11:59:00Z', session_stopped_utc=NOW,
-                          elapsed_sec=60, conservative_rate_mcu_per_hr=3000, start_balance_mcu=1200000,
-                          stop_balance_mcu=1199950, session_cu_milli=50)
+                          elapsed_sec=60, conservative_rate_mcu_per_hr=rate, start_balance_mcu=1200000,
+                          stop_balance_mcu=1200000-charge, session_cu_milli=charge)
+        if cascade is not None:
+            settlement['gpu_cascade_reason'] = cascade
         settlement['egress_event_sha256'] = sha(settlement)
         p = proof('case2b', 'btn_aro2_ellipsoidal_aarc_duality')['proof_envelope']['provenance']
         p.update(run_id=run, status='interrupted', audit_receipt_sha256='', simplify_receipt_sha256='',
@@ -894,17 +897,45 @@ class TestRelease(unittest.TestCase):
                 else:
                     self.reject(m)
 
-    def test_blueprint_inherited_models_use_the_same_attribution_checks(self):
-        g = deepcopy(self.manifest['gates']['case4'])
-        models = self.leaf(((LARGE, True), (TINY, False)))['proof_envelope']['provenance']['open_prover_models']
-        p = g['proof_envelope']['provenance']
-        p['inherited_open_prover_models'] = models
-        self.seal(g)
-        self.assertEqual(ev.provenance(g, ev.trust(self.policy), 'proved'), p)
-        models.reverse()
-        self.seal(g)
-        with self.assertRaisesRegex(ValueError, 'duplicate or unsorted attribution'):
-            ev.provenance(g, ev.trust(self.policy), 'proved')
+    def test_blueprint_rejects_inherited_or_unpaired_models(self):
+        local = self.manifest['gates']['case2b']['proof_envelope']['provenance']
+        models, egress = local['open_prover_models'], local['colab_egress_sha256']
+        for fields, error in [
+            (dict(inherited_open_prover_models=models), 'missing or unexpected field'),
+            (dict(open_prover_models=models), 'unpaired open prover attribution'),
+            (dict(colab_egress_sha256=egress), 'unpaired open prover attribution'),
+            (dict(open_prover_models=[], colab_egress_sha256=egress), 'unpaired open prover attribution'),
+            (dict(open_prover_models=[]), 'missing evidence rows'),
+            (dict(open_prover_models=models, colab_egress_sha256=''), 'invalid digest'),
+        ]:
+            with self.subTest(fields=fields.keys(), error=error):
+                m = deepcopy(self.manifest)
+                g = m['gates']['case4']
+                g['proof_envelope']['provenance'].update(fields)
+                self.seal(g)
+                with self.assertRaisesRegex(ValueError, error):
+                    ev.provenance(g, ev.trust(self.policy), 'proved')
+                with self.assertRaisesRegex(ValueError, error):
+                    ev.validate_manifest(m, REV, self.policy)
+
+    def test_local_and_imported_attribution_order(self):
+        leaf = self.leaf(((LARGE, True), (TINY, False)))
+        models = leaf['proof_envelope']['provenance']['open_prover_models']
+        pub = ev.trust(self.policy)
+        for g, field in ((leaf, 'open_prover_models'), (self.quasar(), 'inherited_open_prover_models')):
+            with self.subTest(field=field):
+                p = g['proof_envelope']['provenance']
+                p[field] = models
+                self.seal(g)
+                self.assertEqual(ev.provenance(g, pub, 'proved'), p)
+                p[field] = models[::-1]
+                self.seal(g)
+                with self.assertRaisesRegex(ValueError, 'duplicate or unsorted attribution'):
+                    ev.provenance(g, pub, 'proved')
+                p[field] = []
+                self.seal(g)
+                with self.assertRaises(ValueError):
+                    ev.provenance(g, pub, 'proved')
 
     def test_quasar_legacy_attestation_is_the_archive_pin(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1020,6 +1051,15 @@ class TestRelease(unittest.TestCase):
                 self.seal(r)
                 self.reject(m)
 
+    def test_recovery_gpu_cascade_reason(self):
+        pub, observed = ev.trust(self.policy), ev.stamp(NOW)
+        for gpu, reason in [('L4', 'tier_32b_capacity_503'), ('L4', 'tier_32b_unverified_preflight'), ('H100', None)]:
+            with self.subTest(gpu=gpu, reason=reason):
+                ev.recovery(self.interrupted('SIGKILL', gpu=gpu, cascade=reason), 'SIGKILL', pub, observed)
+        for gpu, reason in [('L4', ''), ('L4', 'unknown'), ('H100', 'tier_32b_capacity_503')]:
+            with self.subTest(gpu=gpu, reason=reason), self.assertRaisesRegex(ValueError, 'invalid GPU cascade'):
+                ev.recovery(self.interrupted('SIGKILL', gpu=gpu, cascade=reason), 'SIGKILL', pub, observed)
+
     def test_vault_kernel_replay_is_mandatory_even_with_all_green_claims(self):
         m = deepcopy(self.manifest)
         g = m['gates']['case4']
@@ -1108,7 +1148,7 @@ end Solution.Vault.transfer
             with self.subTest(context=context, signature=signature), self.assertRaisesRegex(ValueError, 'no frozen Challenge'):
                 ev.lemma_probe(source, 'Solution.Vault.transfer.' + name, challenge)
         for context in ('open BigOperators Challenge', 'open Challenge BigOperators', 'open Challenge (IsStatic IsCausal)',
-                        'open Challenge hiding BoxDist', 'open Challenge\nsection\nend'):
+                        'open Challenge hiding BoxDist', 'open Challenge\nsection\nend', 'open Challenge\nsection A.B\nend A.B'):
             source = VAULT.replace('Challenge.', '').replace('import Challenge\n', f'import Challenge\n{context}\n')
             with self.subTest(context=context):
                 self.assertEqual(ev.lemma_probe(source, decl, challenge)[0], 8)

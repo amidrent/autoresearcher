@@ -66,6 +66,7 @@ QUASAR = '02cc6ab17a8522bc34113c340c7b976ee67f7fb53eed2368227928cbb39f1a5b'
 QUASAR_AUDIT = 'aafb8e0ecc62712cccfd82d127cc359d42e3f045ff13a23c5337f7bf038912b1'
 MOONSHOT = '149dc665617d54f39f787f289489288ce22a4b37cf38b01851fa66bd13060b03'
 GOEDEL = ('Goedel-LM/Goedel-Prover-V2-32B', '851bf85d329b0f819e1a44db30e05d16e07d15c0')
+GPU_CASCADE_REASONS = ('tier_32b_capacity_503', 'tier_32b_unverified_preflight')
 ARO_SCRIPT = '551eb07e61ba6f7acf5a6db29d3b4f397e4554ac952aaa8f961a35609e59487c'
 PANDOC = '3dd273647f0265cb439f22976d5366a54b071a3783f6fec50838b47fb53d701b'
 AXIOMS = {'propext', 'Classical.choice', 'Quot.sound'}
@@ -391,7 +392,13 @@ def attributions(models):
 def signed_provenance(env, pub, run_id, pin, status):
     closed(env, 'provenance signature')
     p = env['provenance']
-    closed(p, PROVENANCE, 'open_prover_models inherited_open_prover_models critic_reviews_sha256 colab_egress_sha256')
+    require(type(p) is dict)
+    mode = p.get('stage_4_mode')
+    require(mode in ('fast_pass', 'blueprint_portfolio', 'imported_verified'))
+    if mode == 'blueprint_portfolio':
+        closed(p, PROVENANCE, 'open_prover_models critic_reviews_sha256 colab_egress_sha256')
+    else:
+        closed(p, PROVENANCE, 'inherited_open_prover_models' if mode == 'imported_verified' else '')
     require(p['schema_version'] == 'ar.proof_provenance.v2' and text(p['engine_version']) and
             p['run_id'] == run_id and p['authoritative'] is True and p['status'] == status and
             p['barrier_report_sha256'] == '' and sha(env) == pin, 'stale or mixed generation')
@@ -404,16 +411,12 @@ def signed_provenance(env, pub, run_id, pin, status):
         if key.endswith('_sha256') and not (key in empty and value == ''):
             hex_hash(value)
     w2.verify_signature(pub, 'proof-meta', p, env['signature'])
-    mode = p['stage_4_mode']
-    require(mode in ('fast_pass', 'blueprint_portfolio', 'imported_verified'))
     families = rows(p['contributing_families'])
     require(len(families) == len(set(families)) and p['prover_family'] in families and
             p['strategist_family'] in ('', *families) and
             (families == [p['prover_family']] and p['prover_family'] in ('openai', 'google', 'deepseek') or
              sorted(families) == ['google', 'openai']))
-    if mode != 'blueprint_portfolio':
-        closed(p, PROVENANCE, 'inherited_open_prover_models' if mode == 'imported_verified' else '')
-    require(('open_prover_models' in p) == ('colab_egress_sha256' in p))
+    require((p.get('colab_egress_sha256', '') != '') == bool(p.get('open_prover_models')), 'unpaired open prover attribution')
     for field in ('open_prover_models', 'inherited_open_prover_models'):
         if field in p:
             attributions(p[field])
@@ -596,7 +599,7 @@ def egress(g, p, paid, reviewed, files):
         key = colab_model(r)
         cascade = r.get('gpu_cascade_reason')
         if 'gpu_cascade_reason' in r:
-            require(key == w2.L4 and cascade in ('tier_32b_capacity_503', 'tier_32b_unverified_preflight'))
+            require(key == w2.L4 and cascade in GPU_CASCADE_REASONS)
         if name not in sessions:
             require(phase == 'intent' and name == 'ar-leaf-' + digest(p['run_id'].encode())[:8] + '-' + r['call_id'][:8])
         session = epoch, key, r['authorization_source'], cascade
@@ -843,6 +846,8 @@ def recovery(event, signal, pub, observed):
     require(settlement['schema_version'] == 'ar.colab_egress.v1' and settlement['phase'] == 'session_settled' and
             settlement['run_id'] == run and settlement['session_name'] == name and settlement['allow_colab_prover'] is True and
             settlement['authorization_source'] in ('cli_flag', 'intake_opt_in'))
+    if 'gpu_cascade_reason' in settlement:
+        require(settlement['gpu'] == 'L4' and settlement['gpu_cascade_reason'] in GPU_CASCADE_REASONS, 'invalid GPU cascade')
     epoch = integer(settlement['epoch'], 1)
     h = w2.event_digest(settlement)
     same(settlement['egress_event_sha256'], h)
@@ -947,7 +952,8 @@ def vault_context(mask, commands, target, symbols):
         for group in re.findall(r'(?m)^[ \t]*variable[ \t]+(.+)$', gap):
             variables.update(binder_names(group))
         if scope == 'end':
-            count = len((cmd['name'] or '').split('.'))
+            # A dotted section name labels one scope, unlike a dotted namespace.
+            count = len((cmd['name'] or '').split('.')) if scopes[-1][0] else 1
             require(count < len(scopes), 'unbalanced Vault scope')
             del scopes[-count:]
         elif scope:
