@@ -195,6 +195,9 @@ def sandbox(args, home, work, auth_mount, transcript, config_mounts=(), *, codex
     runtime = home / (".local/bin/agy" if args.family == "anthropic" else ".npm-global")
     for system in ("/usr", "/bin", "/lib", "/lib64", "/etc", "/run/systemd/resolve", str(runtime)):
         cmd += ["--ro-bind-try", system, system]
+    if not codex and args.family != "anthropic":
+        fd_bin = home / ".pi/agent/bin/fd"
+        cmd += ["--ro-bind-try", str(fd_bin), str(fd_bin)]
     if codex:
         cmd += ["--symlink", str(home / ".npm-global/bin/codex"), str(home / ".local/bin/codex")]
     else:

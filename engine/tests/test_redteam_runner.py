@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -251,6 +252,31 @@ def cleaned(root):
             assert copy.parent != stage and copy.parent.name.startswith("ar-l3-auth-") and not copy.parent.exists()
     assert "private-" not in json.dumps(events)
     return events
+
+
+@pytest.mark.parametrize("family, codex, bound", [
+    ("google", False, True), ("deepseek", False, True), ("openai", False, True),
+    ("openai", True, False), ("anthropic", False, False),
+])
+def test_sandbox_binds_only_static_pi_fd_file(tmp_path, family, codex, bound):
+    home, work, trust = tmp_path / "owner", tmp_path / "work", tmp_path / "trust"
+    (work).mkdir(parents=True)
+    (trust / "keys").mkdir(parents=True)
+    (home / ".pi/agent/bin").mkdir(parents=True)
+    (home / ".pi/agent/bin/fd").write_bytes(b"fd")
+    transcript = tmp_path / "transcript"
+    transcript.mkdir(mode=0o700)
+    args = SimpleNamespace(family=family, bwrap_bin="/bin/true", trust_dir=str(trust))
+    config = ["--ro-bind", "/dev/null", str(home / AGY / "settings.json")] if family == "anthropic" else []
+    cmd = TRANSPORT["sandbox"](args, home, work, [], None if codex else transcript, config, codex=codex)
+    fd_pair = ["--ro-bind-try", str(home / ".pi/agent/bin/fd"), str(home / ".pi/agent/bin/fd")]
+    matches = [i for i in range(len(cmd) - 2) if cmd[i:i+3] == fd_pair]
+    assert len(matches) == int(bound)
+    if bound:
+        assert matches[0] < cmd.index("--chdir")
+        assert matches[0] < cmd.index("/dev/null")
+    for directory in (home / ".pi", home / ".pi/agent", home / ".pi/agent/bin"):
+        assert str(directory) not in cmd
 
 
 @pytest.mark.parametrize("family", MODELS)

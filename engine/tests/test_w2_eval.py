@@ -331,6 +331,17 @@ class TestWave2(unittest.TestCase):
             change(m['gates'][E])
             self.reject(m)
 
+    def test_archival_stage_floor_only_relaxes_moonshot(self):
+        m = deepcopy(self.manifest)
+        run = next(r for r in m['gates'][E]['archival_replay'] if r['run_id'] == 'moonshot-tuza-1981')
+        run['through_stage'] = 3
+        self.assertIs(w2.validate_manifest(m, REV, self.policy)['passed'], True)
+        for run_id, stage in (('moonshot-tuza-1981', 2), ('BTN-STD-1', 3)):
+            m = deepcopy(self.manifest)
+            run = next(r for r in m['gates'][E]['archival_replay'] if r['run_id'] == run_id)
+            run['through_stage'] = stage
+            self.reject(m)
+
     def test_cli_collect_replay_and_refuse_corrupt_files(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(w2, 'head', return_value=REV), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
