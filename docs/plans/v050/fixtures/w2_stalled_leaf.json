@@ -1,0 +1,20 @@
+{
+  "baseline_tactics_verified_failing": [
+    "rfl",
+    "simp",
+    "linarith",
+    "nlinarith",
+    "positivity",
+    "ring"
+  ],
+  "expected_axioms_allowlist": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ],
+  "fixture_id": "w2_ellipsoidal_support_upper",
+  "lean_source": "import Mathlib.Algebra.BigOperators.Group.Finset.Basic\nimport Mathlib.Algebra.Order.BigOperators.Group.Finset\nimport Mathlib.Basic.Real.Basic\nimport Mathlib.Analysis.Real.Sqrt\nimport Mathlib.Tactic\n\nopen scoped BigOperators\n\ntheorem w2_ellipsoidal_support_upper\n    (m : ℕ) (ρ : ℝ) (hρ : 0 ≤ ρ) (c ζ : Fin m → ℝ)\n    (hζ : (∑ i : Fin m, (ζ i) ^ 2) ≤ ρ ^ 2) :\n    (∑ i : Fin m, c i * ζ i) ≤ ρ * Real.sqrt (∑ i : Fin m, (c i) ^ 2) := by\n  sorry\n",
+  "lean_source_sha256": "4ec87fc39dc6f2f60ad88eb999f960d15c3d6013de7ff181dd01fe292b81b38b",
+  "schema_version": "ar.w2_stalled_leaf_fixture.v1",
+  "target_decl": "w2_ellipsoidal_support_upper"
+}

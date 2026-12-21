@@ -1497,6 +1497,253 @@ func TestV4KernelRejectionNotProgress(t *testing.T) {
 	}
 }
 
+// Exercise the real ledger, append/receipt APIs, branch pins, scheduler, seal
+// and replay. Only the paid session, candidate generation and Lean are offline.
+type fixtureLeafBatch struct {
+	t             *testing.T
+	r             *runfixture.Run
+	mode          string
+	calls, closes int
+	intent        proof.ColabEgressRecord
+}
+
+func (p *fixtureLeafBatch) commit(rec proof.ColabEgressRecord, event string) {
+	p.t.Helper()
+	rec.TimestampUTC = timestamp()
+	rec.EgressEventSHA256 = rec.EventDigest()
+	must(p.t, proof.AppendColabEgress(p.r.Dir, rec))
+	signedEvent(p.t, p.r, proof.RunLedgerEntry{Event: event, Epoch: rec.Epoch, Role: "leaf-prover", ControllerTabID: rec.SessionName, ArtifactSHA256: rec.EgressEventSHA256})
+}
+
+func (p *fixtureLeafBatch) Prove(_ context.Context, o proof.LeafVerifyOptions) (proof.LeafVerifyResult, error) {
+	t, r, ob := p.t, p.r, o.Obligation
+	p.calls++
+	pin, err := proof.PinDir(r.Path(branchDir(ob.BranchID)))
+	must(t, err)
+	defer pin.Close()
+	prior, err := pin.ReadFile(ob.SourceFile, maxSource)
+	must(t, err)
+	if p.closes != 0 || o.Budget == nil || o.Screen.RunRoot != r.Dir || o.ChallengeSHA256 != r.P.ChallengeSHA256 ||
+		ob.BranchID != "b01" || ob.NodeID != "target" || ob.NodeRevision != 1 || ob.LeafDecl != "Solution.Main.reflexive" ||
+		ob.SourceFile != "Solution/Main.lean" || ob.SourceSHA256 != digest(prior) || string(prior[ob.HoleStart:ob.HoleEnd]) != "sorry" ||
+		ob.HeaderSource != leafPrelude+"theorem reflexive : ∀ n : Nat, n = n := by" || ob.GoalSHA256 != digest([]byte("∀ n : Nat, n = n")) ||
+		len(o.CallID) != 32 || strings.Trim(o.CallID, "0123456789abcdef") != "" {
+		t.Fatal("wrong obligation or authority", ob, o.CallID)
+	}
+	var result proof.LeafVerifyResult
+	switch p.mode {
+	case "budget":
+		return result, proof.ErrColabBudget
+	case "watchdog":
+		return result, errors.Join(context.Canceled, proof.ErrColabBudget)
+	case "busy":
+		return result, proof.ErrColabBusy
+	case "disallowed":
+		return result, proof.ErrColabDisallowed
+	}
+	p.intent = proof.ColabEgressRecord{SchemaVersion: proof.ColabEgressSchema, Phase: "intent", RunID: r.P.RunID, Epoch: 1,
+		SessionName: "ar-leaf-" + digest([]byte(r.P.RunID))[:8] + "-" + o.CallID[:8], CallID: o.CallID, BranchID: ob.BranchID,
+		NodeID: ob.NodeID, NodeRevision: ob.NodeRevision, LeafDecl: ob.LeafDecl, GoalSHA256: ob.GoalSHA256,
+		AllowColabProver: true, AuthorizationSource: "cli_flag", SanitizedOK: true, PromptSHA256: digest([]byte("sanitized")),
+		WorkerScriptSHA256: proof.ColabWorkerScriptSHA256, ModelRepo: "Goedel-LM/Goedel-Prover-V2-8B",
+		ModelRevisionSHA: "dfd02e6271a58375dfbf3ece0175277cf6b6a89a", GPU: "L4", EffectiveDtype: "fp8_per_tensor", TimestampUTC: timestamp()}
+	must(t, proof.AppendColabEgress(r.Dir, p.intent))
+	complete := p.intent
+	complete.Phase, complete.CandidatesReturned, complete.CandidatesAttemptedCompile = "complete", 1, 1
+	if p.mode == "miss" || p.mode == "barrier" {
+		p.commit(complete, "open_prover_attempt")
+		return result, nil
+	}
+	candidate := "intro n; rfl"
+	assembled := []byte(string(prior[:ob.HoleStart]) + candidate + string(prior[ob.HoleEnd:]))
+	a := proof.LeafAuditReceipt{SchemaVersion: proof.LeafAuditReceiptSchema, RunID: r.P.RunID, CallID: o.CallID, BranchID: ob.BranchID,
+		NodeID: ob.NodeID, NodeRevision: ob.NodeRevision, LeafDecl: ob.LeafDecl, GoalSHA256: ob.GoalSHA256, CandidateSHA256: digest([]byte(candidate)),
+		AssembledFile: ob.SourceFile, AssembledFileSHA256: digest(assembled), SorryBefore: 1, IsolatedPassed: true, AssembledPassed: true,
+		Axioms: []string{}, ModelRepo: complete.ModelRepo, ModelRevisionSHA: complete.ModelRevisionSHA, GPU: complete.GPU,
+		EffectiveDtype: complete.EffectiveDtype, VerifiedUTC: timestamp()}
+	raw := v3Bytes(t, a)
+	complete.CandidatesVerified, complete.SelectedCandidateIndex, complete.LocalAuditReceiptSHA256 = 1, &a.CandidateIndex, digest(raw)
+	stage, err := proof.PinDir(r.Path(proofDir))
+	must(t, err)
+	defer stage.Close()
+	must(t, stage.WriteImmutable("leaf_audits/"+digest(raw)+".json", raw))
+	p.commit(complete, "open_prover_attempt")
+	got, err := pin.ReadFile(ob.SourceFile, maxSource)
+	must(t, err)
+	if digest(got) != ob.SourceSHA256 {
+		t.Fatal("branch changed before signed commitment")
+	}
+	must(t, pin.WriteAtomic(ob.SourceFile, assembled))
+	result = proof.LeafVerifyResult{Receipt: a, InputSHA256: ob.SourceSHA256, AssembledSource: assembled, AssembledFileSHA256: digest(assembled), AttemptedCompile: true}
+	if p.mode == "stale" {
+		must(t, pin.WriteAtomic(ob.SourceFile, append(bytes.Clone(assembled), '\n')))
+	}
+	return result, nil
+}
+
+func (p *fixtureLeafBatch) Close() error {
+	p.closes++
+	if p.mode == "unconfirmed" {
+		return errors.Join(proof.ErrColabBudget, proof.ErrOrphanSessionUnconfirmed)
+	}
+	i := p.intent
+	if i.SessionName != "" {
+		p.commit(proof.ColabEgressRecord{SchemaVersion: i.SchemaVersion, RunID: i.RunID, Epoch: i.Epoch, SessionName: i.SessionName,
+			Phase: "session_settled", AllowColabProver: true, AuthorizationSource: i.AuthorizationSource, ModelRepo: i.ModelRepo,
+			ModelRevisionSHA: i.ModelRevisionSHA, GPU: i.GPU, EffectiveDtype: i.EffectiveDtype, SessionStartedUTC: i.TimestampUTC,
+			SessionStoppedUTC: i.TimestampUTC, ConservativeRateMCUPerHr: 3000, StartBalanceMCU: 120000, StopBalanceMCU: 119975, SessionCUMilli: 25}, "colab_session_settled")
+	}
+	return nil
+}
+
+func TestW2PortfolioLeafLifecycle(t *testing.T) {
+	for _, mode := range []string{"win", "budget", "watchdog", "busy", "disallowed", "miss", "barrier", "unconfirmed", "stale", "no_opt_in", "init_failure"} {
+		t.Run(mode, func(t *testing.T) {
+			r := sample(t)
+			moonshot(t, r)
+			opts := proofOptions(r, "")
+			opts.AllowColabProver = mode != "no_opt_in"
+			opts.PrivateHygieneHashesPath = filepath.Join(t.TempDir(), "denylist")
+			must(t, os.WriteFile(opts.PrivateHygieneHashesPath, []byte(digest(nil)), 0600))
+			if mode == "barrier" {
+				opts.MaxWavesOverride = 1
+			}
+			batch := &fixtureLeafBatch{t: t, r: r, mode: mode}
+			svc := testServices(t, r)
+			svc.leaf = func(ctx context.Context, o proof.ColabOptions, runtime proof.ToolRuntime, hashes string) (waveLeafProver, error) {
+				if o.Stage4Mode != portfolio || o.Epoch != 1 || !o.AllowColabProver || o.RunRoot != r.Dir || o.Authority.Policy.Digest() != r.K.P.Digest() || runtime.RunnerDir == "" || hashes != opts.PrivateHygieneHashesPath {
+					t.Fatal("invalid batch configuration")
+				}
+				if mode == "init_failure" {
+					return (*proof.LeafProver)(nil), proof.ErrColabPrivacy
+				}
+				return batch, nil
+			}
+			var turns atomic.Int32
+			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				switch req.Role {
+				case "strategist":
+					return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "True"))))
+				case "critic":
+					return criticPASSReply(ctx, req)
+				case "formalizer":
+					src := solution
+					if turns.Add(1) == 1 {
+						src = strings.Replace(solution, "intro n; rfl", "sorry", 1)
+					}
+					return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(src), 0600)
+				}
+				return nil, errors.New("unexpected actor")
+			}
+			svc.verify = func(_ context.Context, _ verifier.Options) (verifier.Receipt, error) {
+				if mode != "no_opt_in" && batch.closes != 1 {
+					t.Fatal("kernel selection before batch teardown")
+				}
+				return verified(r), nil
+			}
+			m, err := runEngine(t.Context(), opts, svc, time.Minute)
+			if mode == "init_failure" {
+				if !errors.Is(err, proof.ErrColabPrivacy) || batch.calls != 0 || batch.closes != 0 {
+					t.Fatal("failed constructor resumed compute", err)
+				}
+				assertAbsent(t, r.Path(provenancePath), r.Path(colabEgressPath))
+				return
+			}
+			if batch.calls != batch.closes || batch.calls != 1 && mode != "no_opt_in" || batch.calls != 0 && mode == "no_opt_in" {
+				t.Fatal("batch lifecycle", batch.calls, batch.closes, err)
+			}
+			if mode == "unconfirmed" || mode == "stale" {
+				if mode == "unconfirmed" && !errors.Is(err, proof.ErrOrphanSessionUnconfirmed) || mode == "stale" && !errors.Is(err, errRotated) {
+					t.Fatal("unsafe promotion", err)
+				}
+				assertAbsent(t, r.Path(provenancePath), r.Path(solutionDir))
+				return
+			}
+			if mode == "barrier" {
+				if !errors.Is(err, ErrGuardStop) || m.Status != barrier {
+					t.Fatal(m, err)
+				}
+				runCheck(t, r, 4, 0, "")
+			} else {
+				must(t, err)
+				if m.Status != proved || (turns.Load() == 1) != (mode == "win") {
+					t.Fatal("cloud fallback or winner selection", m, turns.Load())
+				}
+				runCheck(t, r, 5, 0, "")
+			}
+			p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+			must(t, err)
+			if !slices.Equal(proof.AvailablePCFamilies(r.K.P, p.ContributingFamilies), []string{"anthropic", "deepseek"}) || p.CriticReviewsSHA256 == "" || p.SchemaVersion != proof.ProofProvenanceSchema {
+				t.Fatal("lost contributor or critic attribution", p)
+			}
+			if batch.intent.SessionName == "" {
+				if len(p.OpenProverModels) != 0 || p.ColabEgressSHA256 != "" {
+					t.Fatal("fabricated paid compute")
+				}
+				return
+			}
+			if len(p.OpenProverModels) != 1 || p.OpenProverModels[0].Calls != 1 || p.OpenProverModels[0].CumulativeCUMilli != 25 || (p.OpenProverModels[0].VerifiedLeaves == 1) != (mode == "win") {
+				t.Fatal("wrong open-prover attribution", p.OpenProverModels)
+			}
+			if mode == "win" {
+				binding := p.OpenProverModels[0].VerifiedLeafBindings[0]
+				entries := engineLedger(t, r)
+				i := slices.IndexFunc(entries, func(e proof.RunLedgerEntry) bool { return e.Event == "open_prover_attempt" })
+				if i < 0 || i+1 >= len(entries) || binding.AssembledFileSHA256 != digest([]byte(solution)) || entries[i].ArtifactSHA256 != binding.EgressEventSHA256 || entries[i+1].Event != "colab_session_settled" {
+					t.Fatal("unbound or out-of-order leaf")
+				}
+			}
+		})
+	}
+}
+
+func TestW2FrozenLeafObligation(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	e := reservedPortfolio(t, r)
+	b := newBranch("b01")
+	raw := load(t, "../../docs/plans/v050/fixtures/w2_stalled_leaf.json")
+	var fixture struct {
+		Source string `json:"lean_source"`
+		Target string `json:"target_decl"`
+	}
+	must(t, json.Unmarshal(raw, &fixture))
+	if digest(raw) != "9a9917e6bc16dba5f65f1305dcb9fd9c72ca3c958e65df87196a0ce50e975534" || digest([]byte(fixture.Source)) != "4ec87fc39dc6f2f60ad88eb999f960d15c3d6013de7ff181dd01fe292b81b38b" {
+		t.Fatal("stalled leaf fixture drift")
+	}
+	const file = "Solution/Main.lean"
+	must(t, e.pin.WriteAtomic(branchDir(b.id())+"/"+file, []byte(fixture.Source)))
+	pin, err := proof.PinDir(r.Path(branchDir(b.id()) + "/Solution"))
+	must(t, err)
+	defer pin.Close()
+	e.branchPins = map[string]*proof.PinnedDir{b.id(): pin}
+	ref := proof.StatementRef{NodeID: "b01:" + file + "#" + fixture.Target, NodeRevision: 2, LeanStatementSHA256: "eed49b252e0d5ee6076ce4fb561628427350b38e80863a2782eb4dfd723a71d2"}
+	must(t, proof.AppendFalsify(r.Dir, proof.SubLemmaScreenRecord{SchemaVersion: proof.SubLemmaScreenSchema, StatementRef: ref, BranchID: b.id(), Verdict: "inconclusive_unsupported", TimestampUTC: timestamp()}))
+	result := &branchResult{files: map[string][]byte{file: []byte(fixture.Source)}}
+	ob, err := e.nextLeaf(t.Context(), b, result)
+	must(t, err)
+	if ob == nil || ob.LeafDecl != fixture.Target || ob.NodeID != ref.NodeID || ob.NodeRevision != ref.NodeRevision || ob.GoalSHA256 != ref.LeanStatementSHA256 ||
+		fixture.Source[ob.HoleStart:ob.HoleEnd] != "sorry" || !strings.HasSuffix(ob.HeaderSource, ":= by") || !strings.Contains(ob.HeaderSource, "theorem "+fixture.Target) {
+		t.Fatal("frozen obligation not bound", ob)
+	}
+	must(t, pin.WriteAtomic("Main.lean", []byte(fixture.Source+"\n")))
+	if _, err := e.nextLeaf(t.Context(), b, result); !errors.Is(err, errRotated) {
+		t.Fatal("stale branch accepted", err)
+	}
+}
+
+func TestW2InnerGoalAndExactSorryOffsets(t *testing.T) {
+	src := "/- sorry /- sorry -/ -/\ntheorem t : True := by\n  · /- π -/ sorry -- sorry\n"
+	offsets := sorryOffsets(src)
+	if len(offsets) != 1 || offsets[3] != strings.Index(src, "sorry --") || sorryColumns(src)[3] != 13 {
+		t.Fatal(offsets, sorryColumns(src))
+	}
+	h, sha := isolatedGoal("exampleGoal", &splitRequest{Hypotheses: []string{"n : ℕ", "hn : 0 < n"}, Goal: "n ≠ 0"})
+	if h != leafPrelude+"theorem exampleGoal (n : ℕ) (hn : 0 < n) : n ≠ 0 := by" || sha != digest([]byte("∀ (n : ℕ), (0 < n) → n ≠ 0")) {
+		t.Fatal(h, sha)
+	}
+}
+
 func TestV4SimultaneousWinnersAndEditDuringVerify(t *testing.T) {
 	t.Parallel()
 	for _, change := range []bool{false, true} {

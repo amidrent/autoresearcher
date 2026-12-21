@@ -29,18 +29,24 @@ import (
 // status) without importing cli back into pipeline or touching bin/.
 type hostCLI struct{ bin, lean string }
 
-func TestHostV4Commands(t *testing.T) {
+func buildHostProofCLI(t *testing.T) string {
+	t.Helper()
 	repo, err := tracks.FindRepoRoot("")
 	must(t, err)
-	lean, err := verifier.FindLeanRoot(os.Getenv("AR_V6_TEST_LEAN_ROOT"))
-	must(t, err)
-	cli := hostCLI{filepath.Join(t.TempDir(), "autoresearcher"), lean}
-	build := exec.CommandContext(t.Context(), "go", "build", "-mod=readonly", "-o", cli.bin, "./cmd/autoresearcher")
+	bin := filepath.Join(t.TempDir(), "autoresearcher")
+	build := exec.CommandContext(t.Context(), "go", "build", "-mod=readonly", "-o", bin, "./cmd/autoresearcher")
 	build.Dir = repo
 	build.Env = append(os.Environ(), "GOPROXY=off")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build host CLI: %v: %s", err, out)
 	}
+	return bin
+}
+
+func TestHostV4Commands(t *testing.T) {
+	lean, err := verifier.FindLeanRoot(os.Getenv("AR_V6_TEST_LEAN_ROOT"))
+	must(t, err)
+	cli := hostCLI{buildHostProofCLI(t), lean}
 	t.Run("import-and-tier1", cli.importAndSimplify)
 	t.Run("recover-pre-proof", cli.recoverBeforeCommit)
 	t.Run("recover-post-proof", cli.recoverDuringPolish)
@@ -154,6 +160,83 @@ func (c hostCLI) importAndSimplify(t *testing.T) {
 	}
 	c.check(t, d, 5, 0, "")
 	t.Logf("kernel=%s Tier 1 LOC=%d->%d", final.LeanVersion, polish.Tier1LOCBefore, polish.Tier1LOCAfter)
+}
+
+// Run the production binary and CU recovery journal against a disposable
+// account in a networkless mount namespace. HOME alone cannot redirect the
+// controller's account lock or its pinned Colab executable.
+func TestHostW2ExpiredProvisioningRecovery(t *testing.T) {
+	bin := buildHostProofCLI(t)
+	r := sample(t)
+	moonshot(t, r)
+	e := reservedPortfolio(t, r)
+	releasePortfolioLease(t, e)
+	r.R.ExecutedAt = time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
+	r.SignReceipt(t)
+	repo, err := tracks.FindRepoRoot("")
+	must(t, err)
+	// Host-root ancestors are unmapped in a rootless user namespace. Give
+	// NSS a private account at a single, user-owned path in that namespace.
+	passwd := filepath.Join(t.TempDir(), "passwd")
+	must(t, os.WriteFile(passwd, []byte(fmt.Sprintf("test:x:%d:%d:Test:/account:/bin/sh\n", os.Geteuid(), os.Getegid())), 0600))
+	account := t.TempDir()
+	stateDir := filepath.Join(account, "state/autoresearcher")
+	cli := filepath.Join(account, "share/uv/tools/google-colab-cli/bin/colab")
+	must(t, os.MkdirAll(filepath.Dir(cli), 0700))
+	must(t, os.MkdirAll(filepath.Join(stateDir, "colab-leases"), 0700))
+	must(t, os.WriteFile(cli, []byte(`#!/bin/sh
+set -eu
+echo "$*" >> "$HOME/.local/trace"
+case "$1" in
+  stop) exit 1 ;;
+  sessions) echo '[colab] No active sessions found on server.' ;;
+  usage) printf 'Current balance: 120 compute units\nUsage rate: 0/hr\nActive assignments: 0\n' ;;
+  *) exit 88 ;;
+esac
+`), 0700))
+	name := "ar-leaf-" + digest([]byte(r.P.RunID))[:8] + "-crash001"
+	start := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	inflight := proof.InflightSession{SessionName: name, TierName: "tier_8b", GPU: "L4", ReservedMCU: 4000,
+		StartBalanceMCU: 120000, StartedUTC: start, LastOKPollUTC: start, ConservativeRateMCUPerHr: 3000}
+	const statePath = proofDir + "/.colab_cu_state.json"
+	testkeys.Write(t, r.Path(statePath), proof.ColabCUState{SchemaVersion: "ar.colab_cu_state.v1", InflightSession: &inflight})
+	lease := filepath.Join(stateDir, "colab-leases", name+".json")
+	testkeys.Write(t, lease, map[string]any{"state": "creating", "pid": 2147483647, "pid_start_ticks": 1, "run_id": r.P.RunID,
+		"session_name": name, "epoch": 1, "authorization_source": "cli_flag", "gpu_cascade_reason": "tier_32b_unverified_preflight",
+		"effective_dtype": "uninitialized", "completed_before_mcu": 0, "reservation": inflight})
+	var before []byte
+	for attempt := range 2 {
+		cmd := exec.CommandContext(t.Context(), "bwrap", "--unshare-all", "--die-with-parent", "--proc", "/proc", "--dev", "/dev",
+			"--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+			"--ro-bind", passwd, "/etc/passwd", "--ro-bind", repo, "/repo", "--chdir", "/repo", "--ro-bind", bin, "/ar",
+			"--tmpfs", "/tmp", "--dir", "/account", "--bind", account, "/account/.local", "--setenv", "HOME", "/account",
+			"--bind", r.Dir, "/work", "--ro-bind", filepath.Dir(r.K.Config.PolicyPath), "/trust",
+			"--", "/ar", "proof-run", "--run-dir", "/work", "--clearance-policy", "/trust/"+filepath.Base(r.K.Config.PolicyPath), "--recover", "--json")
+		out, err := cmd.CombinedOutput()
+		var meta RunMeta
+		if err != nil || novelty.Decode(out, &meta) != nil || meta.Status != interrupted || meta.WavesUsed != 1 {
+			t.Fatalf("teardown-only recovery: %v: %s", err, out)
+		}
+		if got := string(load(t, filepath.Join(account, "trace"))); got != "stop -s "+name+"\nsessions\nusage\n" {
+			t.Fatal("unexpected compute or duplicate teardown", got)
+		}
+		after := load(t, r.Path(ledgerPath))
+		if attempt != 0 && !bytes.Equal(before, after) {
+			t.Fatal("second recovery repeated settlement")
+		}
+		before = after
+	}
+	assertAbsent(t, lease, r.Path(solutionDir), r.Path(proofDir+"/leaf_audits"))
+	state := artifact[proof.ColabCUState](t, r, statePath)
+	var lag []proof.AccountLagEntry
+	must(t, novelty.Decode(load(t, filepath.Join(stateDir, "colab_account_lag.json")), &lag))
+	p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+	must(t, err)
+	if state.InflightSession != nil || state.CompletedSessionsMCU <= 0 || state.HighWaterTotalMCU != state.CompletedSessionsMCU ||
+		len(lag) != 1 || lag[0].SessionName != name || lag[0].SettledUnbilledMCU != state.CompletedSessionsMCU ||
+		len(p.OpenProverModels) != 1 || p.OpenProverModels[0].EffectiveDtype != "uninitialized" || p.OpenProverModels[0].Calls != 0 || p.OpenProverModels[0].CumulativeCUMilli != state.CompletedSessionsMCU {
+		t.Fatal("inconsistent pre-inference accounting", state, lag, p.OpenProverModels)
+	}
 }
 
 func (c hostCLI) recoverBeforeCommit(t *testing.T) {

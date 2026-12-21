@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
 	"autoresearcher/internal/proof"
+	"autoresearcher/internal/v6/tracks"
 	"autoresearcher/internal/v6/verifier"
 )
 
@@ -771,7 +773,7 @@ var sorrySite = regexp.MustCompile(`\b(?:sorry|admit)\b`)
 // Stripping preserves lines but not columns. Tag each candidate with its
 // original byte offset first; the lexer discards tags inside comments and
 // literals along with their tokens. Screened Lean cannot contain NUL.
-func sorryColumns(raw string) map[int]int {
+func sorryOffsets(raw string) map[int]int {
 	if strings.ContainsRune(raw, 0) {
 		return nil
 	}
@@ -783,16 +785,28 @@ func sorryColumns(raw string) map[int]int {
 		start = pos[1]
 	}
 	marked.WriteString(raw[start:])
-	columns := map[int]int{}
+	offsets := map[int]int{}
 	for i, line := range strings.Split(verifier.StripLeanCommentsAndStrings(marked.String()), "\n") {
 		if _, rest, ok := strings.Cut(line, "\x00"); ok {
 			value, _, _ := strings.Cut(rest, "\x00")
 			offset, err := strconv.Atoi(value)
 			if err == nil && offset >= 0 && offset < len(raw) {
-				start := strings.LastIndexByte(raw[:offset], '\n') + 1
-				columns[i+1] = 1 + utf8.RuneCountInString(raw[start:offset])
+				offsets[i+1] = offset
 			}
 		}
+	}
+	return offsets
+}
+
+func sorryColumn(raw string, offset int) int {
+	start := strings.LastIndexByte(raw[:offset], '\n') + 1
+	return 1 + utf8.RuneCountInString(raw[start:offset])
+}
+
+func sorryColumns(raw string) map[int]int {
+	columns := sorryOffsets(raw)
+	for line, offset := range columns {
+		columns[line] = sorryColumn(raw, offset)
 	}
 	return columns
 }
@@ -909,6 +923,288 @@ func (e *proofEngine) captureGoal(ctx context.Context, o proof.HelperScreenOptio
 		q.Diagnostics = append(q.Diagnostics, fmt.Sprintf("%s %s", strings.Join(d.Tags, ","), d.Text))
 	}
 	return nil
+}
+
+// A prover owns both publication and the atomic splice. The production
+// implementation re-pins InputSHA256 after signing open_prover_attempt and
+// before WriteAtomic; the controller checks the resulting pinned tree below.
+type waveLeafProver interface {
+	Prove(context.Context, proof.LeafVerifyOptions) (proof.LeafVerifyResult, error)
+	Close() error
+}
+
+var errLeafTeardown = errors.New("leaf prover teardown failed")
+
+func (e *proofEngine) newLeafProver(ctx context.Context) (waveLeafProver, error) {
+	if e.mode != portfolio || e.options.Recover {
+		return nil, proof.ErrColabDisabled
+	}
+	o := e.colabOptions(e.guard.WavesCompleted)
+	runtime := e.falsifier.Runtime
+	if e.tools.leaf != nil {
+		return e.tools.leaf(ctx, o, runtime, e.options.PrivateHygieneHashesPath)
+	}
+	// Unlike ToolRuntime, the pinned worker reader needs the resolved root.
+	repo, err := tracks.FindRepoRoot(o.RepoRoot)
+	if err != nil {
+		return nil, err
+	}
+	o.RepoRoot = repo
+	ctrl, err := proof.NewColabCUController(o)
+	if err != nil {
+		return nil, err
+	}
+	return proof.NewLeafProver(ctx, ctrl, runtime, e.options.PrivateHygieneHashesPath)
+}
+
+// Watchdog cancellation can be joined with a publication or teardown
+// failure. Never lose that failure just because one cause is a budget stop.
+func onlyCauses(err error, permitted ...error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if !onlyCauses(cause, permitted...) {
+				return false
+			}
+		}
+		return true
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return onlyCauses(cause, permitted...)
+	}
+	return slices.Contains(permitted, err)
+}
+
+func leafFallback(err error) bool {
+	allowed := []error{proof.ErrColabBudget, proof.ErrColabBusy, proof.ErrColabDisallowed}
+	if errors.Is(err, proof.ErrColabBudget) {
+		allowed = append(allowed, context.Canceled) // watchdog stopped an in-flight command
+	}
+	return onlyCauses(err, allowed...)
+}
+
+func (e *proofEngine) proveLeaves(ctx context.Context, branches []*branch, results epochResults) (changed []*branch, err error) {
+	if e.mode != portfolio || e.options.Recover {
+		return nil, proof.ErrColabDisabled
+	}
+	auth, err := admission.ResolveColabAuth(e.problem, e.options.AllowColabProver)
+	if err != nil || !auth.Allowed {
+		return nil, err
+	}
+	var prover waveLeafProver
+	defer func() {
+		if prover == nil {
+			return
+		}
+		closeErr := prover.Close()
+		if closeErr != nil && !leafFallback(closeErr) {
+			// Close returns the parent cancellation cause even on a clean
+			// settlement. Preserve ordinary wall-limit accounting in that case.
+			if ctx.Err() != nil && onlyCauses(closeErr, ctx.Err()) {
+				err = errors.Join(err, closeErr)
+			} else {
+				err = errors.Join(err, errLeafTeardown, closeErr)
+			}
+		}
+	}()
+	ordered := slices.Clone(branches)
+	slices.SortFunc(ordered, func(a, b *branch) int { return strings.Compare(a.id(), b.id()) })
+	for _, b := range ordered {
+		r := results[b]
+		if r == nil || b.pruneReason != "" || e.schedule.active[b.id()] != b {
+			continue
+		}
+		for r.scan.sorry > 0 {
+			ob, err := e.nextLeaf(ctx, b, r)
+			if err != nil {
+				return nil, err
+			}
+			if ob == nil {
+				break
+			}
+			if prover == nil {
+				opened, err := e.newLeafProver(ctx)
+				if err != nil {
+					if leafFallback(err) {
+						return changed, nil
+					}
+					return nil, err
+				}
+				prover = opened // never defer Close on a failed, typed-nil constructor
+			}
+			if err := e.recheck(ctx); err != nil {
+				return nil, err
+			}
+			// Include the epoch and exact input version: the same declaration
+			// can stall again, or contain several different holes in one wave.
+			key := fmt.Sprintf("%s\x00%d\x00%s\x00%s\x00%s\x00%d", e.problem.RunID, e.guard.WavesCompleted, b.id(), ob.SourceFile, ob.SourceSHA256, ob.HoleStart)
+			o := proof.LeafVerifyOptions{Screen: e.screenOptions(b), Budget: e.tools.budget, ChallengeSHA256: e.problem.ChallengeSHA256,
+				RunID: e.problem.RunID, CallID: digest([]byte(key))[:32], Obligation: *ob}
+			e.hideBranchSources()
+			if err := e.checkpoint("leaf_start:" + b.id()); err != nil {
+				return nil, err
+			}
+			res, err := prover.Prove(ctx, o)
+			if err != nil && !leafFallback(err) {
+				return nil, err
+			}
+			if err != nil || !res.Receipt.AssembledPassed {
+				f := frozenTree{pin: e.branchPins[b.id()], files: r.files, stamps: map[string]os.FileInfo{}}
+				if err := f.unchanged(); err != nil {
+					return nil, err
+				}
+				e.showAttempt(b, r.files)
+				return changed, e.checkpoint("leaf_fallback:" + b.id())
+			}
+			if err := e.acceptLeaf(b, r, o, res); err != nil {
+				return nil, err
+			}
+			if !slices.Contains(changed, b) {
+				changed = append(changed, b)
+			}
+			if r.scan.ready() {
+				return changed, nil
+			}
+		}
+	}
+	return changed, nil
+}
+
+func (e *proofEngine) acceptLeaf(b *branch, r *branchResult, o proof.LeafVerifyOptions, res proof.LeafVerifyResult) error {
+	ob, a := o.Obligation, res.Receipt
+	before, after := r.files[ob.SourceFile], res.AssembledSource
+	if !res.AttemptedCompile || a.Validate() != nil || a.RunID != o.RunID || a.CallID != o.CallID || a.BranchID != b.id() || a.NodeID != ob.NodeID ||
+		a.NodeRevision != ob.NodeRevision || a.LeafDecl != ob.LeafDecl || a.GoalSHA256 != ob.GoalSHA256 || a.AssembledFile != ob.SourceFile ||
+		res.InputSHA256 != ob.SourceSHA256 || digest(before) != ob.SourceSHA256 || digest(after) != a.AssembledFileSHA256 ||
+		res.AssembledFileSHA256 != a.AssembledFileSHA256 || len(after) <= len(before)-len("sorry") ||
+		!bytes.HasPrefix(after, before[:ob.HoleStart]) || !bytes.HasSuffix(after, before[ob.HoleEnd:]) {
+		return proof.ErrInvalid
+	}
+	files := maps.Clone(r.files)
+	files[ob.SourceFile] = after
+	// Never overwrite a concurrent edit or splice twice. Check *all* siblings
+	// against the screened snapshot, not just the changed declaration.
+	f := frozenTree{pin: e.branchPins[b.id()], files: files, stamps: map[string]os.FileInfo{}}
+	if err := f.unchanged(); err != nil {
+		return err
+	}
+	scan := branchScan(files, b.vendored)
+	if scan.sorry != r.scan.sorry-1 || len(scan.forbidden) != 0 {
+		return proof.ErrInvalid
+	}
+	r.files, r.scan = files, scan
+	e.showAttempt(b, files)
+	return e.checkpoint("leaf_applied:" + b.id())
+}
+
+// Select a real, screened declaration and a byte span from the same snapshot.
+// Never send a worker's suggested goal, a whole source file, or a guessed
+// enclosing theorem for a hole inside a partially developed tactic proof.
+func (e *proofEngine) nextLeaf(ctx context.Context, b *branch, r *branchResult) (*proof.LeafObligation, error) {
+	f := frozenTree{pin: e.branchPins[b.id()], files: r.files, stamps: map[string]os.FileInfo{}}
+	if err := f.unchanged(); err != nil {
+		return nil, err
+	}
+	decls, err := paper.SolutionDeclarations(r.files)
+	if err != nil {
+		return nil, nil // incomplete syntax remains a cloud obligation
+	}
+	rows, err := readEvidenceLog[proof.SubLemmaScreenRecord](e.root, falsifyPath, "")
+	if err != nil {
+		return nil, err
+	}
+	screen := e.screenOptions(b)
+	for _, d := range decls {
+		if d.Kind != "theorem" && d.Kind != "lemma" || b.vendored[d.File] == digest(r.files[d.File]) {
+			continue
+		}
+		src := string(r.files[d.File])
+		offsets := sorryOffsets(src)
+		for line := d.LineStart; line <= d.LineEnd; line++ {
+			pos, ok := offsets[line]
+			if !ok || !strings.HasPrefix(src[pos:], "sorry") {
+				continue
+			}
+			ref := screen.Planned[d.Name]
+			if ref.NodeID == "" {
+				ref.NodeID = b.id() + ":" + d.File + "#" + d.Name
+			}
+			for _, row := range slices.Backward(rows) {
+				if row.BranchID == b.id() && row.NodeID == ref.NodeID {
+					if row.Validate() != nil || row.Verdict == "falsified" {
+						return nil, proof.ErrInvalid
+					}
+					ref = row.StatementRef
+					break
+				}
+			}
+			if ref.NodeRevision == 0 && (d.Name == e.problem.TargetDecl || strings.HasSuffix(d.Name, "."+e.problem.TargetDecl)) {
+				ref = e.graph.Nodes[0].StatementRef()
+			}
+			if ref.NodeRevision == 0 {
+				continue
+			}
+			ob := &proof.LeafObligation{BranchID: b.id(), NodeID: ref.NodeID, NodeRevision: ref.NodeRevision, LeafDecl: d.Name,
+				SourceFile: d.File, SourceSHA256: digest(r.files[d.File]), HoleStart: pos, HoleEnd: pos + len("sorry"), GoalSHA256: ref.LeanStatementSHA256}
+			prefix := strings.TrimSpace(verifier.StripLeanCommentsAndStrings(src[:pos]))
+			sig := verifier.StripLeanCommentsAndStrings(d.Signature)
+			if start := strings.LastIndex(prefix, sig); start >= 0 && strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(prefix[start+len(sig):]), ":=")) == "by" {
+				ob.HeaderSource = leafPrelude + d.Signature + " := by"
+			} else {
+				q := &splitRequest{BranchID: b.id(), File: d.File, Line: line, Column: sorryColumn(src, pos)}
+				capture := e.tools.goal
+				if capture == nil {
+					capture = e.captureGoal
+				}
+				if err := capture(ctx, screen, q); err != nil {
+					if errors.Is(err, proof.ErrHelperFalsified) || errors.Is(err, proof.ErrUnsafePath) || ctx.Err() != nil {
+						return nil, err
+					}
+					continue
+				}
+				ob.HeaderSource, ob.GoalSHA256 = isolatedGoal(d.Name, q)
+			}
+			if ob.HeaderSource != "" {
+				return ob, f.unchanged()
+			}
+		}
+	}
+	return nil, nil
+}
+
+const leafPrelude = "import Mathlib\nopen scoped BigOperators\n"
+
+// Match the helper scanner's _statement projection for an explicit local
+// telescope. Reject unsupported pretty-printer contexts instead of dropping
+// hypotheses. VerifyBranchLeaf independently recomputes this hash in Domain B.
+func isolatedGoal(name string, q *splitRequest) (string, string) {
+	body := strings.TrimSpace(q.Goal)
+	if body == "" {
+		return "", ""
+	}
+	var binders, params, premises []string
+	for _, local := range q.Hypotheses {
+		key, value, ok := strings.Cut(local, ":")
+		value = strings.TrimSpace(value)
+		if !ok || strings.TrimSpace(key) == "" || value == "" || strings.ContainsAny(local, "\r\n†") || strings.Contains(local, ":=") {
+			return "", ""
+		}
+		group := "(" + local + ")"
+		binders = append(binders, group)
+		switch value {
+		case "ℕ", "ℤ", "ℝ", "Nat", "Int", "Real":
+			params = append(params, group)
+		default:
+			premises = append(premises, value)
+		}
+	}
+	header := leafPrelude + "theorem " + name + " " + strings.Join(binders, " ") + " : " + body + " := by"
+	for _, premise := range slices.Backward(premises) {
+		body = "(" + premise + ") → " + body
+	}
+	if len(params) > 0 {
+		body = "∀ " + strings.Join(params, " ") + ", " + body
+	}
+	return header, digest([]byte(body))
 }
 
 func (e *proofEngine) decompose(ctx context.Context, branches []*branch, results epochResults) error {
