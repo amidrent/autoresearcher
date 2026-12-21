@@ -1362,6 +1362,28 @@ end Solution
 	if err := antiGolf(module(base), module(combined), simplifyTarget, []string{"f"}, nil); err == nil {
 		t.Fatal("interpolated string private dependency mutation accepted alongside proof reduction")
 	}
+	const escaped = `import Challenge
+namespace Solution
+private def tag := (1 : Nat)
+section
+variable (x : Fin ((s!"{(fun («}» : Nat) => tag + «}») 0}").length + 1))
+theorem helper : x = x := by
+  have h : x = x := rfl
+  exact h
+end
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	escapedMutated := strings.Replace(escaped, "private def tag := (1 : Nat)", "private def tag := (10 : Nat)", 1)
+	escapedCombined := strings.Replace(escapedMutated, "theorem helper : x = x := by\n  have h : x = x := rfl\n  exact h", "theorem helper : x = x := rfl", 1)
+	escapedBefore, err := protectedPublicDecls(module(escaped))
+	must(t, err)
+	if _, ok := escapedBefore[key]; !ok {
+		t.Fatal("escaped-projection interpolated string reference did not protect private Solution.tag")
+	}
+	if err := antiGolf(module(escaped), module(escapedCombined), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("escaped-projection interpolated string private dependency mutation accepted alongside proof reduction")
+	}
 }
 
 func TestSimplifyCanonicalEscapedIdentifierComponents(t *testing.T) {
@@ -1827,6 +1849,12 @@ end Solution
 		after, err := protectedPublicDecls(module(removed))
 		must(t, err)
 		key := simplifyFile + "\x00Solution.helper"
+		if strings.Contains(before[key].ActiveContextFingerprint, "include x in") {
+			t.Fatalf("helperBefore.ActiveContextFingerprint unexpectedly contains include x in: %+v", before[key])
+		}
+		if !strings.Contains(after[key].ActiveContextFingerprint, "include x in") {
+			t.Fatalf("helperAfter.ActiveContextFingerprint does not contain include x in: %+v", after[key])
+		}
 		if before[key].ActiveContextFingerprint == after[key].ActiveContextFingerprint {
 			t.Fatalf("removing governed open Nat did not change helper active context: %+v %+v", before[key], after[key])
 		}
@@ -1912,6 +1940,31 @@ end Solution
 			t.Fatal("removing command-local open in governing public helper accepted")
 		}
 	})
+}
+
+func TestSimplifyCommandLocalIncludeInlineDeclaration(t *testing.T) {
+	module := func(body string) map[string][]byte { return map[string][]byte{simplifyFile: []byte(body)} }
+	const base = `import Challenge
+namespace Solution
+private abbrev Input := Nat
+section
+variable (x : Nat)
+include x in theorem helper (y : Input) : y = y := rfl
+end
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	mutated := strings.Replace(base, "private abbrev Input := Nat", "private abbrev Input := Bool", 1)
+	before, err := protectedPublicDecls(module(base))
+	must(t, err)
+	for _, name := range []string{"Solution.helper", "Solution.Input"} {
+		if _, ok := before[simplifyFile+"\x00"+name]; !ok {
+			t.Fatalf("inline include declaration did not protect %s: %+v", name, before)
+		}
+	}
+	if err := antiGolf(module(base), module(mutated), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("inline include private dependency mutation accepted")
+	}
 }
 
 func TestSimplifyLeanCharLiteralScanning(t *testing.T) {

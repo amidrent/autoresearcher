@@ -1042,7 +1042,10 @@ func solutionDeclarations(files map[string][]byte) ([]paper.LeanDecl, error) {
 	cleaned := make(map[string][]byte, len(files))
 	changed := false
 	for name, raw := range files {
-		next, didChange := blankCommandLocalIncludeOmit(raw)
+		next, didChange, blankErr := blankCommandLocalIncludeOmit(raw)
+		if blankErr != nil {
+			return nil, blankErr
+		}
 		if didChange {
 			changed = true
 		}
@@ -1054,24 +1057,76 @@ func solutionDeclarations(files map[string][]byte) ([]paper.LeanDecl, error) {
 	return paper.SolutionDeclarations(cleaned)
 }
 
-func blankCommandLocalIncludeOmit(raw []byte) ([]byte, bool) {
+var commandLocalDirectiveDeclarationKeywords = map[string]bool{
+	"theorem": true, "lemma": true, "def": true, "abbrev": true,
+	"opaque": true, "axiom": true, "constant": true, "example": true,
+	"structure": true, "class": true, "inductive": true, "instance": true,
+}
+
+func blankCommandLocalIncludeOmit(raw []byte) ([]byte, bool, error) {
 	stripped := stripLeanComments(string(raw))
+	tokens := scanLeanTokens(stripped)
 	out := bytes.Clone(raw)
-	changed, offset := false, 0
-	for _, line := range strings.SplitAfter(stripped, "\n") {
-		content := strings.TrimSuffix(line, "\n")
-		fields := strings.Fields(strings.TrimLeft(content, " \t\r"))
-		if len(fields) > 0 && (fields[0] == "include" || fields[0] == "omit") {
-			for k := offset; k < offset+len(line); k++ {
-				if out[k] != '\n' {
-					out[k] = ' '
-				}
+	changed := false
+	blankSpan := func(start, end int) {
+		for k := start; k < end && k < len(out); k++ {
+			if out[k] != '\n' {
+				out[k] = ' '
 			}
-			changed = true
 		}
-		offset += len(line)
 	}
-	return out, changed
+	for idx, tok := range tokens {
+		if !tok.first || tok.kind != leanTokenIdent || (tok.text != "include" && tok.text != "omit") {
+			continue
+		}
+		lineEnd := tok.end
+		for lineEnd < len(stripped) && stripped[lineEnd] != '\n' {
+			lineEnd++
+		}
+		inEnd, foundIn, declarationBeforeIn, declarationWithoutIn := -1, false, "", ""
+		depth := 0
+		for j := idx + 1; j < len(tokens); j++ {
+			next := tokens[j]
+			if next.line != tok.line {
+				break
+			}
+			if declarationBeforeIn == "" && next.kind == leanTokenIdent && commandLocalDirectiveDeclarationKeywords[next.text] {
+				declarationBeforeIn = next.text
+			}
+			if isTheoremHeaderOpenDelim(next.text) {
+				depth++
+				continue
+			}
+			if isTheoremHeaderCloseDelim(next.text) {
+				if depth > 0 {
+					depth--
+				}
+				continue
+			}
+			if depth == 0 && next.kind == leanTokenIdent && next.text == "in" {
+				inEnd = next.end
+				foundIn = true
+				break
+			}
+			if declarationBeforeIn != "" {
+				declarationWithoutIn = declarationBeforeIn
+			}
+		}
+		if foundIn {
+			if declarationBeforeIn != "" {
+				return nil, false, fmt.Errorf("%w: command-local %s directive contains declaration %s before in", ErrInvalid, tok.text, declarationBeforeIn)
+			}
+			blankSpan(tok.start, inEnd)
+			changed = true
+			continue
+		}
+		if declarationWithoutIn != "" {
+			return nil, false, fmt.Errorf("%w: command-local %s directive without in contains declaration %s", ErrInvalid, tok.text, declarationWithoutIn)
+		}
+		blankSpan(tok.start, lineEnd)
+		changed = true
+	}
+	return out, changed, nil
 }
 
 func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord, error) {
@@ -1409,11 +1464,11 @@ func scanLeanInterpolationExpr(src string, start int) (string, int, bool) {
 				continue
 			}
 		}
-		if src[i] == '«' {
-			_, w := utf8.DecodeRuneInString(src[i:])
-			if w <= 0 {
-				w = 1
-			}
+		r, w := utf8.DecodeRuneInString(src[i:])
+		if w <= 0 {
+			w = 1
+		}
+		if r == '«' {
 			i += w
 			for i < len(src) {
 				if src[i] == '\n' {
@@ -1430,21 +1485,17 @@ func scanLeanInterpolationExpr(src string, start int) (string, int, bool) {
 			}
 			continue
 		}
-		switch src[i] {
+		switch r {
 		case '{':
 			depth++
-			i++
+			i += w
 		case '}':
 			depth--
 			if depth == 0 {
-				return src[start:i], i + 1, true
+				return src[start:i], i + w, true
 			}
-			i++
+			i += w
 		default:
-			_, w := utf8.DecodeRuneInString(src[i:])
-			if w <= 0 {
-				w = 1
-			}
 			i += w
 		}
 	}
