@@ -1,6 +1,7 @@
 """Frozen v0.5.0 acceptance vectors. No GPU, network, user keys or Python packages."""
 
 import base64
+from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from functools import lru_cache
@@ -24,6 +25,10 @@ NOW = '2026-12-21T12:00:00Z'
 TINY = ('Goedel-LM/Goedel-Prover-V2-8B', 'dfd02e6271a58375dfbf3ece0175277cf6b6a89a')
 LARGE = ('Goedel-LM/Goedel-Prover-V2-32B', '851bf85d329b0f819e1a44db30e05d16e07d15c0')
 SOURCE = b'theorem parent : True := by trivial\n'
+LEAF_SOURCE = ('namespace Solution.Main\n'
+               'theorem lemma1 : ∀ n : ℕ, n ≤ n := by intro n; exact Nat.le_refl n\n'
+               'theorem btn_aro2_ellipsoidal_aarc_duality : True := by trivial\n'
+               'end Solution.Main\n').encode()
 VAULT = '''import Challenge
 namespace Solution.Vault.transfer
 theorem fact (T : ℕ) (π : (Fin T → ℝ) → Fin T → ℝ)
@@ -74,7 +79,7 @@ def audit(challenge, name, data=SOURCE, helper=False, file='Solution/Main.lean')
     return result
 
 
-def wave_one():
+def wave_one(index):
     names = ['w1_falsifier_20.json', 'w1_semantic_queries_20.json']
     hashes = {name: digest((ev.FIXTURES / name).read_bytes()) for name in names}
     items, queries = (json.loads((ev.FIXTURES / name).read_bytes()) for name in names)
@@ -82,9 +87,9 @@ def wave_one():
     old = {sources[0]: 'b08a089961e25ba2894721488f4d4d64605852e533a612db49e9daa6ed602ad3',
            sources[1]: '1f4b14c7485d069e7ff956b7fe9a8b7692ab1842cf79b3e4d6501619990d7c56'}
     active = {'a': 'active', 'b': 'active', 'c': 'active'}
-    g = dict(tree_sha256=sha('w1'), fixtures_sha256=hashes, semantic_receipt_sha256=sha('index'),
+    g = dict(tree_sha256=sha('w1'), fixtures_sha256=hashes, semantic_receipt_sha256=sha(index),
              baseline=dict(commit='fe4f429a8fc025f4545b367d0ce6bb10167dad10', binary_sha256=sha('old'), source_sha256=old),
-             candidate=dict(commit=REV, binary_sha256=sha('new'),
+             candidate=dict(commit=REV, binary_sha256=digest(b'candidate'),
                             source_sha256={k: digest((ROOT / k).read_bytes()) for k in sources}),
              restart_parity=dict(nodes_control=active, nodes_with_warning=active.copy(), pruned_control=0, pruned_with_warning=0,
                                  evidence=dict(Test='TestV4WarningRestartParity', Action='pass', Elapsed=0.5)),
@@ -152,8 +157,8 @@ def universal():
         elif name == ev.QUASAR_RUN:
             entry['audit_receipt_sha256'] = ev.QUASAR_AUDIT
             entry['proof_envelope_sha256'] = sha('archive-envelope')
-            entry['solution_files'] = [dict(path='Solution/Main.lean', loc=217, sha256=sha('Main'))] + [
-                dict(path=f'Solution/Q{i}.lean', loc=215, sha256=sha(i)) for i in range(8)]
+            entry['solution_files'] = [dict(path='Solution/Main.lean', loc=217, sha256=digest(b'line\n' * 217))] + [
+                dict(path=f'Solution/Q{i}.lean', loc=215, sha256=digest(b'line\n' * 215)) for i in range(8)]
         result['archival_replay'].append(entry)
     return result
 
@@ -162,7 +167,7 @@ def proof(case, name):
     run = 'new-' + case
     challenge = ev.PROOFS[case]
     mode = {'case2a': 'fast_pass', 'case3': 'imported_verified'}.get(case, 'blueprint_portfolio')
-    a = audit(challenge, name, b'line\n' * 1743 if case == 'case3' else SOURCE)
+    a = audit(challenge, name, {'case2b': LEAF_SOURCE, 'case3': b'line\n' * 1743}.get(case, SOURCE))
     p = dict(schema_version='ar.proof_provenance.v2', engine_version='0.5.0', run_id=run, challenge_sha256=challenge,
              prover_family='openai', strategist_family='', contributing_families=['openai'], stage_4_mode=mode,
              status='proved', authoritative=True, ledger_head_seq=1, ledger_head_sha256=sha('head'),
@@ -172,6 +177,19 @@ def proof(case, name):
     return dict(run_id=run, mode='STANDARD', proof_envelope={'provenance': p}, audit_receipt=dict(passed=True, receipt=a),
                 pipeline_check=dict(command='pipeline-check --through-stage 5', run_id=run,
                                     report=dict(mode='live', status='PASS', through_stage=5)))
+
+
+def winning_graph():
+    nodes = []
+    for line, name in enumerate(('lemma1', 'btn_aro2_ellipsoidal_aarc_duality'), 2):
+        decl = 'Solution.Main.' + name
+        nodes.append(dict(id='lean:' + decl, name=decl, kind='theorem', file='Solution/Main.lean',
+                          start=line, end=line, deps=[], node_revision=1, lean_statement_sha256=sha(name),
+                          blueprint_id='', lean_decl_id=decl, parent_node_id='', depth=0, status='verified',
+                          branch_id='', critical=line == 3, live_source_path='04_proof/Solution/Main.lean',
+                          source_sha256=digest(LEAF_SOURCE), sorry_count=0, obstruction_ids=[], vault_ref='', updated_utc=NOW))
+    return dict(schema_version='ar.proof_graph.v1', graph_version=3, checkpoint_event='proof_verified',
+                phase='verified', max_concurrent_lean_procs=1, nodes=nodes)
 
 
 def ledger_event(g, event, role, tab='', epoch=1, family='openai', **extra):
@@ -218,7 +236,15 @@ class TestRelease(unittest.TestCase):
         cls.seal(btn)
         identity = dict(git_head_sha=REV, engine_version='0.5.0', policy_sha256=sha(cls.policy),
                         binary_sha256=digest(b'candidate'))
-        gates = dict(identity=identity, case1=wave_one(), case2a=btn, case2b=cls.leaf(), case3=cls.quasar(),
+        receipt = dict(manifest_sha256=ev.w1.MANIFEST, mathlib_rev=ev.w1.REV, embed_model_sha256=ev.w1.MODEL,
+                       embed_model_id='Xenova/bge-small-en-v1.5', embed_model_rev='ea104dacec62c0de699686887e3f920caeb4f3e3',
+                       dims=384, quantization='int8_symmetric_unit_norm', row_count=219712, prelude_sha256=sha('prelude'),
+                       declarations_sha256=sha('decls'), vectors_sha256=sha('vectors'), sqlite_sha256=sha('sqlite'),
+                       loogle_sqlite_sha256=sha('loogle'))
+        cls.index = dict(schema_version='ar.semantic_index_envelope.v1', receipt=receipt)
+        cls.index['signature'] = cls.sign('semantic-index', cls.index)
+        put(cls.tmp / 'mathlib-index' / (ev.w1.SEMANTIC + '.receipt.json'), cls.index)
+        gates = dict(identity=identity, case1=wave_one(cls.index), case2a=btn, case2b=cls.leaf(), case3=cls.quasar(),
                      case4=cls.moonshot(), universal=universal())
         cls.manifest = ev.evaluate(gates, REV, cls.policy)
 
@@ -249,6 +275,7 @@ class TestRelease(unittest.TestCase):
             p.update(ledger_head_seq=len(g['run_ledger']), ledger_head_sha256=prev)
         if 'colab_egress' in g:
             p['colab_egress_sha256'] = digest(lines(g['colab_egress']))
+            p['proof_graph_sha256'] = sha(g['proof_graph'])
         if 'simplify_receipt' in g:
             p['simplify_receipt_sha256'] = sha(g['simplify_receipt'])
         p['audit_receipt_sha256'] = sha(g['audit_receipt']['receipt'])
@@ -259,9 +286,12 @@ class TestRelease(unittest.TestCase):
     def leaf(cls, attempts=((LARGE, True),)):
         g = proof('case2b', 'btn_aro2_ellipsoidal_aarc_duality')
         run = g['run_id']
-        g.update(mathlib_semantic=dict(run_id=run, command='mathlib-semantic', exit_code=0, receipt_sha256=sha('index'),
-                                      query_sha256=sha('query'), results_sha256=sha('results'), result_count=10),
-                 leaf_audits={}, colab_egress=[])
+        query = 'dual norm'
+        hits = [dict(name='norm_nonneg', module='Mathlib', signature='0 ≤ ‖x‖', line=1, score=1, sources=['semantic'])]
+        g.update(mathlib_semantic=dict(run_id=run, command='mathlib-semantic', exit_code=0, receipt_sha256=sha(cls.index),
+                                      query=query, query_sha256=digest(query.encode()), hybrid=True, results=hits,
+                                      results_sha256=sha(hits), result_count=1), semantic_index=deepcopy(cls.index),
+                 proof_graph=winning_graph(), leaf_audits={}, colab_egress=[])
         p = g['proof_envelope']['provenance']
         p['open_prover_models'] = []
         ledger_event(g, 'contributor_enrolled', 'formalizer', epoch=0)
@@ -290,14 +320,15 @@ class TestRelease(unittest.TestCase):
                          effective_dtype='fp8_per_tensor')
             session = dict(schema_version='ar.colab_egress.v1', run_id=run, epoch=1, session_name=name,
                            allow_colab_prover=True, authorization_source='cli_flag', **model)
-            leaf = dict(call_id=call, branch_id='b01', node_id='lemma1', node_revision=1, leaf_decl='Solution.Main.lemma1',
+            leaf = dict(call_id=call, branch_id='b01', node_id='b01:Solution/Main.lean#Solution.Main.lemma1',
+                        node_revision=1, leaf_decl='Solution.Main.lemma1',
                         goal_sha256=spec['lean_statement_sha256'])
             intent = dict(phase='intent', sanitized_ok=True, prompt_sha256=sha('prompt'),
                           worker_script_sha256=digest((ROOT / 'scripts/ar-colab-worker.py').read_bytes()),
                           timestamp_utc='2026-12-21T11:59:55Z', **session, **leaf)
             complete = dict(intent, phase='complete', timestamp_utc=NOW, elapsed_ms=5000, candidates_returned=16,
                             candidates_attempted_compile=1)
-            files = dict(candidate_sha256=sha('candidate'), assembled_file='Solution/Main.lean', assembled_file_sha256=digest(SOURCE))
+            files = dict(candidate_sha256=sha('candidate'), assembled_file='Solution/Main.lean', assembled_file_sha256=digest(LEAF_SOURCE))
             if solved:
                 a = dict(schema_version='ar.leaf_audit_receipt.v1', run_id=run, round=0, candidate_index=0,
                          isolated_passed=True, assembled_passed=True, sorry_before=1, sorry_after=0,
@@ -311,6 +342,7 @@ class TestRelease(unittest.TestCase):
             for event, record in [('open_prover_attempt', complete), ('colab_session_settled', settle)]:
                 record['egress_event_sha256'] = sha(record)
                 ledger_event(g, event, 'leaf-prover', name, family='', artifact_sha256=record['egress_event_sha256'])
+                g['run_ledger'][-1]['timestamp_utc'] = record['timestamp_utc']
             g['colab_egress'].extend([intent, complete, settle])
             bindings = []
             if solved:
@@ -410,7 +442,8 @@ class TestRelease(unittest.TestCase):
     def replay(self, m, pin=None):
         path = self.tmp / 'manifest.json'
         put(path, m)
-        with patch.object(ev, 'head', return_value=REV), redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+        with patch.object(ev, 'head', return_value=REV), patch.object(ev, 'compile_lean'), \
+                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
             return ev.main(['--validate-manifest', str(path), '--clearance-policy', str(self.policy_path),
                             '--evidence-sha256', pin or digest(path.read_bytes())])
 
@@ -434,7 +467,10 @@ class TestRelease(unittest.TestCase):
 
     def test_full_manifest_recomputed(self):
         m = deepcopy(self.manifest)
-        self.assertIs(ev.validate_manifest(m, REV, self.policy)['passed'], True)
+        with patch.object(ev, 'compile_lean') as replay:
+            self.assertIs(ev.validate_manifest(m, REV, self.policy)['passed'], True)
+            self.assertEqual(replay.call_count, 3)
+            self.assertEqual(replay.call_args.args[3], 'Solution.Vault.transfer.fact')
         self.assertEqual(ev.evaluate(m['gates'], REV, self.policy), m)
         self.assertEqual(self.replay(m), 0)
         self.assertEqual(m['schema_version'], 'ar.v050_acceptance_manifest.v1')
@@ -453,6 +489,7 @@ class TestRelease(unittest.TestCase):
                       ('schema_version', 'ar.w2_acceptance_manifest.v1'), ('git_head_sha', 'e'*40),
                       ('engine_version', '0.5.0.dev2'), ('gates/extra', {}), ('gates/identity/git_head_sha', 'e'*40),
                       ('gates/identity/policy_sha256', sha('untrusted')), ('gates/case2a/run_id', 'new-case2b'),
+                      ('gates/case1/candidate/binary_sha256', sha('another build')),
                       ('gates/case2b/mathlib_semantic/run_id', 'new-case4'), ('metrics/case3/loc_after', 1700)] +
                      [('gates/' + k, None) for k in ev.GATES.split()])
         self.assertNotEqual(self.replay(self.manifest, sha('other')), 0)
@@ -501,6 +538,97 @@ class TestRelease(unittest.TestCase):
                 g['audit_receipt']['receipt'].update(change)
                 self.seal(g)
                 self.reject(m)
+
+    def test_signed_index_and_observed_semantic_query(self):
+        self.changes([('gates/case2b/' + path, value) for path, value in [
+            ('mathlib_semantic/query', 'substitution'), ('mathlib_semantic/results/0/name', 'stale'),
+            ('mathlib_semantic/result_count', 2), ('mathlib_semantic/hybrid', 1),
+            ('semantic_index/signature', 'untrusted'), ('semantic_index/receipt/row_count', 1)]])
+        for key in ('manifest_sha256', 'mathlib_rev', 'embed_model_sha256'):
+            m = deepcopy(self.manifest)
+            g = m['gates']['case2b']
+            env = g['semantic_index']
+            env['receipt'][key] = sha('stale')[:len(env['receipt'][key])]
+            env['signature'] = self.sign('semantic-index', env)
+            g['mathlib_semantic']['receipt_sha256'] = m['gates']['case1']['semantic_receipt_sha256'] = sha(env)
+            self.reject(m)
+
+    def test_resigned_leaf_requires_a_verified_declaration_not_just_a_file(self):
+        for change in [dict(name='other', lean_decl_id='other'), dict(status='superseded'), dict(kind='def'),
+                       dict(sorry_count=1), dict(live_source_path='04_proof/.branches/b02/Solution/Main.lean')]:
+            with self.subTest(change=change):
+                m = deepcopy(self.manifest)
+                g = m['gates']['case2b']
+                g['proof_graph']['nodes'][0].update(change)
+                self.seal(g)
+                self.reject(m)
+        for change in [dict(sorry_before=2, sorry_after=1), dict(verified_utc='2026-12-21T11:00:00Z'),
+                       dict(node_id='b02:other')]:
+            with self.subTest(change=change):
+                m = deepcopy(self.manifest)
+                g = m['gates']['case2b']
+                receipt, = g['leaf_audits'].values()
+                receipt.update(change)
+                g['leaf_audits'] = {sha(receipt) + '.json': receipt}
+                intent, complete, _ = g['colab_egress']
+                binding, = g['proof_envelope']['provenance']['open_prover_models'][0]['verified_leaf_bindings']
+                intent['node_id'] = complete['node_id'] = binding['node_id'] = receipt['node_id']
+                complete['local_audit_receipt_sha256'] = binding['local_audit_receipt_sha256'] = sha(receipt)
+                complete.pop('egress_event_sha256')
+                h = sha(complete)
+                g['run_ledger'][-2]['artifact_sha256'] = complete['egress_event_sha256'] = binding['egress_event_sha256'] = h
+                self.seal(g)
+                self.reject(m)
+
+    def test_shared_wave2_acyclic_publication_vector(self):
+        # Same public test seed, timestamps and omitted-zero wire as
+        # internal/proof/{schemas,commit,leaf_prover}_test.go. This 8B
+        # interoperability vector never substitutes for the 32B release gate.
+        put(self.tmp / 'zero.der', bytes.fromhex('302e020100300506032b657004220420') + bytes(32))
+        self.openssl('pkey', '-inform', 'DER', '-in', 'zero.der', '-out', 'vector')
+        pub = self.openssl('pkey', '-in', 'vector', '-pubout', '-outform', 'DER')[-32:]
+        now = '2026-12-01T12:00:00Z'
+        name = 'ar-leaf-run00001-call0001'
+        model = dict(model_repo=TINY[0], model_revision_sha=TINY[1], gpu='L4', effective_dtype='fp8_per_tensor')
+        leaf = dict(call_id='call0001', branch_id='b01', node_id='leaf', node_revision=1,
+                    leaf_decl='Solution.Main.t0', goal_sha256=digest(b'True'))
+        session = dict(schema_version='ar.colab_egress.v1', run_id='run', epoch=1, session_name=name,
+                       allow_colab_prover=True, authorization_source='intake_opt_in', **model)
+        intent = dict(phase='intent', sanitized_ok=True, prompt_sha256=digest(b'{}'), worker_script_sha256=digest(b'print(0)\n'),
+                      timestamp_utc='2026-12-01T11:59:40Z', **leaf, **session)
+        a = dict(schema_version='ar.leaf_audit_receipt.v1', run_id='run', round=0, candidate_index=0,
+                 candidate_sha256=digest(b'trivial'), assembled_file='Solution/Main.lean',
+                 assembled_file_sha256=digest(b'theorem t0 : True := trivial -- 1\n'), sorry_before=1, sorry_after=0,
+                 isolated_passed=True, assembled_passed=True, axioms=[], verified_utc=now, **leaf, **model)
+        self.assertEqual(ev.sha(a), '81eab8d206675e57f15f778c5ea620491ccd4494914011ebf56c542d5825b100')
+        complete = dict(intent, phase='complete', candidates_returned=16, candidates_attempted_compile=1,
+                        candidates_verified=1, selected_candidate_index=0, local_audit_receipt_sha256=sha(a),
+                        timestamp_utc=now, elapsed_ms=20000)
+        settled = dict(phase='session_settled', session_started_utc='2026-12-01T11:59:00Z',
+                       session_stopped_utc='2026-12-01T12:00:00.000000001Z', elapsed_sec=61,
+                       conservative_rate_mcu_per_hr=3000, start_balance_mcu=100000, stop_balance_mcu=99980,
+                       session_cu_milli=51, timestamp_utc='2026-12-01T12:00:01Z', **session)
+        complete['egress_event_sha256'] = sha(complete)
+        settled['egress_event_sha256'] = sha(settled)
+        self.assertEqual(ev.w2.event_digest(complete), '1fdde069068c397685e2b32cc604d7f9668253b4dc5e91f92a91e6b816facd1e')
+        self.assertEqual(ev.w2.event_digest(settled), '3717577860b64de36747eb91243b3c8b856945aa2e7134c71b0d95f44fdfa983')
+        self.assertEqual(ev.w2.settlement(settled), 51)
+        self.assertEqual(digest(lines([intent, complete, settled])), 'd2b218a6bc2d8c16b00b58c4bb13cc3b47a9670e1e4942d842c9173e557b3efc')
+        binding = ev.w2.verified_leaf(complete, {sha(a) + '.json': a})
+        self.assertEqual(ev.sha(binding), '1b312987b3613992bfb7153795fd14e546b21ade9eb3113e14361ae1db3c6e37')
+        g = dict(run_id='run')
+        ledger_event(g, 'contributor_enrolled', 'formalizer', epoch=0)
+        ledger_event(g, 'epoch_reserved', 'blueprint_portfolio', family='')
+        for event, record in [('open_prover_attempt', complete), ('colab_session_settled', settled)]:
+            ledger_event(g, event, 'leaf-prover', name, family='', artifact_sha256=record['egress_event_sha256'])
+        prev = ''
+        for seq, e in enumerate(g['run_ledger'], 1):
+            e.update(seq=seq, prev_entry_sha256=prev, timestamp_utc=now if seq < 4 else settled['timestamp_utc'])
+            e['signature'] = self.sign('run-ledger', e, key='vector')
+            ev.w2.ledger_entry(e, pub)
+            prev = sha(e)
+        self.assertEqual(sha(g['run_ledger'][2]), '24ac99415ee4d757c17ebdee481381a6ace83cf41b8db0a6cdb25d4394e02e06')
+        self.assertEqual(prev, 'fba68e320748ae84e9763d51763f21e5ab8f62a47ed2692f532ddc47477d0e56')
 
     def test_only_32b_winning_leaf_counts(self):
         for attempts in [((TINY, True),), ((LARGE, False), (TINY, True)), ((LARGE, False),)]:
@@ -612,6 +740,40 @@ class TestRelease(unittest.TestCase):
                 m['gates']['case4']['export_docx']['decision_sha256'] = sha(decision)
                 self.reject(m)
 
+    def test_vault_kernel_replay_is_mandatory_even_with_all_green_claims(self):
+        m = deepcopy(self.manifest)
+        g = m['gates']['case4']
+        v = g['vault']
+        # A valid long statement with an immediate rfl proof. Recommit the
+        # source, receipt, index and probe to exercise the actual replay gate.
+        source = '''import Challenge
+namespace Solution.Vault.transfer
+theorem fact
+    (T : ℕ)
+    (π : (Fin T → ℝ) → Fin T → ℝ)
+    (h : Challenge.IsStatic T π) :
+    π = π := by
+  have h1 : π = π := rfl
+  have h2 : π = π := h1
+  exact h2
+end Solution.Vault.transfer
+'''
+        decl = v['receipt']['audit']['target_decl']
+        challenge = (ev.FIXTURES / 'case4_aro_moonshot.lean').read_bytes()
+        loc, probe = ev.lemma_probe(source, decl, challenge)
+        self.assertGreaterEqual(loc, 8)
+        v['source'] = source
+        v['probe'].update(loc=loc, probe_sha256=digest(probe.encode()))
+        h = digest(source.encode())
+        v['receipt']['audit']['solution_files'][0].update(sha256=h, loc=len(source.splitlines()))
+        v['index']['entries'][0].update(source_sha256=h, original_sha256=h, receipt_sha256=sha(v['receipt']))
+        g['proof_envelope']['provenance']['lemma_vault_index_sha256'] = sha(v['index'])
+        self.seal(g)
+        with patch.object(ev, 'compile_lean', side_effect=[None, None, ValueError('rfl solved')]) as lean:
+            with self.assertRaisesRegex(ValueError, 'rfl solved'):
+                ev.validate_manifest(m, REV, self.policy)
+            self.assertEqual(lean.call_args.args[1], probe)
+
     def test_vault_comments_do_not_pad_or_supply_challenge_references(self):
         challenge = (ev.FIXTURES / 'case4_aro_moonshot.lean').read_bytes()
         decl = 'Solution.Vault.transfer.fact'
@@ -619,7 +781,7 @@ class TestRelease(unittest.TestCase):
         self.assertEqual(loc, 8)
         for tactic in ev.TACTICS:
             self.assertIn(f'fail_if_success (solve | {tactic})', probe)
-        for source in (VAULT.replace('Challenge.', 'Other.') + '-- Challenge.IsStatic\n',
+        for source in ('#exit\n' + VAULT, VAULT.replace('Challenge.', 'Other.') + '-- Challenge.IsStatic\n',
                        'theorem fact : Challenge.IsStatic 0 id := by\n' + '-- filler\n' * 10 + '  simp\n'):
             with self.assertRaises(ValueError):
                 ev.lemma_probe(source, decl, challenge)
@@ -659,12 +821,24 @@ class TestRelease(unittest.TestCase):
         gates = deepcopy(self.manifest['gates'])
         w = gates['case1']
         folder = root / 'w1'
+        checks = dict(trust_init=dict(scope='ephemeral', unchanged_keys=6,
+                                      runner_sha256=digest((ROOT / 'scripts/ar-proof-runner.py').read_bytes())),
+                      offline_bwrap=dict(Test='TestHostSemanticMathlibPinnedModel', Action='pass', Elapsed=0.25))
+        for key, reason in [('dirty_source', 'dirty or untracked Mathlib working tree'),
+                            ('coordinated_vectors', 'semantic sqlite digest rejected'),
+                            ('unsigned_substitution', 'semantic receipt rejected'),
+                            ('fabricated_row', 'lexical inventory digest rejected'),
+                            ('deleted_final_match', 'lexical inventory digest rejected')]:
+            checks[key] = dict(exit=2, reason=reason)
+        verdicts = {side: dict(Counter(pair[side]['screen']['verdict'] for pair in w['screens'].values()))
+                    for side in ('baseline', 'candidate')}
         summary = dict(passed=True, full_run=True, release_eligible=True, candidate=w['candidate'], baseline=w['baseline'],
                        fixtures_sha256=w['fixtures_sha256'], evaluator_sha256=digest((ROOT / 'scripts/ar-w1-eval.py').read_bytes()),
                        falsifier=dict(restart_parity=w['restart_parity'], passed=True, verified_hard_prunes=['F1', 'F2'],
-                                      soft_warnings=['D1'], unsupported_rate=0.2, false_hard_prunes=[]),
+                                      soft_warnings=['D1'], defects_warned=['D1'], verdicts=verdicts,
+                                      unsupported_rate=0.2, false_hard_prunes=[]),
                        semantic=dict(self.manifest['metrics']['case1']['semantic'], receipt_sha256=w['semantic_receipt_sha256'],
-                                     passed=True, row_count=219712))
+                                     passed=True, checks=checks, row_count=219712))
         put(folder / 'w1_eval_summary.json', summary)
         for name, pair in w['screens'].items():
             for side, result in pair.items():
@@ -686,18 +860,25 @@ class TestRelease(unittest.TestCase):
             g.pop('pipeline_check')
             put(stage / 'proof_provenance.json', g.pop('proof_envelope'))
             put(run / '05_verify/audit-receipt.json', g.pop('audit_receipt')['receipt'])
-            put(stage / 'Solution/Main.lean', b'line\n' * 1743 if case == 'case3' else SOURCE)
+            put(stage / 'Solution/Main.lean', {'case2b': LEAF_SOURCE, 'case3': b'line\n' * 1743}.get(case, SOURCE))
             for key in ('run_ledger', 'colab_egress'):
                 if key in g:
                     put(stage / (key + '.jsonl'), lines(g.pop(key)))
             if case == 'case2b':
+                g.pop('semantic_index')
+                g['mathlib_semantic'].pop('results')
+                put(stage / 'proof_graph.json', g.pop('proof_graph'))
                 for key in ('leaf_audits', 'critic_reviews'):
                     for name, value in g.pop(key).items():
                         put(stage / key / name, value)
                 put(stage / 'blueprint_plan.json', dict(branches=[g.pop('committed_branch')]))
             elif case == 'case3':
+                for field in ('protected_public_decls_before', 'protected_public_decls_after', 'metric'):
+                    g.pop(field)
                 put(stage / 'simplify_receipt.json', g.pop('simplify_receipt'))
             elif case == 'case4':
+                g['colab'].pop('boundary')
+                g['colab'].pop('usage')
                 v = g['vault']
                 vault = stage / 'lemma_vault'
                 put(vault / 'index.json', v.pop('index'))
@@ -714,7 +895,12 @@ class TestRelease(unittest.TestCase):
                 put(round_dir / 'snapshot/table_metrics.json', b'metrics')
                 g.pop('export_docx')
                 g.pop('stage7')
-        gates['universal'].pop('archival_replay')
+        put(root / 'archive-manifest.json', encode('manifest'))
+        for entry in gates['universal'].pop('archival_replay'):
+            run = root / 'runs' / entry['run_id']
+            put(run / 'id', entry['run_id'])
+            for f in entry.get('solution_files', []):
+                put(run / '04_proof' / f['path'], b'line\n' * f['loc'])
         put(root / 'measurements.json', gates)
         put(root / 'candidate', b'candidate')
         (root / 'candidate').chmod(0o700)
@@ -739,6 +925,13 @@ class TestRelease(unittest.TestCase):
                 return b'checked, 0 violations'
             if args[1] == 'version':
                 return f'autoresearcher 0.5.0 ({REV})'.encode()
+            if args[1] == 'mathlib-semantic':
+                self.assertIn('--query=dual norm', args)
+                return encode(gates['case2b']['mathlib_semantic']['results'])
+            if args == ('colab', 'usage'):
+                return b'Current balance: 1750.00 compute units\nUsage rate: 0/hr\nActive assignments: 0\n'
+            if args == ('colab', 'sessions'):
+                return b'No active sessions found on server.\n'
             if args[1] == 'pipeline-check':
                 self.assertIn('--json', args)
                 self.assertEqual(args[2], '--through-stage')
@@ -752,9 +945,23 @@ class TestRelease(unittest.TestCase):
             put(args[args.index('--out') + 1], b'docx')
             return encode(gates['case4']['export_docx'])
 
+        def archive_snapshot(args):
+            entries = deepcopy(gates['universal']['archival_replay'])
+            for entry in entries:
+                tree = ev.tree_sha256(args.runs_dir / entry['run_id'])
+                entry.update(tree_sha256_before=tree, tree_sha256_after=tree)
+            return entries
+
+        def measured(trees):
+            self.assertEqual([len(trees[s]) for s in ('before', 'after')], [9, 1])
+            decls = {'Solution/Main.lean\x00Solution.Main.quasar': dict(Kind='theorem', Visibility='public',
+                     InterfaceFingerprint='quasar : Bound', ActiveContextFingerprint='')}
+            return dict(before=dict(loc=1937, count=30, decls=decls), after=dict(loc=1743, count=25, decls=deepcopy(decls)),
+                        boundary=gates['case4']['colab']['boundary'])
+
         with tempfile.TemporaryDirectory() as tmp, patch.object(ev, 'head', return_value=REV), \
                 patch.object(ev, 'intake', side_effect=intake), patch.object(ev, 'compile_lean') as lean, \
-                patch.object(ev, 'archives', return_value=gates['universal']['archival_replay']), \
+                patch.object(ev, 'archives', side_effect=archive_snapshot), patch.object(ev, 'measure_go', side_effect=measured) as probe, \
                 patch.object(ev, 'command', side_effect=execute) as cli, \
                 redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
             root = Path(tmp)
@@ -771,7 +978,14 @@ class TestRelease(unittest.TestCase):
             self.assertEqual(self.replay(result), 0)
             stage = root / 'runs/new-case2b/04_proof'
             original = output.read_bytes()
-            for artifact in [stage / 'run_ledger.jsonl', next((stage / 'leaf_audits').iterdir()),
+            drift = measured(probe.call_args.args[0])
+            next(iter(drift['after']['decls'].values()))['InterfaceFingerprint'] = 'changed'
+            probe.side_effect = None
+            probe.return_value = drift
+            self.assertNotEqual(ev.main(args), 0)
+            probe.side_effect = measured
+            self.assertEqual(output.read_bytes(), original)
+            for artifact in [stage / 'run_ledger.jsonl', stage / 'proof_graph.json', next((stage / 'leaf_audits').iterdir()),
                              stage.parent / '05_verify/audit-receipt.json', root / 'runs/new-case4/01_intake/Challenge.lean']:
                 raw = artifact.read_bytes()
                 put(artifact, raw + b' ')
@@ -780,6 +994,34 @@ class TestRelease(unittest.TestCase):
                 put(artifact, raw)
             put(root / 'measurements.json', b'{}')
             self.assertNotEqual(ev.main(args), 0)
+
+    def test_live_usage_requires_unambiguous_zero_inventory(self):
+        usage = b'Current balance: 1545.1239 compute units\nUsage rate: 0/hr\nActive assignments: 0\n'
+        empty = b'[colab] No active sessions found on server.\n'
+        with patch.object(ev, 'command', side_effect=[usage, empty]):
+            self.assertEqual(ev.live_usage()['balance_mcu'], 1545123)
+        for observations in ([usage, b''], [usage, b'[?] unknown'], [usage, empty + b'[orphan]'],
+                             [usage.replace(b'assignments: 0', b'assignments: 1'), empty], [usage + usage, empty]):
+            with self.subTest(observations=observations), patch.object(ev, 'command', side_effect=observations):
+                with self.assertRaises(ValueError):
+                    ev.live_usage()
+
+    def test_production_measurement_uses_real_public_interface_and_selector(self):
+        raw = b'namespace Solution.Main\ndef x : Nat := 1\ntheorem quasar : x = x := by rfl\nend Solution.Main\n'
+        result = ev.measure_go({'before': {'Solution/Main.lean': raw},
+                                'after': {'Solution/Main.lean': raw.replace(b':= 1', b':= 2')}})
+        self.assertEqual(result['before']['loc'], 4)
+        self.assertEqual(result['before']['count'], 2)
+        self.assertNotEqual(result['before']['decls'], result['after']['decls'])
+        matrix = json.loads((ROOT / 'internal/proof/colab_runtime_matrix.json').read_bytes())
+        live = matrix['tiers']['tier_32b']['preflight_status'] == 'verified_live'
+        self.assertEqual(result['boundary'], [{'balance_mcu': 1375000, 'tier': 'tier_8b'},
+                                              {'balance_mcu': 1375010, 'tier': 'tier_32b' if live else 'tier_8b'}])
+        if not live:
+            cu = deepcopy(self.manifest['gates']['case4']['colab'])
+            cu['boundary'] = result['boundary']
+            with self.assertRaises(ValueError):
+                ev.colab(cu)
 
     def test_tree_hash_covers_empty_entries_and_rejects_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:

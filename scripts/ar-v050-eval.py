@@ -8,8 +8,12 @@ Collection: --evidence-dir DIR --evidence-sha256 PIN [--runs-dir RUNS]
   (tree_sha256 of DIR/w1, a complete ar-w1-eval.py output), case2a, case2b,
   case3, case4 and universal.
   Each proof case pins run_id and proof_envelope_sha256 plus the measurements
-  checked below (wall times, semantic tool use, public fingerprints, CU recovery
-  and Vault slug). See engine/tests/test_v050_eval.py for the full input shape.
+  checked below (wall times, observed semantic query and result hashes, CU
+  recovery and Vault slug). Collection replays the query against the signed
+  index, measures both Quasar trees with the checkout's Go implementation,
+  checks the CU boundary and reads live `colab usage` and `colab sessions`.
+  No run may supply public fingerprints, a kernel report or a CLI exit code
+  in lieu of these checks. See engine/tests/test_v050_eval.py for input shape.
   RUNS defaults to DIR/runs. Supply DIR/archive-manifest.json and, where needed,
   DIR/legacy/<id>.json. The checker reads actual runs, verifies the candidate
   binary, calls pipeline-check, replays Lean probes, table-check and export-docx,
@@ -18,12 +22,15 @@ Collection: --evidence-dir DIR --evidence-sha256 PIN [--runs-dir RUNS]
 Replay: --validate-manifest FILE --evidence-sha256 PIN
   PIN is now the receipt SHA-256 printed by successful collection, retained
   outside the manifest. This authenticates even unsigned host measurements and
-  CLI reports. Replay rechecks the joins and signatures against external trust;
-  it neither refreshes admission nor grants compute authority.
+  CLI reports. Replay rechecks the joins and signatures against external trust
+  and reruns the local kernel probes in the pinned Lean sandbox. It neither
+  refreshes admission nor grants compute authority.
 """
 
 import argparse
 import base64
+from collections import Counter
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import math
@@ -160,7 +167,9 @@ def audit(a, challenge, helper=False):
             a['challenge_sha256'] == challenge and a['status'] == 'verified' and a['failure_code'] == '' and
             a['sandbox_backend'] == 'bwrap-unshare-net' and all(a[k] is True for k in
             ('comparator_pass', 'leanchecker_pass', 'sandbox_enforced')), 'failed kernel audit')
-    require(Path(a['challenge_path']).name == 'Challenge.lean' and re.search(r'\b4\.35\.', a['lean_version']))
+    path = Path(a['challenge_path'])
+    require(not path.is_absolute() and path.name == 'Challenge.lean' and '..' not in path.parts and
+            not set('\\%\x00') & set(str(path)) and re.search(r'\b4\.35\.', a['lean_version']))
     integer(a['sorry_count'], 0, 0)
     integer(a['elapsed_ms'])
     stamp(a['timestamp_utc'])
@@ -171,7 +180,8 @@ def audit(a, challenge, helper=False):
         if 'expected_type_sha256' in a:
             hex_hash(a['expected_type_sha256'])
     else:
-        require('expected_type_sha256' not in a and text(a['target_decl']) and text(a['resolved_proof_decl']) and
+        target, resolved = text(a['target_decl']), text(a['resolved_proof_decl'])
+        require('expected_type_sha256' not in a and (resolved == target or resolved.endswith('.' + target)) and
                 a['resolved_goal_decl'] in (text(a['challenge_decl']), 'Challenge.' + a['challenge_decl']))
     return file_inventory(a['solution_files'])
 
@@ -198,6 +208,10 @@ def screen(item, data, candidate):
             s['solver_backend'] in ('', 'numeric', 'z3', 'sympy', 'plausible', 'finite_grid'))
     if verdict in ('falsified', 'survived'):
         require(s['sandbox_enforced'] and s['solver_backend'])
+        if verdict == 'survived' or not candidate:
+            require(s['solver_backend'] in ('finite_grid', 'z3', 'sympy'))
+        if s['solver_backend'] == 'finite_grid':
+            integer(s['evaluated_feasible_points'], 1)
         hex_hash(s['ir_sha256'])
     warnings = rows(data['warnings'], 0)
     if verdict != 'falsified':
@@ -220,11 +234,15 @@ def screen(item, data, candidate):
                'expected_type_source solution_source expected_type_sha256 source_sha256 witness verifier_receipt')
         w1.verify_receipt(r, s, spec, lean)
         verifier = r['verifier_receipt']
-        audit(verifier, digest(r['challenge_source'].encode()), helper=True)
+        files = audit(verifier, digest(r['challenge_source'].encode()), helper=True)
+        slug = 'ar_refute_' + spec['lean_statement_sha256'][:8]
+        same(files, {'Solution/Vault/' + slug + '.lean': r['source_sha256']})
+        same(verifier['solution_files'][0]['loc'], physical_loc(r['solution_source'].encode()))
         header = r['expected_type_source'].split('def V6Expected : Prop := ')[0]
         theorem = f"theorem {verifier['target_decl']} : ¬ ({item['lean_statement']}) := by\n"
         require(r['solution_source'].startswith(header + theorem), 'wrong replay theorem')
         sandbox.assert_static_safe(r['solution_source'], label='refutation', allow_sorry=False)
+        require('#exit' not in sandbox.strip_lean_comments_and_strings(r['solution_source']))
     if warnings:
         require(len(warnings) == 1 and 'defect_class' in item and s['sandbox_enforced'])
         w = warnings[0]
@@ -350,6 +368,13 @@ def parent(g, challenge, pub):
     require(len(families) == len(set(families)) and p['prover_family'] in families and
             (families == [p['prover_family']] and p['prover_family'] in ('openai', 'google', 'deepseek') or
              sorted(families) == ['google', 'openai']))
+    if p['stage_4_mode'] == 'imported_verified':
+        same(p['strategist_family'], '')
+    elif g['mode'] == 'BOUNDED_MOONSHOT':
+        require(p['stage_4_mode'] == 'blueprint_portfolio' and p['prover_family'] == 'openai' and
+                p['strategist_family'] == 'google' and sorted(families) == ['google', 'openai'])
+    else:
+        require(families == [p['prover_family']] and p['strategist_family'] in ('', p['prover_family']))
     require(('open_prover_models' in p) == ('colab_egress_sha256' in p))
     if 'open_prover_models' in p:
         identities, calls = [], set()
@@ -386,7 +411,9 @@ def parent(g, challenge, pub):
 
 
 def critic(g, p, pub, policy):
-    entries = {e['artifact_sha256']: e for e in g['run_ledger'] if e['event'] == 'critic_reviewed'}
+    committed = [e for e in g['run_ledger'] if e['event'] == 'critic_reviewed']
+    entries = {e['artifact_sha256']: e for e in committed}
+    require(len(entries) == len(committed), 'duplicate critic commitment')
     reviews, manifest = {}, {}
     for name, r in g['critic_reviews'].items():
         closed(r, 'schema_version run_id wave_epoch lineage_id branch_id revision blueprint_sha256 critic_family '
@@ -442,12 +469,52 @@ def critic(g, p, pub, policy):
     return branch['branch_id'], epoch
 
 
+def verified_declarations(graph, p, files, target):
+    """Only materialized verified declarations count, never historical branch nodes."""
+    closed(graph, 'schema_version graph_version checkpoint_event phase max_concurrent_lean_procs nodes')
+    require(graph['schema_version'] == 'ar.proof_graph.v1' and graph['phase'] == 'verified' and
+            sha(graph) == p['proof_graph_sha256'], 'unbound winning proof graph')
+    integer(graph['graph_version'], 1)
+    integer(graph['max_concurrent_lean_procs'], 0, 3)
+    declarations, ids, materialized = set(), set(), set()
+    for n in rows(graph['nodes']):
+        closed(n, 'id name kind file start end deps node_revision lean_statement_sha256 blueprint_id lean_decl_id '
+               'parent_node_id depth status branch_id critical live_source_path source_sha256 sorry_count '
+               'obstruction_ids vault_ref updated_utc')
+        require(text(n['id']) not in ids and type(n['critical']) is bool)
+        ids.add(n['id'])
+        integer(n['node_revision'], 1)
+        integer(n['depth'], 0, 3)
+        hex_hash(n['lean_statement_sha256'])
+        stamp(n['updated_utc'])
+        for field in ('deps', 'obstruction_ids'):
+            values = rows(n[field], 0)
+            require(len(set(values)) == len(values) and all(text(value) for value in values))
+        if not n['file']:
+            require(n['status'] not in ('verified', 'proved') and not n['source_sha256'] and not n['live_source_path'])
+            continue
+        name, path = text(n['name']), n['file']
+        require(n['status'] == 'verified' and n['lean_decl_id'] == name and n['live_source_path'] == '04_proof/' + path
+                and files[path] == n['source_sha256'] and (path, name) not in materialized)
+        materialized.add((path, name))
+        integer(n['sorry_count'], 0, 0)
+        integer(n['end'], integer(n['start'], 1))
+        if n['kind'] in ('lemma', 'theorem'):
+            declarations.add((path, name))
+    require(all(set(node['deps']) <= ids for node in graph['nodes']), 'unknown proof dependency')
+    require(any(name == target for _, name in declarations), 'missing verified parent declaration')
+    return declarations
+
+
 def egress(g, p, paid, reviewed, files):
     """Reconstruct every model from intents and settled sessions, not model counts."""
     events, audits = rows(g['colab_egress']), g['leaf_audits'].copy()
+    target = g['audit_receipt']['receipt']['resolved_proof_decl']
+    declarations = verified_declarations(g['proof_graph'], p, files, target)
     require(type(audits) is dict and digest(b''.join(canonical(r) + b'\n' for r in events)) == p['colab_egress_sha256'])
     sessions, settled, calls, commitments, models = {}, set(), {}, [], {}
-    winners = []
+    intervals, winners = {}, []
+    billed = {e['artifact_sha256']: e for e in g['run_ledger'] if e['event'] in ('open_prover_attempt', 'colab_session_settled')}
     for r in events:
         phase, name, epoch = r['phase'], r['session_name'], integer(r['epoch'], 1)
         require(r['schema_version'] == 'ar.colab_egress.v1' and r['run_id'] == p['run_id'] and
@@ -463,7 +530,7 @@ def egress(g, p, paid, reviewed, files):
         session = epoch, key, r['authorization_source'], cascade
         require(sessions.setdefault(name, session) == session, 'session identity drift')
         model = models.setdefault(key, {'calls': 0, 'mcu': 0, 'bindings': []})
-        stamp(r['timestamp_utc'])
+        when = stamp(r['timestamp_utc'])
         for k in ('round elapsed_ms elapsed_sec start_balance_mcu stop_balance_mcu ' + w2.COUNTS).split():
             if k in r:
                 integer(r[k], 1)
@@ -472,10 +539,17 @@ def egress(g, p, paid, reviewed, files):
             require(w2.event_digest(r) == r['egress_event_sha256'], 'wrong EventDigest')
             event = 'colab_session_settled' if phase == 'session_settled' else 'open_prover_attempt'
             commitments.append((event, r['egress_event_sha256'], name, epoch))
+            same(billed[r['egress_event_sha256']]['timestamp_utc'], r['timestamp_utc'])
         if phase == 'session_settled':
             model['mcu'] += w2.settlement(r)
+            first, last = intervals[name]
+            require(stamp(r['session_started_utc']) <= first <= last <= stamp(r['session_stopped_utc']),
+                    'inference outside paid session')
             settled.add(name)
             continue
+        first, last = intervals.get(name, (when, when))
+        require(last <= when, 'out-of-order inference')
+        intervals[name] = first, when
         require(phase in ('intent', 'complete') and r['sanitized_ok'] is True and r['worker_script_sha256'] == w2.WORKER_SHA)
         hex_hash(r['goal_sha256'])
         hex_hash(r['prompt_sha256'])
@@ -504,10 +578,27 @@ def egress(g, p, paid, reviewed, files):
             continue
         require(r['candidates_verified'] == 1 and compiled > 0)
         integer(r['selected_candidate_index'], 0, count - 1)
+        local = audits[r['local_audit_receipt_sha256'] + '.json']
         binding = w2.verified_leaf(r, audits)
+        require(stamp(prev['timestamp_utc']) <= stamp(local['verified_utc']), 'audit predates intent')
         model['bindings'].append(binding)
+        path, decl = binding['assembled_file'], binding['leaf_decl']
         if (key[:2] == GOEDEL and (r['branch_id'], epoch) == reviewed and
-                files.get(binding['assembled_file']) == binding['assembled_file_sha256']):
+                files.get(path) == binding['assembled_file_sha256'] and (path, decl) in declarations):
+            # VerifyBranchLeaf counts remaining holes in this exact file. The
+            # audited final file cannot be the result of a partial splice.
+            integer(local['sorry_after'], 0, 0)
+            # Mirror worker.nextLeaf: screened helpers use branch-qualified
+            # identities, while the parent itself can use the target node.
+            ref = binding['node_id']
+            planned = {f"{reviewed[0]}:{n['node_id']}": n for n in g['committed_branch']['nodes']}
+            if ref in planned:
+                node = planned[ref]
+                require(decl == 'Solution.Vault.' + node['node_id'] + '.fact' and
+                        binding['node_revision'] >= node['node_revision'], 'stale planned leaf')
+            else:
+                require((ref == 'target' and decl == target) or ref == reviewed[0] + ':' + path + '#' + decl,
+                        'unbound leaf identity')
             winners.append(binding['call_id'])
     require(not audits and settled == sessions.keys() and all(r['phase'] == 'complete' for r in calls.values()))
     require(paid == commitments and len({c[1] for c in commitments}) == len(paid), 'ledger / egress artifact mismatch')
@@ -518,9 +609,39 @@ def egress(g, p, paid, reviewed, files):
         same(m['cumulative_cu_milli'], model['mcu'])
         require(type(m['cumulative_cu']) in (float, int) and m['cumulative_cu'] == model['mcu'] / 1000)
         same(m['verified_leaves'], len(model['bindings']))
-        same(sorted(m['verified_leaf_bindings'], key=sha), sorted(model['bindings'], key=sha))
+        same(m['verified_leaf_bindings'], sorted(model['bindings'], key=lambda b: b['egress_event_sha256']))
+    cap = 30_000 if g['mode'] == 'STANDARD' else 80_000
+    require(sum(m['mcu'] for m in models.values()) <= cap, 'run CU cap exceeded')
     require(winners, 'no pinned 32B leaf in winning parent audit')
     return winners
+
+
+def semantic_use(g, index_sha, pub):
+    """Join the observed Case 2(b) query to the actual signed Wave 1 index."""
+    envelope = g['semantic_index']
+    closed(envelope, 'schema_version receipt signature')
+    require(envelope['schema_version'] == 'ar.semantic_index_envelope.v1' and sha(envelope) == index_sha)
+    receipt = envelope['receipt']
+    closed(receipt, 'manifest_sha256 mathlib_rev prelude_sha256 declarations_sha256 embed_model_id embed_model_rev '
+           'embed_model_sha256 dims quantization row_count vectors_sha256 sqlite_sha256 loogle_sqlite_sha256')
+    for key, value in receipt.items():
+        if key.endswith('_sha256'):
+            hex_hash(value)
+    require(receipt['manifest_sha256'] == w1.MANIFEST and receipt['mathlib_rev'] == w1.REV and
+            receipt['embed_model_sha256'] == w1.MODEL and receipt['embed_model_id'] == 'Xenova/bge-small-en-v1.5' and
+            receipt['embed_model_rev'] == 'ea104dacec62c0de699686887e3f920caeb4f3e3' and
+            receipt['quantization'] == 'int8_symmetric_unit_norm')
+    same(receipt['dims'], 384)
+    same(receipt['row_count'], w1.CORPUS_ROWS)
+    w2.verify_signature(pub, 'semantic-index', envelope)
+    tool = g['mathlib_semantic']
+    closed(tool, 'run_id command exit_code receipt_sha256 query query_sha256 hybrid results results_sha256 result_count')
+    require(tool['command'] == 'mathlib-semantic' and tool['run_id'] == g['run_id'] and tool['receipt_sha256'] == index_sha)
+    integer(tool['exit_code'], 0, 0)
+    query = text(tool['query']).encode()
+    require(len(query) <= 1024 and digest(query) == tool['query_sha256'] and type(tool['hybrid']) is bool)
+    hits = w1.ranked(canonical(tool['results']), tool['hybrid'], limit=integer(tool['result_count'], 1, 50))
+    same(sha(hits), tool['results_sha256'])
 
 
 def optimization(a, b, index_sha, pub, policy):
@@ -530,15 +651,9 @@ def optimization(a, b, index_sha, pub, policy):
             p['stage_4_mode'] != 'imported_verified', 'not a fresh BTN proof')
     integer(a['warm_solve_ms'], 1, 1_442_000)
     integer(a['cold_provision_ms'], 0)
-    closed(b, CORE + ' mathlib_semantic run_ledger colab_egress leaf_audits critic_reviews committed_branch')
+    closed(b, CORE + ' mathlib_semantic semantic_index run_ledger colab_egress leaf_audits critic_reviews committed_branch proof_graph')
     p, files = parent(b, ARO2, pub)
-    tool = b['mathlib_semantic']
-    closed(tool, 'run_id command exit_code receipt_sha256 query_sha256 results_sha256 result_count')
-    require(tool['command'] == 'mathlib-semantic' and tool['run_id'] == p['run_id'] and tool['receipt_sha256'] == index_sha)
-    integer(tool['exit_code'], 0, 0)
-    integer(tool['result_count'], 1)
-    hex_hash(tool['query_sha256'])
-    hex_hash(tool['results_sha256'])
+    semantic_use(b, index_sha, pub)
     require(digest(read(ROOT / 'scripts/ar-colab-worker.py')) == w2.WORKER_SHA)
     paid = w2.ledger(b['run_ledger'], p, pub)
     reviewed = critic(b, p, pub, policy)
@@ -591,6 +706,8 @@ def quasar(g, pub, baseline):
     require(all(text(f) for f in s['findings_applied']))
     integer(s['tier2_passes'], int(s['outcome'] == 'promoted'), 2)
     require(s['tier2_triggered'] or (s['tier2_passes'] == 0 and s['tier2_loc_before'] <= 300))
+    if s['outcome'] == 'tier1_only':
+        same(s['tier2_loc_after'], s['tier2_loc_before'])
     before = integer(s['tier1_loc_before'], 1937, 1937)
     middle = integer(s['tier1_loc_after'], 1, before)
     same(middle, s['tier2_loc_before'])
@@ -608,7 +725,9 @@ def quasar(g, pub, baseline):
         text(decl['interface_fingerprint'])
         require(type(decl['active_context_fingerprint']) is str)
     # protectedPublicDecls includes private dependencies of public interfaces.
-    require(any(d['visibility'] != 'private' for d in protected.values()))
+    target = g['audit_receipt']['receipt']['resolved_proof_decl']
+    require(any(key.split('\x00')[1] == target and d['visibility'] != 'private' for key, d in protected.items()),
+            'missing protected Quasar target')
     same(g['protected_public_decls_after'], protected)
     return {'loc_before': before, 'loc_after': after, 'net_reduction': (before - after) / before}
 
@@ -622,8 +741,8 @@ def colab(g):
     integer(usage['balance_mcu'], 1)
     integer(usage['active_assignments'], 0, 0)
     stamp(usage['timestamp_utc'])
-    # Test the initial STANDARD selection before any capacity fallback. Units
-    # are milli-CU: a single cent above the threshold is ten, not one, mCU.
+    # Actual STANDARD selection: an unverified 32B preflight falling back to
+    # 8B must not be reported as 32B. One cent is ten, not one, milli-CU.
     same(g['boundary'], [{'balance_mcu': 1_375_000, 'tier': 'tier_8b'},
                          {'balance_mcu': 1_375_010, 'tier': 'tier_32b'}])
     closed(g['recovery'], 'SIGTERM SIGKILL')
@@ -640,6 +759,7 @@ def lemma_probe(source, decl, challenge):
     """Instrument just the authenticated declaration, never a caller's test goal."""
     sandbox.assert_static_safe(source, allow_sorry=False, label='vault')
     mask = sandbox.strip_lean_comments_and_strings(source, preserve_offsets=True)
+    require(not re.search(r'#\s*exit\b', mask), 'early Lean termination')
     names = [item['name'] for item in lsp.screen_files({'Vault.lean': source})]
     require(names.count(decl) == 1)
     commands = list(lsp.COMMAND.finditer(mask))
@@ -673,13 +793,21 @@ def vault(g, p, challenge):
     idx = g['index']
     closed(idx, 'schema_version entries')
     require(idx['schema_version'] == 'ar.lemma_vault.v1' and sha(idx) == p['lemma_vault_index_sha256'])
-    entries = {}
+    entries, decls = {}, set()
     for e in rows(idx['entries']):
         closed(e, 'slug original_slug branch_id decl original_sha256 source_sha256 expected_type_sha256 receipt_sha256')
-        require(re.fullmatch(r'[a-z][a-z0-9_]{0,31}(?:_[0-9a-f]{8})?', e['slug']) and e['slug'] not in entries)
+        original, slug, decl = e['original_slug'], e['slug'], e['decl']
+        require(re.fullmatch(r'[a-z][a-z0-9_]{0,31}', original) and slug not in entries and decl not in decls and
+                re.fullmatch(r'fast_pass|b(?:0[1-9]|[1-9][0-9])', e['branch_id']) and
+                re.fullmatch(r"Solution\.Vault\." + re.escape(slug) + r"(?:\.[a-zA-Z_][a-zA-Z0-9_']*)+", decl))
         for k in ('original_sha256', 'source_sha256', 'expected_type_sha256', 'receipt_sha256'):
             hex_hash(e[k])
-        entries[e['slug']] = e
+        if original == slug:
+            same(e['original_sha256'], e['source_sha256'])
+        else:
+            same(slug, original + '_' + e['original_sha256'][:8])
+        entries[slug] = e
+        decls.add(decl)
     entry = entries[g['slug']]
     r = g['receipt']
     closed(r, 'schema_version expected_type_sha256 audit')
@@ -687,6 +815,9 @@ def vault(g, p, challenge):
             r['expected_type_sha256'] == entry['expected_type_sha256'] and r['audit']['target_decl'] == entry['decl'] and
             entry['decl'].startswith('Solution.Vault.' + g['slug'] + '.') and digest(g['source'].encode()) == entry['source_sha256'])
     same(audit(r['audit'], MOONSHOT, helper=True), {'Solution/Vault/' + g['slug'] + '.lean': entry['source_sha256']})
+    same(r['audit']['solution_files'][0]['loc'], physical_loc(g['source'].encode()))
+    if 'expected_type_sha256' in r['audit']:
+        same(r['audit']['expected_type_sha256'], entry['expected_type_sha256'])
     loc, probe = lemma_probe(g['source'], entry['decl'], challenge)
     same(g['probe'], {'loc': loc, 'probe_sha256': digest(probe.encode()), 'exit_code': 0,
                       'sandbox_enforced': True, 'tactics_solved': {t: False for t in TACTICS}})
@@ -809,8 +940,6 @@ def case4(g, pub, policy):
     challenge = fixture('case4_aro_moonshot.lean', MOONSHOT)
     require(len(challenge) == 3770 and g['mode'] == 'BOUNDED_MOONSHOT')
     p, _ = parent(g, MOONSHOT, pub)
-    require(p['prover_family'] == 'openai' and p['strategist_family'] == 'google' and
-            sorted(p['contributing_families']) == ['google', 'openai'])
     colab(g['colab'])
     vault(g['vault'], p, challenge)
     publication(g, p, pub, policy)
@@ -883,6 +1012,7 @@ def evaluate(gates, revision, policy):
     pub = identity(gates, revision, policy)
     fixture('case2b_btn_aro2.lean', ARO2)
     archive = universal(gates['universal'], revision)
+    same(gates['case1']['candidate']['binary_sha256'], gates['identity']['binary_sha256'])
     metrics = {'case1': case1(gates['case1'], revision), 'case3': quasar(gates['case3'], pub, archive[QUASAR_RUN])}
     case4(gates['case4'], pub, policy)
     metrics['verified_32b_calls'] = optimization(gates['case2a'], gates['case2b'],
@@ -896,6 +1026,11 @@ def validate_manifest(data, revision, policy):
     require(data['schema_version'] == SCHEMA and data['engine_version'] == VERSION and data['git_head_sha'] == revision)
     result = evaluate(data['gates'], revision, policy)
     same(result, data)
+    # A self-consistent probe digest or tactics_solved map cannot establish
+    # that Lean accepted the guards. Never infer tactic failure from errors.
+    gates = result['gates']
+    replay_refutations(gates['case1'], result['metrics']['case1'])
+    probe_vault(gates['case4']['vault'])
     return result
 
 
@@ -935,7 +1070,7 @@ def tree_sha256(root):
     return sha(inventory)
 
 
-def compile_lean(path, source, challenge=None):
+def compile_lean(path, source, challenge=None, decl=None):
     """The source is data: the existing minimal-root sandbox is mandatory."""
     root = ROOT / 'verification/lean'
     ctx = sandbox.resolve_sandboxed_lean_context(root)
@@ -957,9 +1092,57 @@ def compile_lean(path, source, challenge=None):
             if name == 'Challenge.lean':
                 require(not (result.stdout + result.stderr).strip(), 'frozen Challenge diagnostics')
 
-        if challenge is not None:
-            compile_file('Challenge.lean', challenge, '-o', str(out / 'Challenge.olean'))
-        compile_file(path, source.encode())
+        if challenge is None:
+            compile_file(path, source.encode())
+            return
+        require(re.fullmatch(r"Solution\.Vault\.[a-z0-9_]+(?:\.[a-zA-Z_][a-zA-Z0-9_']*)+", decl))
+        compile_file('Challenge.lean', challenge, '-o', str(out / 'Challenge.olean'))
+        module_path = Path(path).with_suffix('')
+        require(path == 'Solution/Vault/' + decl.split('.')[2] + '.lean')
+        olean = (out / module_path).with_suffix('.olean')
+        olean.parent.mkdir(parents=True, exist_ok=True)
+        compile_file(path, source.encode(), '-o', str(olean))
+        # A textual `open Challenge` is insufficient: a local namesake can
+        # shadow the symbol. Inspect the elaborated theorem type in a fresh
+        # controller module, also ruling out an early exit before the probe.
+        names = ', '.join('`Challenge.' + n for n in re.findall(r'(?m)^def (\w+)', challenge.decode()))
+        check_type = f'''import Lean
+import {'.'.join(module_path.parts)}
+open Lean
+run_cmd do
+  let some (.thmInfo info) := (← getEnv).find? `{decl}
+    | throwError "missing Vault theorem"
+  unless info.type.getUsedConstants.any (fun n => #[{names}].contains n) do
+    throwError "missing Challenge dependency"
+'''
+        compile_file('CheckVault.lean', check_type.encode())
+
+
+def check_wave1_summary(summary, g, metrics):
+    f, s = summary['falsifier'], summary['semantic']
+    closed(f, 'verdicts verified_hard_prunes soft_warnings unsupported_rate restart_parity false_hard_prunes defects_warned passed')
+    closed(s, 'receipt_sha256 row_count checks hybrid dense passed')
+    same(f['verdicts'], {side: dict(Counter(pair[side]['screen']['verdict'] for pair in g['screens'].values()))
+                         for side in ('baseline', 'candidate')})
+    same(f['defects_warned'], metrics['SOFT_WARNING'])
+    for field, expected in (('verified_hard_prunes', metrics['HARD_PRUNE']), ('soft_warnings', metrics['SOFT_WARNING']),
+                            ('unsupported_rate', metrics['unsupported_rate']), ('false_hard_prunes', [])):
+        same(f[field], expected)
+    for mode, measurement in metrics['semantic'].items():
+        same(s[mode], measurement)
+    checks = s['checks']
+    reasons = {'dirty_source': 'dirty or untracked Mathlib working tree',
+               'coordinated_vectors': 'semantic sqlite digest rejected', 'unsigned_substitution': 'semantic receipt rejected',
+               'fabricated_row': 'lexical inventory digest rejected', 'deleted_final_match': 'lexical inventory digest rejected'}
+    closed(checks, set(reasons) | {'trust_init', 'offline_bwrap'})
+    for key, reason in reasons.items():
+        same(checks[key], {'exit': integer(checks[key]['exit'], 1), 'reason': reason})
+    same(checks['trust_init'], {'scope': 'ephemeral', 'unchanged_keys': 6,
+                                 'runner_sha256': digest(read(ROOT / 'scripts/ar-proof-runner.py'))})
+    test = checks['offline_bwrap']
+    closed(test, 'Test Action Elapsed')
+    require(test['Test'] == 'TestHostSemanticMathlibPinnedModel' and test['Action'] == 'pass' and
+            type(test['Elapsed']) in (float, int) and 0 <= test['Elapsed'] < math.inf)
 
 
 def wave1(root, g, revision):
@@ -985,11 +1168,19 @@ def wave1(root, g, revision):
                             for i in range(1, 21)} for mode in ('hybrid', 'dense')}
     same(tree_sha256(root), g['tree_sha256'])
     metrics = case1(g, revision)
-    for field, expected in (('verified_hard_prunes', metrics['HARD_PRUNE']), ('soft_warnings', metrics['SOFT_WARNING']),
-                            ('unsupported_rate', metrics['unsupported_rate']), ('false_hard_prunes', [])):
-        same(summary['falsifier'][field], expected)
-    for mode, measurement in metrics['semantic'].items():
-        same(summary['semantic'][mode], measurement)
+    check_wave1_summary(summary, g, metrics)
+    expected = {'w1_eval_summary.json'}
+    for side in ('candidate', 'baseline'):
+        expected.update(f'falsifier_eval/{side}/{key}.json' for key in g['screens'])
+    expected.update(f'falsifier_eval/receipts/{key}.json' for key in metrics['HARD_PRUNE'])
+    for mode, results in g['semantic'].items():
+        expected.update(f'semantic_eval/{mode}/{key}.json' for key in results)
+    require({path.relative_to(root).as_posix() for path in root.rglob('*') if path.is_file()} == expected,
+            'unexpected Wave 1 artifact')
+    replay_refutations(g, metrics)
+
+
+def replay_refutations(g, metrics):
     for key in metrics['HARD_PRUNE']:
         r = g['screens'][key]['candidate']['kernel_replay_receipt']
         compile_lean(r['verifier_receipt']['solution_files'][0]['path'], r['solution_source'])
@@ -1015,14 +1206,18 @@ def intake(run, challenge):
     return problem['mode']
 
 
+def physical_loc(raw):
+    # Exact nonempty physical-line rule in paper.AnalyzeSolutionBytes.
+    return 1 + raw.rstrip(b'\n').count(b'\n')
+
+
 def inventory(run, a):
-    # Exact physical-line rule in paper.AnalyzeSolutionBytes. Never count Challenge.lean.
     total = 0
     for f in a['solution_files']:
         require(re.fullmatch(r'Solution/(?:Vault/)?[A-Za-z0-9_]+\.lean', f['path']))
         raw = read(run / '04_proof' / f['path'])
         require(digest(raw) == f['sha256'])
-        loc = 1 + raw.rstrip(b'\n').count(b'\n')
+        loc = physical_loc(raw)
         same(loc, f['loc'])
         total += loc
     return total
@@ -1031,9 +1226,12 @@ def inventory(run, a):
 def archives(args):
     result = []
     manifest = digest(read(args.archive_manifest))
+    # Freeze all five before the first command. A later replay must not be
+    # able to change a sibling that has already passed its individual check.
+    initial = {name: tree_sha256(args.runs_dir / name) for name in ARCHIVES}
     for name, (stage, challenge) in ARCHIVES.items():
         run = args.runs_dir / name
-        before = tree_sha256(run)
+        before = initial[name]
         intake(run, challenge)
         # The production shared reader can create a missing lock in a writable
         # legacy run. Never grant that mutation on a historical inventory.
@@ -1048,7 +1246,13 @@ def archives(args):
             if name == QUASAR_RUN:
                 a = decode(raw)
                 require(len(a['solution_files']) == 9 and inventory(run, a) == 1937)
-                entry.update(solution_files=a['solution_files'], proof_envelope_sha256=digest(read(proof / 'proof_provenance.json')))
+                source = proof / 'proof_provenance.json'
+                if not source.exists():
+                    # proof-import authenticates genuine legacy sources using
+                    # the owner attestation, not a fabricated v4 envelope.
+                    legacy = args.evidence_dir / 'legacy' / (name + '.json')
+                    source = legacy if legacy.exists() else proof / 'legacy_run_attestation.json'
+                entry.update(solution_files=a['solution_files'], proof_envelope_sha256=digest(read(source)))
         entry['tree_sha256_after'] = tree_sha256(run)
         same(before, entry['tree_sha256_after'])
         same(manifest, digest(read(args.archive_manifest)))
@@ -1061,15 +1265,37 @@ def collect_leaf(stage, g):
         return {f.name: w2.canonical_file(f) for f in (stage / name).iterdir()}
 
     g.update(run_ledger=w2.jsonl(stage / 'run_ledger.jsonl'), colab_egress=w2.jsonl(stage / 'colab_egress.jsonl'),
-             leaf_audits=artifacts('leaf_audits'), critic_reviews=artifacts('critic_reviews'))
+             proof_graph=w2.canonical_file(stage / 'proof_graph.json'), leaf_audits=artifacts('leaf_audits'),
+             critic_reviews=artifacts('critic_reviews'))
     plan = w2.canonical_file(stage / 'blueprint_plan.json')
     files = file_inventory(g['audit_receipt']['receipt']['solution_files'])
-    models = g['proof_envelope']['provenance']['open_prover_models']
-    candidates = {b['branch_id'] for m in models if (m['model_id'], m['model_revision_sha']) == GOEDEL
-                  for b in m['verified_leaf_bindings'] if files.get(b['assembled_file']) == b['assembled_file_sha256']}
-    reviews = {sha(r) for r in g['critic_reviews'].values() if r['verdict'] != 'INCONCLUSIVE_FALLBACK'}
+    p = g['proof_envelope']['provenance']
+    declarations = verified_declarations(g['proof_graph'], p, files, g['audit_receipt']['receipt']['resolved_proof_decl'])
+    epoch = max(e['epoch'] for e in g['run_ledger'] if e['event'] == 'epoch_reserved')
+    final_events = {r['egress_event_sha256'] for r in g['colab_egress'] if r['phase'] == 'complete' and r['epoch'] == epoch}
+    candidates = {b['branch_id'] for m in p['open_prover_models'] if (m['model_id'], m['model_revision_sha']) == GOEDEL
+                  for b in m['verified_leaf_bindings'] if b['egress_event_sha256'] in final_events and
+                  (b['assembled_file'], b['leaf_decl']) in declarations and files[b['assembled_file']] == b['assembled_file_sha256']}
+    reviews = {sha(r) for r in g['critic_reviews'].values() if r['verdict'] != 'INCONCLUSIVE_FALLBACK' and r['wave_epoch'] == epoch}
     matches = [b for b in plan['branches'] if b.get('critic_review_sha256') in reviews and b['branch_id'] in candidates]
     g['committed_branch'] = rows(matches)[0]
+
+
+def collect_semantic(args, g):
+    tool = g['mathlib_semantic']
+    closed(tool, 'run_id command exit_code receipt_sha256 query query_sha256 hybrid results_sha256 result_count')
+    require(type(tool['hybrid']) is bool and len(text(tool['query']).encode()) <= 1024 and
+            tool['query_sha256'] == digest(tool['query'].encode()) and tool['run_id'] == g['run_id'])
+    trust_dir = args.clearance_policy.parent
+    index = trust_dir / 'mathlib-index' / (w1.SEMANTIC + '.receipt.json')
+    g['semantic_index'] = w2.canonical_file(index)
+    same(sha(g['semantic_index']), tool['receipt_sha256'])
+    limit = str(integer(tool['result_count'], 1, 50))
+    raw = command(args.binary, 'mathlib-semantic', '--trust-dir', trust_dir, '--lean-root', ROOT / 'verification/lean',
+                  '--query=' + tool['query'], '--limit', limit, '--hybrid=' + str(tool['hybrid']).lower())
+    tool['results'] = decode(raw)
+    same(sha(tool['results']), tool['results_sha256'])
+    same(digest(read(index)), tool['receipt_sha256'])
 
 
 def collect_vault(stage, v):
@@ -1082,11 +1308,16 @@ def collect_vault(stage, v):
     hex_hash(entry['source_sha256'])
     v['receipt'] = w2.canonical_file(folder / 'receipts' / (slug + '-' + entry['source_sha256'][:8] + '.json'))
     v['source'] = read(folder / (slug + '.lean')).decode()
+    v['probe'] = probe_vault(v)
+
+
+def probe_vault(v):
     challenge = fixture('case4_aro_moonshot.lean', MOONSHOT)
-    loc, probe = lemma_probe(v['source'], entry['decl'], challenge)
-    compile_lean('Solution/Vault/' + slug + '.lean', probe, challenge)
-    v['probe'] = {'loc': loc, 'probe_sha256': digest(probe.encode()), 'exit_code': 0,
-                  'sandbox_enforced': True, 'tactics_solved': {t: False for t in TACTICS}}
+    decl = v['receipt']['audit']['target_decl']
+    loc, probe = lemma_probe(v['source'], decl, challenge)
+    compile_lean('Solution/Vault/' + v['slug'] + '.lean', probe, challenge, decl)
+    return {'loc': loc, 'probe_sha256': digest(probe.encode()), 'exit_code': 0,
+            'sandbox_enforced': True, 'tactics_solved': {t: False for t in TACTICS}}
 
 
 def collect_paper(args, run, g):
@@ -1114,6 +1345,118 @@ def collect_paper(args, run, g):
         same(g['export_docx']['docx_sha256'], digest(read(docx)))
 
 
+# The production declaration scanner is deliberately package-private. A Go
+# overlay exposes it only to this offline, one-shot measurement, without a
+# second Lean parser or changes to the checkout. Evidence is data, never Go.
+MEASURE_GO = r'''package proof
+
+import (
+    "encoding/json"
+    "os"
+    "testing"
+    "autoresearcher/internal/paper"
+)
+
+func TestV050Measurements(t *testing.T) {
+    check := func(err error) { if err != nil { t.Fatal(err) } }
+    dir := os.Getenv("AR_MEASURE_DIR")
+    data, err := os.ReadFile(dir + "/input.json")
+    check(err)
+    var trees map[string]map[string][]byte
+    check(json.Unmarshal(data, &trees))
+    result := map[string]any{}
+    for side, files := range trees {
+        protected, err := protectedPublicDecls(files)
+        check(err)
+        metrics := paper.AnalyzeSolutionBytes(nil, files)
+        result[side] = map[string]any{"decls": protected, "loc": metrics.SolutionLOC, "count": metrics.SolutionDeclCount}
+    }
+    var boundary []map[string]any
+    for _, balance := range []int64{1375000, 1375010} {
+        s, err := SelectTier("STANDARD", balance, balance, 0)
+        check(err)
+        boundary = append(boundary, map[string]any{"balance_mcu": balance, "tier": s.TierName})
+    }
+    result["boundary"] = boundary
+    out, err := json.Marshal(result)
+    check(err)
+    check(os.WriteFile(dir + "/result.json", out, 0600))
+}
+'''
+
+
+def measure_go(trees):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp).resolve()
+        (d / 'input.json').write_bytes(canonical({side: {k: base64.b64encode(v).decode() for k, v in files.items()}
+                                                 for side, files in trees.items()}))
+        probe = d / 'measure_test.go'
+        probe.write_text(MEASURE_GO, encoding='utf-8')
+        overlay = d / 'overlay.json'
+        overlay.write_bytes(canonical({'Replace': {str(ROOT / 'internal/proof/v050_measure_test.go'): str(probe)}}))
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'GOROOT', 'GOPATH', 'GOMODCACHE', 'GOCACHE', 'GOTMPDIR', 'TMPDIR')
+               if k in os.environ}
+        env.update(GOPROXY='off', GOSUMDB='off', GOWORK='off', GOENV='off', GOTOOLCHAIN='local', GOTELEMETRY='off',
+                   AR_MEASURE_DIR=str(d))
+        subprocess.run(['go', 'test', '-mod=readonly', '-overlay=' + str(overlay), '-count=1', '-run=^TestV050Measurements$',
+                        './internal/proof'], cwd=ROOT, env=env, check=True, capture_output=True, timeout=360)
+        result = decode(read(d / 'result.json'))
+        closed(result, {'before', 'after', 'boundary'})
+        return result
+
+
+def collect_measurements(args, gates, baseline):
+    g = gates['case3']
+    trees = {}
+    for side, run_id, inventory in (('before', QUASAR_RUN, baseline), ('after', g['run_id'], g['audit_receipt']['receipt'])):
+        files = {}
+        for path, expected in file_inventory(inventory['solution_files']).items():
+            data = read(args.runs_dir / run_id / '04_proof' / path)
+            same(digest(data), expected)
+            files[path] = data
+        trees[side] = files
+    observations = measure_go(trees)
+    for side, key in (('before', 'tier1_loc_before'), ('after', 'tier2_loc_after')):
+        measurement = observations[side]
+        same(measurement['loc'], g['simplify_receipt'][key])
+        same(measurement['count'], g['simplify_receipt']['decls_' + side])
+        g['protected_public_decls_' + side] = {
+            k: dict(kind=d['Kind'], visibility=d['Visibility'], interface_fingerprint=d['InterfaceFingerprint'],
+                    active_context_fingerprint=d['ActiveContextFingerprint']) for k, d in measurement['decls'].items()}
+    same(g['protected_public_decls_before'], g['protected_public_decls_after'])
+    g['metric'] = 'paper.AnalyzeSolutionBytes'
+    cu = gates['case4']['colab']
+    closed(cu, 'recovery')
+    cu['boundary'] = observations['boundary']
+    cu['usage'] = live_usage()
+    colab(cu)
+
+
+def live_usage():
+    # Read-only observations only. The collector cannot allocate or stop a VM.
+    transport = decode(read(ROOT / 'internal/proof/colab_runtime_matrix.json'))['transport']
+
+    def lines(op):
+        return [line for raw in command('colab', op).decode().splitlines() if (line := raw.strip()) and
+                not line.startswith(tuple(transport['banner_prefixes']))]
+
+    fields = {}
+    for line in lines('usage'):
+        matches = [(k, m[1]) for k in ('balance', 'rate', 'assignments')
+                   if (m := re.fullmatch(transport['usage_' + k + '_regex'], line, re.ASCII))]
+        (key, value), = matches
+        require(key not in fields)
+        fields[key] = value
+    closed(fields, 'balance rate assignments')
+    whole, _, fraction = fields['balance'].partition('.')
+    balance = int(whole) * 1000 + int((fraction + '000')[:3])
+    marker, = lines('sessions')
+    require(marker.removeprefix('[colab] ') == transport['sessions_empty_marker'] and int(fields['assignments']) == 0,
+            'active or unknown Colab session')
+    return dict(command='colab usage', exit_code=0, balance_mcu=balance, active_assignments=0,
+                timestamp_utc=datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'))
+
+
 def collect(args, revision, policy, measurements):
     gates = decode(measurements)
     identity(gates, revision, policy)
@@ -1121,7 +1464,8 @@ def collect(args, revision, policy, measurements):
     same(file_hash(args.binary), gates['identity']['binary_sha256'])
     require(command(args.binary, 'version').decode().strip() == f'autoresearcher {VERSION} ({revision})')
     args.runs_dir = (args.runs_dir or args.evidence_dir / 'runs').resolve(strict=True)
-    args.archive_manifest = args.archive_manifest or args.evidence_dir / 'archive-manifest.json'
+    args.archive_manifest = (args.archive_manifest or args.evidence_dir / 'archive-manifest.json').absolute()
+    require(not args.clearance_policy.resolve().is_relative_to(args.runs_dir), 'run-owned trust policy')
     u = gates['universal']
     closed(u, 'docker_l1 host_lean_race venv_pytest range_hygiene')
     base = u['range_hygiene']['base_sha']
@@ -1130,16 +1474,17 @@ def collect(args, revision, policy, measurements):
     result = command(sys.executable, '-B', 'verification/gates/verify_public_hygiene.py', '--check-range', base + '..' + revision)
     require(result.strip().endswith(b', 0 violations'))
     u['archival_replay'] = archives(args)
-    universal(u, revision)
+    archive = universal(u, revision)
     wave1(args.evidence_dir / 'w1', gates['case1'], revision)
     extra = {'case2a': 'baseline_audit_sha256 warm_solve_ms cold_provision_ms', 'case2b': 'mathlib_semantic',
-             'case3': 'metric protected_public_decls_before protected_public_decls_after', 'case4': 'colab vault'}
+             'case3': '', 'case4': 'colab vault'}
+    snapshots = {name: entry['tree_sha256_before'] for name, entry in archive.items()}
     for case, challenge in PROOFS.items():
         g = gates[case]
         closed(g, 'run_id proof_envelope_sha256 ' + extra[case])
         run = args.runs_dir / g['run_id']
         stage = run / '04_proof'
-        before = tree_sha256(run)
+        snapshots[run.name] = tree_sha256(run)
         g['mode'] = intake(run, challenge)
         g['proof_envelope'] = w2.canonical_file(stage / 'proof_provenance.json')
         same(sha(g['proof_envelope']), g['proof_envelope_sha256'])
@@ -1152,12 +1497,17 @@ def collect(args, revision, policy, measurements):
         inventory(run, a)
         if case == 'case2b':
             collect_leaf(stage, g)
+            collect_semantic(args, g)
         elif case == 'case3':
             g.update(run_ledger=w2.jsonl(stage / 'run_ledger.jsonl'), simplify_receipt=w2.canonical_file(stage / 'simplify_receipt.json'))
         elif case == 'case4':
             collect_vault(stage, g['vault'])
             collect_paper(args, run, g)
-        same(tree_sha256(run), before)
+    collect_measurements(args, gates, archive[QUASAR_RUN])
+    for name, before in snapshots.items():
+        same(tree_sha256(args.runs_dir / name), before)
+    same(digest(read(args.archive_manifest)), archive[QUASAR_RUN]['archive_manifest_sha256'])
+    same(tree_sha256(args.evidence_dir / 'w1'), gates['case1']['tree_sha256'])
     same(file_hash(args.binary), gates['identity']['binary_sha256'])
     same(decode(read(args.clearance_policy)), policy)
     return gates
@@ -1177,6 +1527,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         revision = head()
+        args.clearance_policy = args.clearance_policy.absolute()
+        if args.evidence_dir:
+            args.evidence_dir = args.evidence_dir.resolve(strict=True)
         policy = decode(read(args.clearance_policy))
         require(not args.clearance_policy.resolve().is_relative_to(ROOT))
         source = args.validate_manifest or args.evidence_dir / 'measurements.json'
@@ -1187,14 +1540,20 @@ def main(argv=None):
         else:
             result = evaluate(collect(args, revision, policy, data), revision, policy)
             args.out = args.out or STATE / 'v050-acceptance/ACCEPTANCE_MANIFEST.json'
-        require(head() == revision, 'moved candidate')
+        require(head() == revision and read(source) == data and decode(read(args.clearance_policy)) == policy,
+                'moved candidate or input')
         receipt = canonical(result) + b'\n'
         require(len(receipt) <= 64 << 20, 'oversize manifest')
         if args.out:
             out = args.out.resolve()
-            require(not args.out.is_symlink() and out not in (source.resolve(), args.clearance_policy.resolve()) and
-                    not out.is_relative_to(ROOT) and not out.is_relative_to(STATE / 'trust') and
-                    (not args.runs_dir or not out.is_relative_to(args.runs_dir.resolve())))
+            protected = [ROOT, STATE / 'trust', args.clearance_policy.resolve().parent]
+            if args.runs_dir:
+                protected.append(args.runs_dir.resolve())
+            if args.evidence_dir:
+                protected.extend((args.evidence_dir / name).resolve() for name in ('w1', 'legacy', 'runs'))
+                require(out not in (args.archive_manifest.resolve(), args.binary))
+            require(not args.out.is_symlink() and out != source.resolve() and
+                    not any(out.is_relative_to(root) for root in protected), 'unsafe manifest destination')
             w2.save(args.out, result)
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError, AttributeError,
             OverflowError, RuntimeError, RecursionError):
