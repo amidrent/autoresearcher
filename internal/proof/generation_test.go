@@ -10,6 +10,10 @@ import (
 // publishes Wave 2's review for the same active lineage, and leaves the Wave-1
 // blueprint snapshot in place as if the process crashed before commitPlan.
 func wave2CrashFixture(t *testing.T, binding string) *portfolioFixture {
+	return wave2CrashFixtureBranch(t, binding, "")
+}
+
+func wave2CrashFixtureBranch(t *testing.T, binding, wave2Branch string) *portfolioFixture {
 	t.Helper()
 	f := newPortfolioFixture(t)
 	b := criticBranch()
@@ -22,7 +26,24 @@ func wave2CrashFixture(t *testing.T, binding string) *portfolioFixture {
 	}
 	f.publishPlan(t, b)
 	f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 2, Role: "blueprint_portfolio"})
-	f.review(t, b, 2, 0, "PASS")
+	wave := b
+	if wave2Branch != "" {
+		wave.BranchID = wave2Branch
+	}
+	f.review(t, wave, 2, 0, "PASS")
+	return f
+}
+
+func directWave1Fixture(t *testing.T, wave2Branch string) *portfolioFixture {
+	t.Helper()
+	f := newPortfolioFixture(t)
+	b := criticBranch()
+	b.CriticReviewSHA256 = f.review(t, b, 1, 0, "PASS")
+	f.publishPlan(t, b)
+	f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 2, Role: "blueprint_portfolio"})
+	wave := b
+	wave.BranchID = wave2Branch
+	f.review(t, wave, 2, 0, "PASS")
 	return f
 }
 
@@ -51,12 +72,63 @@ func TestCommittedCriticSnapshotInterruptedWave2Crash(t *testing.T) {
 	}
 }
 
-func TestCommittedCriticSnapshotRejectsStaleWave1AfterWave2(t *testing.T) {
+func TestCommittedCriticSnapshotInterruptedWave2SwapCrash(t *testing.T) {
 	for _, binding := range []string{"exhausted", "split"} {
 		t.Run(binding, func(t *testing.T) {
-			f := wave2CrashFixture(t, binding)
-			f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 3, Role: "blueprint_portfolio"})
-			requireUnboundBranch(t, f.stop(t, "interrupted", 3, nil))
+			f := wave2CrashFixtureBranch(t, binding, "b03")
+			must(t, f.stop(t, "interrupted", 2, nil))
+			if _, err := VerifyProvenance(f.root, f.auth.Policy); err != nil {
+				t.Fatal(err)
+			}
 		})
+	}
+}
+
+func TestCommittedDirectCriticSnapshotWave2CrashInterrupted(t *testing.T) {
+	for _, wave2Branch := range []string{"b01", "b03"} {
+		t.Run(wave2Branch, func(t *testing.T) {
+			f := directWave1Fixture(t, wave2Branch)
+			must(t, f.stop(t, "interrupted", 2, nil))
+			if _, err := VerifyProvenance(f.root, f.auth.Policy); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCommittedDirectCriticSnapshotRejectsStaleWave1(t *testing.T) {
+	for _, wave2Branch := range []string{"b01", "b03"} {
+		t.Run("wave2_"+wave2Branch, func(t *testing.T) {
+			t.Run("budget_exhausted", func(t *testing.T) {
+				f := directWave1Fixture(t, wave2Branch)
+				requireUnboundBranch(t, f.stop(t, "budget_exhausted", 2, nil))
+			})
+			t.Run("proved", func(t *testing.T) {
+				f := directWave1Fixture(t, wave2Branch)
+				var meta generationMeta
+				must(t, novelty.Decode(f.g.RunMeta, &meta))
+				meta.WavesUsed = 2
+				f.g.RunMeta = canonical(t, meta)
+				f.g.GuardState = canonical(t, generationGuard{WavesCompleted: 2, Status: "proved"})
+				requireUnboundBranch(t, CommitGeneration(f.root, f.auth, f.g))
+			})
+			t.Run("wave3_stale", func(t *testing.T) {
+				f := directWave1Fixture(t, wave2Branch)
+				f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 3, Role: "blueprint_portfolio"})
+				requireUnboundBranch(t, f.stop(t, "interrupted", 3, nil))
+			})
+		})
+	}
+}
+
+func TestCommittedCriticSnapshotRejectsStaleWave1AfterWave2(t *testing.T) {
+	for _, binding := range []string{"exhausted", "split"} {
+		for _, wave2Branch := range []string{"b01", "b03"} {
+			t.Run(binding+"/"+wave2Branch, func(t *testing.T) {
+				f := wave2CrashFixtureBranch(t, binding, wave2Branch)
+				f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 3, Role: "blueprint_portfolio"})
+				requireUnboundBranch(t, f.stop(t, "interrupted", 3, nil))
+			})
+		}
 	}
 }

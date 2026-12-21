@@ -447,13 +447,15 @@ func mergeDispositions(dst, src []proof.QueryDisposition) []proof.QueryDispositi
 	return dst
 }
 
-func (e *proofEngine) criticReviewPlan(ctx context.Context, p proof.BlueprintPlan, mode string) (out proof.BlueprintPlan, err error) {
+func (e *proofEngine) criticReviewPlan(ctx context.Context, p proof.BlueprintPlan, mode string, published *bool) (out proof.BlueprintPlan, err error) {
 	if e.mode != portfolio {
 		return p, nil
 	}
-	published := false
+	if published == nil {
+		published = new(bool)
+	}
 	defer func() {
-		if err != nil && published {
+		if err != nil && *published {
 			err = fmt.Errorf("%w: interrupted after critic review publication (%v)", errCriticTransactionInterrupted, err)
 		}
 	}()
@@ -470,7 +472,7 @@ func (e *proofEngine) criticReviewPlan(ctx context.Context, p proof.BlueprintPla
 		}
 		revised := false
 		for i := range p.Branches {
-			needRevision, err := e.reviewCandidateBranch(ctx, &p.Branches[i], revisionTried, &published)
+			needRevision, err := e.reviewCandidateBranch(ctx, &p.Branches[i], revisionTried, published)
 			if err != nil {
 				return p, err
 			}
@@ -557,7 +559,7 @@ func (e *proofEngine) reconcileOrphanCriticReviews() error {
 		name := item.Name()
 		if strings.HasPrefix(name, ".publish-") && !strings.HasSuffix(name, ".json") {
 			info, err := dir.Lstat(name)
-			if err != nil || !regular(info) {
+			if err != nil || !criticPublishTemp(info) {
 				return fmt.Errorf("%w: unexpected critic review entry", proof.ErrInvalid)
 			}
 			if err := dir.Remove(name); err != nil {
@@ -631,6 +633,14 @@ func (e *proofEngine) reconcileOrphanCriticReviews() error {
 		existing[hash] = event
 	}
 	return nil
+}
+
+// criticPublishTemp accepts a regular .publish-* temp left by WriteImmutable.
+// A crash between Link and Remove leaves Nlink==2; symlinks and directories
+// are still rejected via Lstat without following.
+func criticPublishTemp(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return info.Mode().IsRegular() && ok && stat != nil && stat.Nlink <= 2
 }
 
 func reconcileOrphanCriticReviews(e *proofEngine) error {

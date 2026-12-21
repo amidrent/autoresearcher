@@ -329,3 +329,64 @@ func TestSchedulerDirectSwapReclaimsActiveLineage(t *testing.T) {
 		t.Fatal("active lineage seed collided", seeded)
 	}
 }
+
+func TestSchedulerRepeatedPreviewAndRevisionLineagesStayUnique(t *testing.T) {
+	t.Parallel()
+	assign := func(t *testing.T, s *scheduler, ids ...string) map[string]string {
+		t.Helper()
+		plans := make([]proof.BlueprintBranch, len(ids))
+		for i, id := range ids {
+			plans[i] = proof.BlueprintBranch{BranchID: id}
+		}
+		must(t, s.assignLineages(plans))
+		got := map[string]string{}
+		seen := map[string]string{}
+		for _, p := range plans {
+			if p.LineageID == "" {
+				t.Fatalf("missing lineage for %s", p.BranchID)
+			}
+			if prior, dup := seen[p.LineageID]; dup {
+				t.Fatalf("duplicate lineage %s for %s and %s", p.LineageID, prior, p.BranchID)
+			}
+			seen[p.LineageID] = p.BranchID
+			got[p.BranchID] = p.LineageID
+		}
+		freeCount := map[string]int{}
+		for _, l := range s.freeLineages {
+			freeCount[l]++
+			if freeCount[l] > 1 {
+				t.Fatalf("duplicate free lineage %s", l)
+			}
+			if _, assigned := seen[l]; assigned {
+				t.Fatalf("free lineage %s also assigned in %v", l, got)
+			}
+		}
+		return got
+	}
+
+	t.Run("repeated-preview", func(t *testing.T) {
+		s := newScheduler(admission.Moonshot)
+		b1, b2 := newBranch("b01"), newBranch("b02")
+		b1.plan.LineageID, b2.plan.LineageID = "l01", "l02"
+		s.active["b01"], s.active["b02"], s.allocated = b1, b2, 2
+		first := assign(t, &s, "b02", "b03")
+		second := assign(t, &s, "b02", "b03")
+		for id, lineage := range first {
+			if second[id] != lineage {
+				t.Fatalf("repeated preview changed lineage for %s: %s vs %s", id, lineage, second[id])
+			}
+		}
+		assign(t, &s, "b03", "b04")
+	})
+
+	t.Run("revision-swap", func(t *testing.T) {
+		s := newScheduler(admission.Moonshot)
+		b1, b2 := newBranch("b01"), newBranch("b02")
+		b1.plan.LineageID, b2.plan.LineageID = "l01", "l02"
+		s.active["b01"], s.active["b02"], s.allocated = b1, b2, 2
+		if got := assign(t, &s, "b02", "b03"); got["b03"] != "l01" {
+			t.Fatalf("preview did not free b01 lineage: %v", got)
+		}
+		assign(t, &s, "b01", "b03")
+	})
+}

@@ -825,7 +825,8 @@ func TestProofCriticRealignBetweenReviewAndCommit(t *testing.T) {
 		}
 		p, err := e.askStrategist(ctx, "blueprint", nil)
 		must(t, err)
-		p, err = e.criticReviewPlan(ctx, p, "blueprint")
+		published := false
+		p, err = e.criticReviewPlan(ctx, p, "blueprint", &published)
 		must(t, err)
 		appendScreenRevision(t, r, "b01", "base", "True ∧ True")
 		if err := e.commitPlan(ctx, p, nil); !errors.Is(err, errRealignCritic) {
@@ -1049,10 +1050,29 @@ func TestProofCriticReconcileCleansPublishTempAndRejectsUnsafeEntries(t *testing
 	must(t, e.pin.WriteImmutable(criticReviewPath(1, "l01", 0), raw))
 	temp := filepath.Join(r.Path(criticReviewDir), ".publish-interrupted123")
 	must(t, os.WriteFile(temp, []byte("partial"), 0600))
+	hard := filepath.Join(r.Path(criticReviewDir), ".publish-hardlinked")
+	must(t, os.WriteFile(hard, []byte("partial"), 0600))
+	peer := filepath.Join(r.Dir, "publish-hardlink-peer")
+	must(t, os.Link(hard, peer))
+	t.Cleanup(func() { _ = os.Remove(peer) })
 	must(t, e.reconcileOrphanCriticReviews())
-	if _, err := os.Lstat(temp); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("publish temp not cleaned", err)
+	for _, path := range []string{temp, hard} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("publish temp not cleaned", path, err)
+		}
 	}
+	triple := filepath.Join(r.Path(criticReviewDir), ".publish-triple")
+	must(t, os.WriteFile(triple, []byte("partial"), 0600))
+	peer2 := filepath.Join(r.Dir, "publish-hardlink-peer2")
+	peer3 := filepath.Join(r.Dir, "publish-hardlink-peer3")
+	must(t, os.Link(triple, peer2))
+	must(t, os.Link(triple, peer3))
+	if err := e.reconcileOrphanCriticReviews(); err == nil {
+		t.Fatal("reconcile unlinked Nlink==3 publish temp")
+	}
+	must(t, os.Remove(triple))
+	must(t, os.Remove(peer2))
+	must(t, os.Remove(peer3))
 	found := false
 	for _, entry := range engineLedger(t, r) {
 		if entry.Event == "critic_reviewed" && entry.ArtifactSHA256 == digest(raw) {
@@ -1123,6 +1143,150 @@ func (c *deadlineTrigger) expire() {
 	case <-c.done:
 	default:
 		close(c.done)
+	}
+}
+
+func TestProofCriticSplitAfterSiblingGateEdits(t *testing.T) {
+	for _, mode := range []string{"reverted-helper", "surviving-statement"} {
+		t.Run(mode, func(t *testing.T) {
+			r := sample(t)
+			moonshot(t, r)
+			admit(t, r)
+			e := reservedPortfolio(t, r)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			e.tools.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				switch req.Role {
+				case "strategist":
+					return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "1 = 1")), testBranch("b02", testNode("base", "True"))))
+				case "critic":
+					return criticPASSReply(ctx, req)
+				default:
+					return nil, errors.New("unexpected role")
+				}
+			}
+			must(t, e.strategize(ctx, "blueprint", nil))
+			before := byBranch(artifact[proof.BlueprintPlan](t, r, blueprintPath).Branches)["b02"]
+			if before.CriticReviewSHA256 == "" {
+				t.Fatal("sibling not reviewed", before)
+			}
+			sibling := e.schedule.active["b02"]
+			if sibling == nil {
+				t.Fatal("missing sibling branch")
+			}
+			sol := r.Path(branchDir("b02") + "/Solution")
+			must(t, os.MkdirAll(sol, 0700))
+			pin, err := proof.PinDir(sol)
+			must(t, err)
+			t.Cleanup(func() { must(t, pin.Close()) })
+			if e.branchPins == nil {
+				e.branchPins = map[string]*proof.PinnedDir{}
+			}
+			e.branchPins["b02"] = pin
+			var record proof.SubLemmaScreenRecord
+			if mode == "reverted-helper" {
+				spec := plannedCheck("b02", sibling.plan.Nodes[0])
+				spec.NodeRevision, spec.StatementRef.NodeRevision = 3, 3
+				record, err = fixtureCheck(ctx, r.Dir, "b02", spec)
+				must(t, err)
+			} else {
+				edited := testNode("base", "True ∧ True")
+				edited.NodeRevision, edited.FalsifySpec.NodeRevision = 2, 2
+				record, err = fixtureCheck(ctx, r.Dir, "b02", plannedCheck("b02", edited))
+				must(t, err)
+			}
+			e.tools.screen = func(context.Context, proof.HelperScreenOptions) (proof.ScreenedSolution, error) {
+				return proof.ScreenedSolution{Files: map[string][]byte{}, Records: []proof.SubLemmaScreenRecord{record}}, nil
+			}
+			if _, err := e.gate(ctx, sibling); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "reverted-helper":
+				if sibling.plan.Nodes[0].NodeRevision != 3 {
+					t.Fatal("gate did not mutate sibling plan", sibling.plan.Nodes[0])
+				}
+			case "surviving-statement":
+				n := graphNode(&e.graph, "b02:base")
+				if n == nil || n.NodeRevision != 2 || n.LeanStatementSHA256 != digest([]byte("True ∧ True")) || sibling.plan.Nodes[0].NodeRevision != 1 {
+					t.Fatal("gate did not advance sibling graph", n, sibling.plan.Nodes[0])
+				}
+			}
+			split := &splitRequest{BranchID: "b01", Parent: "base", Depth: 1}
+			splitPlan := testPlan("split_sorry", testBranch("b01", testChildren("base", 2, "left", "right")...))
+			must(t, e.commitPlan(ctx, splitPlan, split))
+			after := byBranch(artifact[proof.BlueprintPlan](t, r, blueprintPath).Branches)["b02"]
+			if after.CanonicalDigest() != before.CanonicalDigest() || after.CriticReviewSHA256 != before.CriticReviewSHA256 || !reflect.DeepEqual(after.Nodes, before.Nodes) {
+				t.Fatal("split changed sibling snapshot", before, after)
+			}
+			_, err = e.sealStop(interrupted, 0)
+			must(t, err)
+			releasePortfolioLease(t, e)
+			p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+			must(t, err)
+			if p.Status != interrupted {
+				t.Fatal(p)
+			}
+		})
+	}
+}
+
+func TestProofCriticRealignRetryPreservesPublishedInterruption(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	admit(t, r)
+	e := reservedPortfolio(t, r)
+	baseCtx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	trigger := &deadlineTrigger{Context: t.Context(), done: make(chan struct{})}
+	strategistCalls, criticCalls := 0, 0
+	e.tools.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		switch req.Role {
+		case "strategist":
+			strategistCalls++
+			if strategistCalls == 1 {
+				return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "True")), testBranch("b02", testNode("base", "True"))))
+			}
+			revised := testBranch("b01", testNode("base", "True"))
+			revised.StrategySummary = "Revised strategy"
+			return novelty.Canonical(testPlan("blueprint", revised, testBranch("b02", testNode("base", "True"))))
+		case "critic":
+			criticCalls++
+			if criticCalls == 3 {
+				appendScreenRevision(t, r, "b02", "base", "True ∧ True")
+				trigger.expire()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return criticPASSReply(ctx, req)
+		default:
+			return nil, errors.New("unexpected role")
+		}
+	}
+	must(t, e.strategize(baseCtx, "blueprint", nil))
+	if criticCalls != 2 {
+		t.Fatal("initial reviews", criticCalls)
+	}
+	ctx2, cancel2 := context.WithTimeout(trigger, time.Minute)
+	defer cancel2()
+	err := e.strategize(ctx2, "blueprint", nil)
+	if !errors.Is(err, errCriticTransactionInterrupted) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrGuardStop) {
+		t.Fatalf("expected critic transaction interruption, got %v", err)
+	}
+	if strategistCalls != 2 || criticCalls != 3 {
+		t.Fatal("unexpected calls", strategistCalls, criticCalls)
+	}
+	if fileExists(r.Path(criticReviewPath(1, "l01", 1))) != nil {
+		t.Fatal("b01 revision review was not published")
+	}
+	launches := 0
+	for _, entry := range engineLedger(t, r) {
+		if entry.Event == "worker_launched" && entry.Role == "critic" {
+			launches++
+		}
+	}
+	if launches != 3 {
+		t.Fatal("expired retry launched a critic", launches)
 	}
 }
 

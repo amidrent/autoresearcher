@@ -29,11 +29,38 @@ const (
 // can make progress without ever beating the global leader.
 type branch struct {
 	plan                                  proof.BlueprintBranch
+	committedPlan                         proof.BlueprintBranch
 	best, current, stalled, credit, score int
 	previousError, pruneReason            string
 	splits                                map[string]int
 	lastSplitEpoch                        int
 	vendored                              map[string]string
+}
+
+func cloneSlice[T any](s []T) []T {
+	if s == nil {
+		return nil
+	}
+	return append(make([]T, 0, len(s)), s...)
+}
+
+func cloneBranch(bp proof.BlueprintBranch) proof.BlueprintBranch {
+	out := bp
+	out.Nodes = cloneSlice(bp.Nodes)
+	for i := range out.Nodes {
+		n := &out.Nodes[i]
+		n.Deps = cloneSlice(n.Deps)
+		n.FalsifySpec.Assumptions = cloneSlice(n.FalsifySpec.Assumptions)
+		if n.FalsifySpec.Variables != nil {
+			vars := make([]proof.SolverVariable, len(n.FalsifySpec.Variables))
+			copy(vars, n.FalsifySpec.Variables)
+			for j := range vars {
+				vars[j].Grid = cloneSlice(vars[j].Grid)
+			}
+			n.FalsifySpec.Variables = vars
+		}
+	}
+	return out
 }
 
 func newBranch(id string) *branch {
@@ -135,9 +162,23 @@ func (s *scheduler) initLineages() {
 
 // Assign stable lineage IDs per portfolio slot. Existing branches keep their
 // lineage across waves; replacements inherit the lowest freed slot without
-// touching unaffected siblings.
+// touching unaffected siblings. Every returned lineage is unique.
 func (s *scheduler) assignLineages(plans []proof.BlueprintBranch) error {
 	s.initLineages()
+	lineageHeld := func(lineage string) bool {
+		if slices.Contains(s.freeLineages, lineage) {
+			return true
+		}
+		for _, v := range s.lineages {
+			if v == lineage {
+				return true
+			}
+		}
+		return false
+	}
+	removeFree := func(lineage string) {
+		s.freeLineages = slices.DeleteFunc(s.freeLineages, func(v string) bool { return v == lineage })
+	}
 	// Seed lineages already committed on active branches (for example after
 	// recovery) so a live slot can never be allocated a second lineage.
 	for id, b := range s.active {
@@ -145,13 +186,14 @@ func (s *scheduler) assignLineages(plans []proof.BlueprintBranch) error {
 		if lineage == "" {
 			continue
 		}
-		if _, ok := s.lineages[id]; !ok {
-			s.lineages[id] = lineage
-		}
 		var n int
 		if _, err := fmt.Sscanf(lineage, "l%02d", &n); err == nil && n > s.nextLineage {
 			s.nextLineage = n
 		}
+		if _, ok := s.lineages[id]; ok || lineageHeld(lineage) {
+			continue
+		}
+		s.lineages[id] = lineage
 	}
 	present := map[string]bool{}
 	for _, p := range plans {
@@ -164,10 +206,20 @@ func (s *scheduler) assignLineages(plans []proof.BlueprintBranch) error {
 		if present[id] {
 			continue
 		}
-		if lineage != "" && !slices.Contains(s.freeLineages, lineage) {
+		delete(s.lineages, id)
+		if lineage == "" || slices.Contains(s.freeLineages, lineage) {
+			continue
+		}
+		held := false
+		for _, v := range s.lineages {
+			if v == lineage {
+				held = true
+				break
+			}
+		}
+		if !held {
 			s.freeLineages = append(s.freeLineages, lineage)
 		}
-		delete(s.lineages, id)
 	}
 	slices.Sort(s.freeLineages)
 	order := make([]int, len(plans))
@@ -175,38 +227,82 @@ func (s *scheduler) assignLineages(plans []proof.BlueprintBranch) error {
 		order[i] = i
 	}
 	slices.SortFunc(order, func(i, j int) int { return strings.Compare(plans[i].BranchID, plans[j].BranchID) })
+	used := map[string]bool{}
+	// Pass 1: keep a present branch's already recorded or active lineage when
+	// no sibling in this call has claimed it yet.
 	for _, i := range order {
 		id := plans[i].BranchID
+		lineage := s.lineages[id]
+		if lineage != "" && !used[lineage] {
+			used[lineage] = true
+			plans[i].LineageID = lineage
+			removeFree(lineage)
+			continue
+		}
+		if lineage != "" {
+			continue
+		}
+		b := s.active[id]
+		if b == nil || b.plan.LineageID == "" {
+			continue
+		}
+		lineage = b.plan.LineageID
+		if used[lineage] {
+			continue
+		}
+		heldByPresent := false
+		for other, v := range s.lineages {
+			if other != id && present[other] && v == lineage {
+				heldByPresent = true
+				break
+			}
+		}
+		if heldByPresent {
+			continue
+		}
+		used[lineage] = true
+		s.lineages[id] = lineage
+		plans[i].LineageID = lineage
+		removeFree(lineage)
+	}
+	// Pass 2: give every remaining present branch a fresh or freed lineage
+	// that has not been used in this call.
+	for _, i := range order {
+		if plans[i].LineageID != "" {
+			continue
+		}
+		id := plans[i].BranchID
 		lineage := ""
-		if b := s.active[id]; b != nil && b.plan.LineageID != "" {
-			lineage = b.plan.LineageID
-		} else if recorded := s.lineages[id]; recorded != "" {
-			lineage = recorded
-		} else if len(s.freeLineages) > 0 {
-			lineage = s.freeLineages[0]
+		for len(s.freeLineages) > 0 {
+			candidate := s.freeLineages[0]
 			s.freeLineages = s.freeLineages[1:]
-		} else {
+			if used[candidate] {
+				continue
+			}
+			lineage = candidate
+			break
+		}
+		if lineage == "" {
 			for {
 				s.nextLineage++
 				if s.nextLineage > 99 {
 					return errors.New("exhausted portfolio lineage slots")
 				}
 				candidate := fmt.Sprintf("l%02d", s.nextLineage)
-				used := false
-				for _, v := range s.lineages {
-					if v == candidate {
-						used = true
-						break
-					}
+				if used[candidate] {
+					continue
 				}
-				if !used {
-					lineage = candidate
-					break
-				}
+				removeFree(candidate)
+				lineage = candidate
+				break
 			}
 		}
+		used[lineage] = true
 		s.lineages[id] = lineage
 		plans[i].LineageID = lineage
+	}
+	if len(used) != len(plans) {
+		return errors.New("duplicate portfolio lineage assignment")
 	}
 	return nil
 }
@@ -549,18 +645,42 @@ func (e *proofEngine) alignRevisions(plans []proof.BlueprintBranch) error {
 // A proposed plan is checked as a complete DAG before any ACK or dispatch.
 // Historical attempts survive a pivot, but cannot satisfy new prerequisites.
 func (e *proofEngine) planGraph(plans []proof.BlueprintBranch) (proof.ProofGraph, error) {
+	return e.planGraphForSplit(plans, nil)
+}
+
+// A split only replaces one branch. Preserve unaffected sibling graph nodes
+// (which may have advanced through Formalizer screens after the last commit)
+// while fully validating and updating the split branch and target deps.
+func (e *proofEngine) planGraphForSplit(plans []proof.BlueprintBranch, split *splitRequest) (proof.ProofGraph, error) {
 	g := e.graph
 	g.Nodes = slices.Clone(g.Nodes)
 	root := graphNode(&g, "target")
 	root.Deps = nil
 	root.Status, root.UpdatedUTC = "active", timestamp()
+	splitID := ""
+	if split != nil {
+		splitID = split.BranchID
+	}
 	for i := range g.Nodes {
 		n := &g.Nodes[i]
-		if n.BlueprintID != "" && n.Status != "pruned" && n.Status != "falsified" {
-			n.Status = "superseded"
+		if n.BlueprintID == "" || n.Status == "pruned" || n.Status == "falsified" {
+			continue
 		}
+		if split != nil && n.BranchID != "" && n.BranchID != splitID {
+			continue
+		}
+		n.Status = "superseded"
 	}
 	for _, b := range plans {
+		if split != nil && b.BranchID != splitID {
+			for _, item := range b.Nodes {
+				n := plannedNode(b.BranchID, item)
+				if n.ParentNodeID == "target" {
+					root.Deps = append(root.Deps, n.ID)
+				}
+			}
+			continue
+		}
 		for _, item := range b.Nodes {
 			if err := checkDependencies(b, item); err != nil {
 				return g, err
@@ -578,7 +698,7 @@ func (e *proofEngine) planGraph(plans []proof.BlueprintBranch) (proof.ProofGraph
 				}
 			}
 			if n.ParentNodeID == "target" {
-				g.Nodes[0].Deps = append(g.Nodes[0].Deps, n.ID)
+				root.Deps = append(root.Deps, n.ID)
 			}
 			setNode(&g, n)
 		}

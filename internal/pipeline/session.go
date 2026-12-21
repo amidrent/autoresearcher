@@ -281,6 +281,10 @@ func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([
 		for i, old := range plans {
 			if old.BranchID == split.BranchID {
 				plans[i], splitIdx = next, i
+				continue
+			}
+			if sibling := e.schedule.active[old.BranchID]; sibling != nil && sibling.committedPlan.BranchID != "" {
+				plans[i] = cloneBranch(sibling.committedPlan)
 			}
 		}
 		if splitIdx < 0 {
@@ -321,11 +325,12 @@ func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([
 	} else if err := e.alignRevisions(plans); err != nil {
 		return nil, graph, err
 	}
-	graph, err := e.planGraph(plans)
+	graph, err := e.planGraphForSplit(plans, split)
 	return plans, graph, err
 }
 
 func (e *proofEngine) strategize(ctx context.Context, mode string, split *splitRequest) error {
+	published := false
 	for {
 		p, err := e.askStrategist(ctx, mode, split)
 		if err != nil {
@@ -333,7 +338,7 @@ func (e *proofEngine) strategize(ctx context.Context, mode string, split *splitR
 		}
 		reviewed := split == nil && e.mode == portfolio && oneOfMode(mode, "blueprint", "replacement", "hint_triage")
 		if reviewed {
-			p, err = e.criticReviewPlan(ctx, p, mode)
+			p, err = e.criticReviewPlan(ctx, p, mode, &published)
 			if err != nil {
 				return err
 			}
@@ -349,7 +354,7 @@ func (e *proofEngine) strategize(ctx context.Context, mode string, split *splitR
 			}
 			// A concurrent portfolio RPC aligned a helper after the critic
 			// review. Rebind only the critic state before retrying the commit.
-			p, err = e.criticReviewPlan(ctx, p, mode)
+			p, err = e.criticReviewPlan(ctx, p, mode, &published)
 			if err != nil {
 				return err
 			}
@@ -416,7 +421,12 @@ func (e *proofEngine) commitPlan(ctx context.Context, p proof.BlueprintPlan, spl
 			b = newBranch(bp.BranchID)
 			e.schedule.allocated++
 		}
-		b.plan = bp
+		if split == nil || bp.BranchID == split.BranchID {
+			b.plan = bp
+			b.committedPlan = cloneBranch(bp)
+		} else if b.committedPlan.BranchID == "" {
+			b.committedPlan = cloneBranch(bp)
+		}
 		active[b.id()] = b
 	}
 	e.schedule.active, e.graph = active, g
@@ -458,8 +468,19 @@ func (e *proofEngine) detachSplit(p proof.BlueprintPlan, prior proof.BlueprintBr
 			b.plan.Nodes[i].Deps = n.Deps
 		}
 	}
-	p.Branches = e.plans()
-	g, err := e.planGraph(p.Branches)
+	b.committedPlan = cloneBranch(b.plan)
+	plans := e.plans()
+	for i, bp := range plans {
+		if bp.BranchID == b.id() {
+			plans[i] = cloneBranch(b.committedPlan)
+			continue
+		}
+		if sibling := e.schedule.active[bp.BranchID]; sibling != nil && sibling.committedPlan.BranchID != "" {
+			plans[i] = cloneBranch(sibling.committedPlan)
+		}
+	}
+	p.Branches = plans
+	g, err := e.planGraphForSplit(p.Branches, &splitRequest{BranchID: b.id()})
 	if err != nil {
 		return err
 	}
