@@ -192,6 +192,25 @@ class TestWave2(unittest.TestCase):
         self.assertEqual(result, self.manifest)
         self.assertEqual(w2.evaluate(self.manifest['gates'], REV, self.policy), self.manifest)
 
+    def test_checkout_compatibility_keeps_wave2_manifest_version_pinned(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(w2, 'ROOT', Path(tmp)):
+            worker = Path('scripts/ar-colab-worker.py')
+            (w2.ROOT / worker).parent.mkdir()
+            (w2.ROOT / worker).write_bytes((ROOT / worker).read_bytes())
+            stamp = w2.ROOT / 'VERSION'
+            for version in ('0.5.0.dev2', '0.5.0'):
+                with self.subTest(checkout=version):
+                    stamp.write_text(version + '\n')
+                    result = w2.validate_manifest(self.manifest, REV, self.policy)
+                    self.assertEqual(result['engine_version'], '0.5.0.dev2')
+                    for wrong in ('0.5.0', '0.5.0.dev1', '0.4.1'):
+                        with self.assertRaisesRegex(ValueError, 'stale manifest'):
+                            w2.validate_manifest(dict(self.manifest, engine_version=wrong), REV, self.policy)
+            for version in ('0.5.0.dev1', '0.4.1', '0.5.1'):
+                with self.subTest(checkout=version), self.assertRaisesRegex(ValueError, 'stale engine'):
+                    stamp.write_text(version + '\n')
+                    w2.validate_manifest(self.manifest, REV, self.policy)
+
     def test_closed_members_and_stale_head(self):
         for path, value in [(('passed',), False), (('passed',), 1), (('extra',), True), (('git_head_sha',), 'd'*40),
                             (('engine_version',), '0.5.0.dev1'), (('gates', 'other'), True), (('gates', A, 'passed'), True)]:
