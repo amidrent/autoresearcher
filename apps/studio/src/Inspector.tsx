@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { Check, Copy, MessageSquarePlus, WrapText } from 'lucide-react'
-import { consumers, currentSource, excerpt, nodeEvidence, type Declaration } from './model'
+import { consumers, currentSource, excerpt, nodeEvidence, warningDeclaration, type Declaration } from './model'
 import { defaultIntent, sourceTarget } from './drafts'
 import { useReadingPosition, useStudy } from './study'
 import { display } from './safety'
@@ -97,7 +97,14 @@ function Dependencies({ node }: { node: Declaration }) {
   const reached = consumers(lean.nodes, node.id)
   const linked = claim && reached.has(claim.lean_decl)
   const proves = linked && node.id === claim.lean_decl && nodeEvidence(run, lean, node) === 'Included in verified solution'
+  const warnings = currentSource(run, lean, node.file)
+    ? run.falsify_warnings?.filter(w => warningDeclaration(lean, w)?.id === node.id) : undefined
   return <div className="dependencies">
+    {warnings?.map((w, i) => <details key={`${w.warning_id}:${i}`}>
+      <summary className="warn">SOFT_WARNING · {display(w.defect_class)} · normalized margin {w.normalized_margin}</summary>
+      <div>{display(w.branch_id)} · revision {w.node_revision} · advisory only</div>
+      {w.detail && <p>{display(w.detail)}</p>}
+    </details>)}
     {target && node.id !== target && reached.has(target) &&
       <button className="link" title={display(target)} onClick={() => jump(target)}>Used by main theorem →</button>}
     {linked && <button className="link linked-claim" onClick={() => selectClaim(claim)}>

@@ -202,6 +202,20 @@ function Search({ list, open, choose, setMode }: WorkspaceProps) {
     </button>)}{!actions.length && <p>No matches</p>}</div>
   </div>
 }
+function OpenProverCard() {
+  const { run } = useStudy()
+  const summary = run.open_prover_summary
+  if (!summary?.models.length) return null
+  return <details className="dependencies">
+    <summary>Open prover · {summary.total_colab_cu} Colab CU</summary>
+    <div>{summary.colab_calls} calls · {summary.colab_verified_leaves} verified leaves</div>
+    {summary.models.map((m, i) => <div className="entry" key={`${m.model_id}:${m.model_revision_sha}:${i}`}>
+      <strong title={display(m.model_revision_sha)}>{display(m.model_id)}</strong>
+      <small>{display(m.gpu)} · {display(m.effective_dtype)} · {m.cumulative_cu} CU</small>
+      <small>{m.calls} calls · {m.verified_leaves} verified leaves</small>
+    </div>)}
+  </details>
+}
 function Inspector({ close }: { close: () => void }) {
   const { view, inspect, focus, setFocus, travel, canGoBack, loadingLean } = useStudy()
   return <aside className={`inspector${focus ? ' focused' : ''}`} aria-label="Inspector">
@@ -215,6 +229,7 @@ function Inspector({ close }: { close: () => void }) {
     </div>
     {view.tab === 'Lean' && (loadingLean ? <Pending /> : <Lean />)}
     {view.tab === 'Verify' && <Verify />}
+    {(view.tab === 'Lean' || view.tab === 'Verify') && <OpenProverCard />}
     {view.tab === 'Paper' && <Reader />}
     {view.tab === 'Notes' && (loadingLean ? <Pending /> : <Notes />)}
   </aside>

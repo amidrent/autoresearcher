@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
-import { date, excerpt, isStale, outcome, outcomeLabel, paperNames, pretty, range, receiptPassed, reviewLabel, runPath, stages, theorem, type Annotation, type Run, type Verdict, type WorkEvent } from './model'
+import { currentSource, date, excerpt, isStale, outcome, outcomeLabel, paperNames, pretty, range, receiptPassed, reviewLabel, runPath, stages, theorem, warningDeclaration, type Annotation, type Run, type Verdict, type WorkEvent } from './model'
 import { hintThreads, needsAttention, prerequisites, primaryActivity, referencedResults, stageFiles, type Filter, type Thread } from './evidence'
 import { partialResult } from './graph'
 import { useData } from './live'
@@ -65,9 +65,30 @@ function BarrierSummary({ events }: { events: WorkEvent[] }) {
   const text = lead?.replace(/\s*\([^()]*`[a-f0-9]{64}`\)/gi, '').replaceAll('`', '')
   return <><p>{text ? display(text.slice(0, 480)) + (text.length > 480 ? '…' : '') : 'The target remains unproved.'}</p><BarrierLinks /></>
 }
+function ProofAdvisories({ attention }: { attention: boolean }) {
+  const { run, lean, jump } = useStudy()
+  return <>
+    {run.optional_projection_warnings?.map(message => <p className="warn" key={message}>{display(message)}</p>)}
+    {run.falsify_warnings?.map((w, i) => {
+      const node = warningDeclaration(lean, w)
+      return <details key={`${w.warning_id}:${i}`}>
+        <summary><span className="event-state warn">SOFT_WARNING</span> · {display(w.defect_class)} · normalized margin {w.normalized_margin}</summary>
+        <div>{display(w.node_id)} · revision {w.node_revision} · advisory only</div>
+        {w.detail && <p>{display(w.detail)}</p>}
+        {node && currentSource(run, lean, node.file) && <button className="link" onClick={() => jump(node.id)}>Open {display(node.id)} →</button>}
+      </details>
+    })}
+    {run.critic_reviews?.filter(r => !attention || r.verdict !== 'PASS').map((r, i) =>
+      <details key={`${r.wave_epoch}:${r.branch_id}:${r.revision}:${i}`}>
+        <summary>Pre-Lean Critic · <span className={r.verdict === 'PASS' ? 'event-state' : 'event-state warn'}>{display(r.verdict)}</span>
+          {' '}· Wave {r.wave_epoch} · {display(r.branch_id)} r{r.revision}</summary>
+        <p>{display(r.critic_family)} · {r.finding_count ? `${r.finding_count}: ` : ''}{display(r.summary)}</p>
+      </details>)}
+  </>
+}
 function Progress({ events }: { events: WorkEvent[] }) {
   const { run, lean, jump } = useStudy()
-  const declarations = events.filter(e => e.declaration)
+  const declarations = events.filter(e => e.kind === 'progress' && e.declaration)
   const steps = lean.nodes.filter(n => theorem(n) && n.file !== 'Challenge.lean').length
   return <>
     {run.waves_display > 0 && <div>Wave {run.waves_display}{run.meta?.wall_minutes != null && ` · ${run.wall_minutes} min used`}</div>}
@@ -152,6 +173,7 @@ function StageEvent({ number, filter, threads, verdicts, open, toggle }: {
       <Timestamp iso={times[index]} /><ChevronDown />
     </summary>
     <div className="event-content">
+      {number === 4 && <ProofAdvisories attention={filter === 'Needs attention'} />}
       {threads.map(thread => <HintThread key={thread.id} thread={thread} />)}
       {verdicts.map(v => <p key={v.id}>Verdict: {display(pretty(v.decision))} {v.superseded && '· Superseded'} · {date(v.created_at)}</p>)}
       {(filter !== 'Needs attention' || needsAttention(run, number)) && <Details index={index} events={events.filter(e => e.stage === number)} />}
@@ -171,9 +193,11 @@ export function Worklog({ filter, reveal }: { filter: Filter; reveal?: { stage: 
   const reviews = verdicts.filter(v => filter !== 'Needs attention' || v.superseded)
   const changes = notes.filter(n => filter !== 'Evidence' && isStale(run, n))
   const numbers = stages.map((_, i) => i + 1)
-  const missing = numbers.filter(n => run.stages[n - 1] === 'missing' && !(n === 4 && threads.length) && !reviews.some(v => v.stage === n))
+  const proofActivity = threads.length || run.falsify_warnings?.length || run.optional_projection_warnings?.length
+    || run.critic_reviews?.some(r => filter !== 'Needs attention' || r.verdict !== 'PASS')
+  const missing = numbers.filter(n => run.stages[n - 1] === 'missing' && !(n === 4 && proofActivity) && !reviews.some(v => v.stage === n))
   const shown = numbers.filter(n => filter === 'Needs attention'
-    ? needsAttention(run, n) || (n === 4 && threads.length) || reviews.some(v => v.stage === n) : !missing.includes(n)).reverse()
+    ? needsAttention(run, n) || (n === 4 && proofActivity) || reviews.some(v => v.stage === n) : !missing.includes(n)).reverse()
   const primary = primaryActivity(run)
   const active = run.running === true && filter === 'All'
   const open = manual[filter] ?? new Set([(primary === 0 && active) || shown.includes(primary) ? primary : shown[0]])

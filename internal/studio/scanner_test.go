@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +20,7 @@ import (
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
 	"autoresearcher/internal/pipeline"
+	"autoresearcher/internal/proof"
 	"autoresearcher/internal/v6/verifier"
 )
 
@@ -213,6 +216,273 @@ func (x exampleRun) bindReviews(t *testing.T) {
 	b := pipeline.Bindings{PaperPDFSHA256: x.digest(t, pdfFile), PaperTeXSHA256: x.digest(t, texFile), ClaimMapSHA256: x.digest(t, claimsFile), AuditReceiptSHA256: x.digest(t, auditFile)}
 	for receipt, report := range map[string]string{formalFile: formalReport, refereeFile: refereeReport} {
 		x.json(t, receipt, pipeline.Review{Bindings: b, ReportSHA256: x.digest(t, report), SessionID: "private-locator"})
+	}
+}
+
+const (
+	proofDir       = "04_proof/"
+	projectionTime = "2026-12-01T12:00:00Z"
+)
+
+func warningFixture(t *testing.T, node string, revision int) proof.FalsifyWarning {
+	t.Helper()
+	w := proof.FalsifyWarning{
+		SchemaVersion: proof.FalsifyWarningSchema, BranchID: "b01", TimestampUTC: projectionTime,
+		StatementRef: proof.StatementRef{NodeID: node, NodeRevision: revision, LeanStatementSHA256: sha([]byte(node))},
+		IRSHA256:     sha(nil), SolverBackend: "numeric", EvidenceKind: "numerical_violation", PointScale: 1,
+		DefectClass: "direction_inverted", NormalizedMargin: 0.125, Detail: "numerical evidence only; not a kernel refutation",
+		CandidatePoint: map[string]string{"x": "hidden-coordinate"},
+	}
+	w.WarningID = "warn-" + sha(fmt.Appendf(nil, "%s:%s:%d:%s:%s", w.BranchID, w.NodeID, revision, w.LeanStatementSHA256, w.DefectClass))
+	mustOK(t, w.Validate())
+	return w
+}
+
+func warningLines(t *testing.T, warnings ...proof.FalsifyWarning) string {
+	t.Helper()
+	var out strings.Builder
+	for _, w := range warnings {
+		line, err := novelty.Canonical(w)
+		mustOK(t, err)
+		mustOK(t, proof.Decode(line, &proof.FalsifyWarning{}))
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	return out.String()
+}
+
+func (x exampleRun) graph(t *testing.T, nodes ...proof.ProofNode) {
+	t.Helper()
+	x.json(t, proofDir+proofGraph, proof.ProofGraph{SchemaVersion: proof.ProofGraphSchema, GraphVersion: 2,
+		Phase: "blueprint_portfolio", CheckpointEvent: "plan", Nodes: nodes})
+}
+
+func (x exampleRun) critic(t *testing.T, file string, review proof.CriticReviewRecord) {
+	t.Helper()
+	review.RunID, review.SchemaVersion = x.id, proof.CriticReviewSchema
+	review.CriticFamily, review.CriticModel, review.ControllerTabID = "google", "internal-model", "hidden-control-tab"
+	review.LineageID, review.BlueprintSHA256, review.TimestampUTC = "l01", sha(nil), projectionTime
+	review.Signature = []byte("private-review-signature")
+	if review.Verdict == "REVISE_SKETCH" {
+		review.Findings = []proof.CriticFinding{{Category: "logic_gap", Severity: "major", NodeID: "b01:n", Detail: "private-finding at /tmp/private-proof"}}
+	}
+	mustOK(t, review.Validate())
+	x.json(t, proofDir+criticDir+"/"+file, review)
+}
+
+func attributionFixture(t *testing.T, tier string, milli int64, calls int) proof.OpenProverAttribution {
+	t.Helper()
+	matrix, err := proof.LoadColabRuntimeMatrix()
+	mustOK(t, err)
+	hardware := matrix.Tiers[tier]
+	model := matrix.Models[hardware.ModelKey]
+	binding := proof.VerifiedLeafBinding{CallID: "privatecall" + strings.TrimPrefix(tier, "tier_"), BranchID: "b01", NodeID: "b01:n", NodeRevision: 1, Round: 2,
+		LeafDecl: exampleTarget, GoalSHA256: sha(nil), CandidateSHA256: sha([]byte("candidate")), AssembledFile: "Solution/Main.lean",
+		AssembledFileSHA256: sha(nil), LocalAuditReceiptSHA256: sha([]byte(tier)), EgressEventSHA256: sha([]byte("event-" + tier)),
+		ModelRepo: model.HFRepo, ModelRevisionSHA: model.HFRevisionSHA}
+	m := proof.OpenProverAttribution{ModelID: model.HFRepo, ModelRevisionSHA: model.HFRevisionSHA, GPU: hardware.GPUCascadeOrder[0],
+		EffectiveDtype: "fp8_per_tensor", Calls: calls, VerifiedLeaves: 1, CumulativeCUMilli: milli,
+		CumulativeCU: float64(milli) / 1000, VerifiedLeafBindings: []proof.VerifiedLeafBinding{binding}}
+	mustOK(t, m.Validate())
+	return m
+}
+
+func (x exampleRun) provenance(t *testing.T, models ...proof.OpenProverAttribution) {
+	t.Helper()
+	p := proof.ProofProvenance{SchemaVersion: proof.ProofProvenanceSchema, RunID: x.id, Stage4Mode: "blueprint_portfolio", OpenProverModels: models}
+	x.json(t, proofDir+provenanceFile, proof.ProofEnvelope{Provenance: p, Signature: []byte("private-proof-signature")})
+}
+
+func TestLegacyRunOmitsProofProjections(t *testing.T) {
+	x := newExample(t)
+	x.paper(t)
+	s := scannerAt(t, x.dir, "")
+	check := func() {
+		t.Helper()
+		r := scanned(t, s, x.id)
+		equal(t, r.HistoricalComplete, true)
+		equal(t, len(r.OptionalProjectionWarnings), 0)
+		detail := projection(r).(map[string]any)
+		for _, key := range []string{"falsify_warnings", "critic_reviews", "open_prover_summary", "optional_projection_warnings"} {
+			if _, ok := detail[key]; ok {
+				t.Fatalf("unexpected legacy field %s", key)
+			}
+		}
+	}
+	check()
+	x.json(t, proofDir+provenanceFile, proof.ProofEnvelope{Provenance: proof.ProofProvenance{SchemaVersion: proof.ProofProvenanceSchemaV1, RunID: x.id}})
+	x.write(t, proofDir+"colab_egress.jsonl", `{"session_cu_milli":999999}`)
+	check()
+}
+
+func TestFalsifyWarningsUseOnlyCurrentGraphRevision(t *testing.T) {
+	x := newExample(t)
+	x.proof(t)
+	x.provenance(t)
+	w := warningFixture(t, "b01:n", 2)
+	node := proof.ProofNode{LeanNode: proof.LeanNode{ID: w.NodeID, Name: "n"}, NodeRevision: 2,
+		LeanStatementSHA256: w.LeanStatementSHA256, LeanDeclID: exampleTarget}
+	older := node
+	older.NodeRevision = 1
+	x.graph(t, node, older,
+		proof.ProofNode{LeanNode: proof.LeanNode{ID: "b01:fallback", Name: "fallback"}, NodeRevision: 1},
+		proof.ProofNode{LeanNode: proof.LeanNode{ID: "b01:old", Name: "old"}, NodeRevision: 1, Status: "superseded"},
+		proof.ProofNode{LeanNode: proof.LeanNode{ID: "b01:drift", Name: "drift"}, NodeRevision: 1, LeanStatementSHA256: sha(nil)})
+	log := warningLines(t, w, warningFixture(t, w.NodeID, 1), warningFixture(t, "b01:missing", 3),
+		warningFixture(t, "b01:fallback", 1), warningFixture(t, "b01:old", 1), warningFixture(t, "b01:drift", 1))
+	x.write(t, proofDir+warningLog, log)
+	s := scannerAt(t, x.dir, "")
+	r := scanned(t, s, x.id)
+	equal(t, len(r.OptionalProjectionWarnings), 0)
+	equal(t, len(r.FalsifyWarnings), 6)
+	equal(t, r.FalsifyWarnings[0], FalsifyWarningProjection{w.WarningID, w.BranchID, w.NodeID, 2, w.LeanStatementSHA256,
+		"direction_inverted", 0.125, w.Detail, exampleTarget})
+	for i, want := range []string{exampleTarget, "", "", "fallback", "", ""} {
+		equal(t, r.FalsifyWarnings[i].MappedDecl, want)
+	}
+	x.graph(t, older, node, node) // a tie is ambiguous, even with a familiar declaration
+	r = scanned(t, s, x.id)
+	equal(t, r.FalsifyWarnings[0].MappedDecl, "")
+	equal(t, len(r.OptionalProjectionWarnings), 1)
+	x.graph(t, node)
+	x.write(t, proofDir+warningLog, strings.Repeat(log, 84))
+	r = scanned(t, s, x.id)
+	equal(t, len(r.FalsifyWarnings), 500)
+	equal(t, len(r.OptionalProjectionWarnings), 1)
+}
+
+func TestCriticOrderAndCumulativeProverAttribution(t *testing.T) {
+	x := newExample(t)
+	x.proof(t)
+	x.graph(t, proof.ProofNode{LeanNode: proof.LeanNode{ID: "target"}, NodeRevision: 1})
+	x.write(t, proofDir+warningLog, "")
+	x.critic(t, "a.json", proof.CriticReviewRecord{WaveEpoch: 2, BranchID: "b01", Verdict: "PASS"})
+	x.critic(t, "b.json", proof.CriticReviewRecord{WaveEpoch: 1, BranchID: "b02", Verdict: "PASS"})
+	x.critic(t, "c.json", proof.CriticReviewRecord{WaveEpoch: 1, BranchID: "b01", Revision: 1, Verdict: "PASS"})
+	x.critic(t, "d.json", proof.CriticReviewRecord{WaveEpoch: 1, BranchID: "b01", Verdict: "REVISE_SKETCH"})
+	x.write(t, proofDir+criticDir+"/pending.tmp", "not a review")
+	first := attributionFixture(t, "tier_32b", 100, 3)
+	x.provenance(t, first)
+	s := scannerAt(t, x.dir, "")
+	equal(t, scanned(t, s, x.id).OpenProverSummary.ColabCalls, 3)
+	// Restart with a second model and repairs. Never replay prior spending or
+	// derive credit from an individual attempt, settlement or leaf binding.
+	second := attributionFixture(t, "tier_8b", 200, 5)
+	x.provenance(t, first, second)
+	x.write(t, proofDir+"colab_egress.jsonl", strings.Repeat(`{"session_cu_milli":999999}`+"\n", 5))
+	for _, reader := range []*Scanner{s, scannerAt(t, x.dir, "")} {
+		r := scanned(t, reader, x.id)
+		equal(t, len(r.OptionalProjectionWarnings), 0)
+		equal(t, len(r.CriticReviews), 4)
+		for i, key := range []string{"1:b01:0", "1:b01:1", "1:b02:0", "2:b01:0"} {
+			c := r.CriticReviews[i]
+			equal(t, fmt.Sprintf("%d:%s:%d", c.WaveEpoch, c.BranchID, c.Revision), key)
+		}
+		equal(t, r.CriticReviews[0], CriticReviewProjection{1, "b01", 0, "REVISE_SKETCH", "google", 1, "logic gap"})
+		got := r.OpenProverSummary
+		equal(t, len(got.Models), 2)
+		equal(t, got.Models[1], OpenProverModelProjection{second.ModelID, second.ModelRevisionSHA, second.GPU, second.EffectiveDtype, 5, 1, 0.2})
+		equal(t, got.TotalColabCU, 0.3)
+		equal(t, got.ColabCalls, 8)
+		equal(t, got.ColabVerifiedLeaves, 2)
+	}
+}
+
+func TestOptionalProjectionFailuresPreserveEvidence(t *testing.T) {
+	x := newExample(t)
+	s := scannerAt(t, x.dir, x.policy)
+	before := scanned(t, s, x.id)
+	check := func() *snapshot {
+		t.Helper()
+		r := scanned(t, s, x.id)
+		if len(r.OptionalProjectionWarnings) == 0 {
+			t.Fatal("optional failure was silent")
+		}
+		equal(t, r.Stages, before.Stages)
+		equal(t, r.IntegrityOK, true)
+		equal(t, r.HistoricalComplete, before.HistoricalComplete)
+		equal(t, r.Eligible, before.Eligible)
+		equal(t, r.size, before.size)
+		equal(t, maps.Equal(r.Files, before.Files), true)
+		equal(t, maps.Equal(r.Fingerprints, before.Fingerprints), true)
+		if before.RefereeStatus != nil {
+			equal(t, *r.RefereeStatus, *before.RefereeStatus)
+		}
+		return r
+	}
+	x.provenance(t) // v2, missing log and graph; not evidence of progress
+	check()
+	x.paper(t)
+	x.setReview(t, formalFile, "APPROVE", "Verdict: APPROVE")
+	x.setReview(t, refereeFile, "READY_FOR_ARXIV", "Verdict: READY_FOR_ARXIV")
+	before = scanned(t, s, x.id)
+	equal(t, before.RefereeStatus.Approved, true)
+	good := warningLines(t, warningFixture(t, "b01:n", 1))
+	x.write(t, proofDir+warningLog, "{bad\n"+good+"null\n")
+	x.write(t, proofDir+proofGraph, "[]")
+	x.write(t, proofDir+provenanceFile, `{"open_prover_models":[]}`)
+	x.write(t, proofDir+criticDir+"/bad.json", "{")
+	r := check()
+	equal(t, len(r.OptionalProjectionWarnings), 4)
+	equal(t, len(r.FalsifyWarnings), 1)
+	equal(t, r.FalsifyWarnings[0].MappedDecl, "")
+	equal(t, r.OpenProverSummary, nil)
+	equal(t, len(r.CriticReviews), 0)
+	mustOK(t, os.Remove(x.path(proofDir+criticDir+"/bad.json")))
+	x.provenance(t)
+	x.write(t, proofDir+proofGraph, `{"schema_version":"ar.proof_graph.v1","nodes":[]}`)
+	x.write(t, proofDir+warningLog, strings.Repeat("x", (4<<20)+1))
+	equal(t, len(check().FalsifyWarnings), 0)
+	// Both files fit alone, but the graph (including whitespace) and log
+	// together do not. An independent 4 MiB limit per file would fail here.
+	x.write(t, proofDir+proofGraph, `{"schema_version":"ar.proof_graph.v1","nodes":[]}`+strings.Repeat(" ", 3<<20))
+	x.write(t, proofDir+warningLog, good+strings.Repeat(" ", 2<<20))
+	equal(t, len(check().FalsifyWarnings), 0)
+}
+
+func TestOptionalProjectionRejectsAliasesAndSpecialFiles(t *testing.T) {
+	x := newExample(t)
+	x.proof(t)
+	s := scannerAt(t, x.dir, "")
+	other := exampleRun{dir: t.TempDir(), id: x.id}
+	other.write(t, proofDir+warningLog, warningLines(t, warningFixture(t, "b01:n", 1)))
+	other.critic(t, "elsewhere.json", proof.CriticReviewRecord{WaveEpoch: 1, BranchID: "b01", Verdict: "PASS"})
+	other.provenance(t, attributionFixture(t, "tier_32b", 100, 3))
+	for _, file := range []string{warningLog, criticDir} {
+		mustOK(t, os.Symlink(other.path(proofDir+file), x.path(proofDir+file)))
+	}
+	mustOK(t, os.Link(other.path(proofDir+provenanceFile), x.path(proofDir+provenanceFile)))
+	mustOK(t, syscall.Mkfifo(x.path(proofDir+proofGraph), 0600))
+	check := func() {
+		r := scanned(t, s, x.id)
+		equal(t, r.HistoricalComplete, true)
+		equal(t, len(r.OptionalProjectionWarnings), 4)
+		equal(t, len(r.CriticReviews)+len(r.FalsifyWarnings), 0)
+		equal(t, r.OpenProverSummary, nil)
+	}
+	check()
+	mustOK(t, os.Remove(x.path(proofDir+criticDir)))
+	mustOK(t, os.Mkdir(x.path(proofDir+criticDir), 0700))
+	mustOK(t, os.Symlink(other.path(proofDir+criticDir+"/elsewhere.json"), x.path(proofDir+criticDir+"/alias.json")))
+	check()
+}
+
+func TestOpenProverRejectsInvalidTotals(t *testing.T) {
+	m := attributionFixture(t, "tier_8b", 100, 3)
+	for _, field := range []string{"cu", "calls", "leaves", "gpu"} {
+		other := m
+		switch field {
+		case "cu":
+			other.CumulativeCUMilli = math.MaxInt64
+			other.CumulativeCU = float64(other.CumulativeCUMilli) / 1000
+		case "calls":
+			other.Calls = math.MaxInt
+		case "leaves":
+			other.VerifiedLeaves = -1
+		case "gpu":
+			other.GPU = "/tmp/private-proof"
+		}
+		equal(t, summarizeModels([]proof.OpenProverAttribution{m, other}), nil)
 	}
 }
 

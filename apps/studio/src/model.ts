@@ -17,8 +17,27 @@ export type Span = { start: number; end: number }
 export type Declaration = LeanNode
 export type Claim = Span & { paper_claim_id: string; title: string; tex_label: string; lean_decl: string; audit_receipt_sha256: string }
 export type LeanIndex = LeanSnapshot & { claims: Claim[] }
+export interface FalsifyWarningProjection {
+  warning_id: string; branch_id: string; node_id: string; node_revision: number; lean_statement_sha256: string
+  defect_class: string; normalized_margin: number; detail: string; mapped_decl: string
+}
+export interface CriticReviewProjection {
+  wave_epoch: number; branch_id: string; revision: number; verdict: string; critic_family: string
+  finding_count: number; summary: string
+}
+export interface OpenProverModelProjection {
+  model_id: string; model_revision_sha: string; gpu: string; effective_dtype: string
+  calls: number; verified_leaves: number; cumulative_cu: number
+}
+export interface OpenProverSummary {
+  models: OpenProverModelProjection[]; total_colab_cu: number; colab_calls: number; colab_verified_leaves: number
+}
 export interface Run extends Summary {
   files: Record<string, string>; fingerprints: Record<number, string>; claims: Claim[]
+  falsify_warnings?: FalsifyWarningProjection[]
+  critic_reviews?: CriticReviewProjection[]
+  open_prover_summary?: OpenProverSummary
+  optional_projection_warnings?: string[]
   problem: { challenge_decl: string; target_decl: string; statement: string } | null
   novelty: { verdict: string; checked_at: string; search: string; comparison: string } | null
   score: { verdict: string; sum: number } | null
@@ -154,6 +173,15 @@ export function currentSource(run: Run, lean: LeanIndex, file: string) {
   const digest = lean.file_digests?.[file]
   const path = sourcePath(file)
   return digest && digest === run.files[path] && !run.integrity_issues.includes(path) ? digest : undefined
+}
+// The scanner only maps the current graph revision. Never infer a link from
+// the historical node_id, or from a short name shared by two declarations.
+export function warningDeclaration(lean: LeanIndex, { mapped_decl }: FalsifyWarningProjection) {
+  if (!mapped_decl) return
+  const exact = lean.nodes.find(n => n.id === mapped_decl)
+  if (exact) return exact
+  const matches = lean.nodes.filter(n => n.name === mapped_decl)
+  if (matches.length === 1) return matches[0]
 }
 export function nodeEvidence(run: Run, lean: LeanIndex, node: Declaration) {
   const digest = currentSource(run, lean, node.file)
