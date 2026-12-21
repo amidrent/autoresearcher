@@ -37,6 +37,10 @@ func testBranch(id string, nodes ...proof.BlueprintNode) proof.BlueprintBranch {
 func testPlan(mode string, branches ...proof.BlueprintBranch) proof.BlueprintPlan {
 	return proof.BlueprintPlan{SchemaVersion: proof.BlueprintPlanSchema, Mode: mode, Branches: branches, QueryDispositions: []proof.QueryDisposition{}}
 }
+
+func criticPASSReply(context.Context, runnerRequest) ([]byte, error) {
+	return []byte(`{"findings":[],"verdict":"PASS"}`), nil
+}
 func testChildren(parent string, depth int, ids ...string) []proof.BlueprintNode {
 	var children []proof.BlueprintNode
 	for _, id := range ids {
@@ -155,7 +159,7 @@ func assertEpochs(t testing.TB, r *runfixture.Run, waves, launches int) {
 	must(t, err)
 	var workers int
 	for _, entry := range entries {
-		if entry.Event == "worker_launched" {
+		if entry.Event == "worker_launched" && entry.Role != "critic" {
 			workers++
 		}
 	}
@@ -286,7 +290,10 @@ func interruptedBranch(t *testing.T, child proof.BlueprintNode, schema string) (
 	moonshot(t, r)
 	svc := testServices(t, r)
 	base := testNode("base", "1 = 1")
-	svc.actor = func(_ context.Context, req runnerRequest) ([]byte, error) {
+	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		if req.Role == "critic" {
+			return criticPASSReply(ctx, req)
+		}
 		if req.Role != "strategist" {
 			return nil, errors.New("unexpected formalizer")
 		}
@@ -308,6 +315,8 @@ func interruptedBranch(t *testing.T, child proof.BlueprintNode, schema string) (
 	sibling := testChildren(base.NodeID, 2, "sibling")[0]
 	base.Deps = []string{child.NodeID, sibling.NodeID}
 	plan := testPlan("split_sorry", testBranch("b01", base, child, sibling))
+	plan.Branches[0].LineageID = "l01"
+	plan.Branches[0].SplitParentCriticSHA256 = digest(load(t, r.Path(proofDir+"/critic_reviews/1_l01_r0.json")))
 	must(t, plan.Validate())
 	testkeys.Write(t, r.Path(blueprintPath), plan)
 	for _, item := range plan.Branches[0].Nodes {
@@ -582,6 +591,9 @@ func TestV4EpochReservationAndFastPassTimeout(t *testing.T) {
 	svc := testServices(t, r)
 	var timedOut atomic.Bool
 	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		if req.Role == "critic" {
+			return criticPASSReply(ctx, req)
+		}
 		if strings.Contains(req.RWDir, "/fast_pass/") {
 			<-ctx.Done()
 			timedOut.Store(true)
@@ -617,6 +629,9 @@ func TestV4MoonshotBranchLocalProgressAndEmptyAttempt(t *testing.T) {
 			svc := testServices(t, r)
 			events := watchGraph(t, r, &svc)
 			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "critic" {
+					return criticPASSReply(ctx, req)
+				}
 				var guard GuardState
 				if err := novelty.Decode(req.Evidence[guardPath], &guard); err != nil {
 					return nil, err
@@ -677,6 +692,9 @@ func recursiveSplit(t *testing.T, refuteAgain bool) {
 	splits := 0
 	var turns atomic.Int32
 	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		if req.Role == "critic" {
+			return criticPASSReply(ctx, req)
+		}
 		if req.Role == "formalizer" {
 			n := turns.Add(1)
 			if n == 3 {
@@ -792,6 +810,9 @@ func TestV4PlannedHelperRevisions(t *testing.T) {
 			aux.Critical = false
 			var turns int
 			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "critic" {
+					return criticPASSReply(ctx, req)
+				}
 				var guard GuardState
 				if err := novelty.Decode(req.Evidence[guardPath], &guard); err != nil {
 					return nil, err
@@ -897,6 +918,9 @@ func TestV4UnscreenedHelperEditCannotReachBatch(t *testing.T) {
 	svc := testServices(t, r)
 	const wrong = "∀ (x : ℕ), x < 0"
 	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		if req.Role == "critic" {
+			return criticPASSReply(ctx, req)
+		}
 		if req.Role == "strategist" {
 			return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("aux", "∀ (x : ℕ), x ≥ 0"))))
 		}
@@ -953,6 +977,9 @@ func TestV4ActiveHintTriageAndProseRejection(t *testing.T) {
 			triaged := false
 			delivered := make(chan struct{})
 			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "critic" {
+					return criticPASSReply(ctx, req)
+				}
 				if req.Role == "formalizer" {
 					root, err := openDir(r.Dir)
 					if err != nil {
@@ -1054,6 +1081,9 @@ func TestV4StrategistPrivateMidproofQuerySkippedSafely(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(feed))}, nil
 			})
 			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "critic" {
+					return criticPASSReply(ctx, req)
+				}
 				if req.Role == "formalizer" {
 					return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(solution), 0600)
 				}
@@ -1117,6 +1147,9 @@ func TestV4StrategistTokenAndMandatoryQueryDispositions(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(data))}, nil
 			})
 			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "critic" {
+					return criticPASSReply(ctx, req)
+				}
 				if req.Role == "formalizer" {
 					if !os.IsNotExist(fileExists(token)) {
 						return nil, errors.New("token leaked into formalizer phase")
@@ -1243,6 +1276,9 @@ func sameSlugVault(t *testing.T, host bool) {
 				want = 1
 			}
 			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "critic" {
+					return criticPASSReply(ctx, req)
+				}
 				if req.Role == "strategist" {
 					return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "1 = 1")), testBranch("b02", testNode("base", "2 = 2"))))
 				}
@@ -1352,6 +1388,9 @@ func concurrentPortfolioRPCs(t *testing.T, host bool) {
 	first, second := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		if req.Role == "critic" {
+			return criticPASSReply(ctx, req)
+		}
 		if req.Role == "strategist" {
 			return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("a", "True")), testBranch("b02", testNode("b", "True"))))
 		}
@@ -1419,6 +1458,9 @@ func TestV4KernelRejectionNotProgress(t *testing.T) {
 			svc := testServices(t, r)
 			events := watchGraph(t, r, &svc)
 			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "critic" {
+					return criticPASSReply(ctx, req)
+				}
 				if req.Role == "strategist" {
 					return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("a", "True")), testBranch("b02", testNode("b", "True"))))
 				}
@@ -1465,6 +1507,9 @@ func TestV4SimultaneousWinnersAndEditDuringVerify(t *testing.T) {
 			second := make(chan struct{})
 			var retired atomic.Int32
 			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "critic" {
+					return criticPASSReply(ctx, req)
+				}
 				if req.Role == "strategist" {
 					return novelty.Canonical(testPlan("blueprint", testBranch("b02", testNode("base", "True")), testBranch("b01", testNode("base", "True"))))
 				}
@@ -1525,6 +1570,9 @@ func TestV4CriticalPruneReleasesReplacementBeforeLaunch(t *testing.T) {
 	svc := testServices(t, r)
 	events := watchGraph(t, r, &svc)
 	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		if req.Role == "critic" {
+			return criticPASSReply(ctx, req)
+		}
 		if req.Role == "strategist" {
 			if req.Family != "google" {
 				return nil, errors.New("wrong Strategist family")
@@ -1562,6 +1610,9 @@ func TestV4WallDuringRepairRetainsScannedProgress(t *testing.T) {
 	moonshot(t, r)
 	svc := testServices(t, r)
 	svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		if req.Role == "critic" {
+			return criticPASSReply(ctx, req)
+		}
 		if req.Role == "strategist" {
 			return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "True"))))
 		}

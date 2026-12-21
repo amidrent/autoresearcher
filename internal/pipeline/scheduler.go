@@ -114,6 +114,9 @@ func rankBranches(a, b *branch) int {
 type scheduler struct {
 	capacity, allocated int
 	active              map[string]*branch
+	lineages            map[string]string // branch ID -> stable lineage ID
+	freeLineages        []string          // sorted freed lineage IDs for replacement slots
+	nextLineage         int
 }
 
 func newScheduler(mode string) scheduler {
@@ -121,7 +124,61 @@ func newScheduler(mode string) scheduler {
 	if mode == admission.Moonshot {
 		capacity = 3
 	}
-	return scheduler{capacity: capacity, active: map[string]*branch{}}
+	return scheduler{capacity: capacity, active: map[string]*branch{}, lineages: map[string]string{}}
+}
+
+func (s *scheduler) initLineages() {
+	if s.lineages == nil {
+		s.lineages = map[string]string{}
+	}
+}
+
+// Assign stable lineage IDs per portfolio slot. Existing branches keep their
+// lineage across waves; replacements inherit the lowest freed slot without
+// touching unaffected siblings.
+func (s *scheduler) assignLineages(plans []proof.BlueprintBranch) error {
+	s.initLineages()
+	present := map[string]bool{}
+	for _, p := range plans {
+		present[p.BranchID] = true
+	}
+	// Reclaim lineages of branches retired since the previous assignment.
+	for id, lineage := range s.lineages {
+		if s.active[id] != nil || present[id] {
+			continue
+		}
+		if lineage != "" && !slices.Contains(s.freeLineages, lineage) {
+			s.freeLineages = append(s.freeLineages, lineage)
+		}
+		delete(s.lineages, id)
+	}
+	slices.Sort(s.freeLineages)
+	order := make([]int, len(plans))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(i, j int) int { return strings.Compare(plans[i].BranchID, plans[j].BranchID) })
+	for _, i := range order {
+		id := plans[i].BranchID
+		lineage := ""
+		if b := s.active[id]; b != nil && b.plan.LineageID != "" {
+			lineage = b.plan.LineageID
+		} else if recorded := s.lineages[id]; recorded != "" {
+			lineage = recorded
+		} else if len(s.freeLineages) > 0 {
+			lineage = s.freeLineages[0]
+			s.freeLineages = s.freeLineages[1:]
+		} else {
+			s.nextLineage++
+			if s.nextLineage > 99 {
+				return errors.New("exhausted portfolio lineage slots")
+			}
+			lineage = fmt.Sprintf("l%02d", s.nextLineage)
+		}
+		s.lineages[id] = lineage
+		plans[i].LineageID = lineage
+	}
+	return nil
 }
 
 func (s *scheduler) ranked() []*branch {

@@ -88,6 +88,9 @@ func TestHostV4BatchAndVault(t *testing.T) {
 			events := watchGraph(t, r, &svc)
 			second := make(chan struct{})
 			svc.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role == "critic" {
+					return criticPASSReply(ctx, req)
+				}
 				if req.Role == "strategist" {
 					branches := []proof.BlueprintBranch{testBranch("b01", testNode("base", "1 = 1"))}
 					if mode == "duplicate" {

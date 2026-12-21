@@ -294,15 +294,30 @@ func (e *proofEngine) evidence() (map[string][]byte, error) {
 		}
 		out[name] = data
 	}
-	for _, path := range []string{admission.ProblemPath, admission.ExtractsPath, graphPath, guardPath, vaultPath, blueprintPath, tracePath} {
+	for _, path := range []string{admission.ProblemPath, admission.ExtractsPath, graphPath, guardPath, vaultPath, blueprintPath, tracePath, candidateBlueprintPath} {
 		data, err := e.pin.ReadFile(path, maxSource)
-		if errors.Is(err, fs.ErrNotExist) && (path == blueprintPath || path == tracePath) {
+		if errors.Is(err, fs.ErrNotExist) && (path == blueprintPath || path == tracePath || path == candidateBlueprintPath) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
 		out[path] = data
+	}
+	if entries, err := fs.ReadDir(e.root.FS(), criticReviewDir); err == nil {
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") {
+				return nil, proof.ErrInvalid
+			}
+			path := criticReviewDir + "/" + entry.Name()
+			data, err := e.pin.ReadFile(path, maxSource)
+			if err != nil {
+				return nil, err
+			}
+			out[path] = data
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
 	}
 	// The exact in-memory snapshot, not hints arriving mid-turn, is injected.
 	raw, err := novelty.Canonical(e.inbox)

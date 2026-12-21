@@ -195,10 +195,17 @@ func (e *proofEngine) lookup(ctx context.Context, turn *proof.StrategistTurn, p 
 // Mint a separate host-only capability for each turn, including refinement.
 // Close it before another role, a child screen or a second turn can start.
 func (e *proofEngine) askStrategist(ctx context.Context, mode string, split *splitRequest) (proof.BlueprintPlan, error) {
+	return e.askStrategistNote(ctx, mode, split, "")
+}
+
+func (e *proofEngine) askStrategistNote(ctx context.Context, mode string, split *splitRequest, note string) (proof.BlueprintPlan, error) {
 	req, err := e.strategistRequest(mode, split)
 	var plan proof.BlueprintPlan
 	if err != nil {
 		return plan, err
+	}
+	if note != "" {
+		req.Task += "\n" + note
 	}
 	var delivered []string
 	ask := func() (err error) {
@@ -312,10 +319,25 @@ func (e *proofEngine) strategize(ctx context.Context, mode string, split *splitR
 		if err != nil {
 			return err
 		}
+		if split == nil && e.mode == portfolio && oneOfMode(mode, "blueprint", "replacement", "hint_triage") {
+			p, err = e.criticReviewPlan(ctx, p, mode)
+			if err != nil {
+				return err
+			}
+		}
 		if err := e.commitPlan(ctx, p, split); err != errReviseSplit {
 			return err
 		}
 	}
+}
+
+func oneOfMode(mode string, choices ...string) bool {
+	for _, c := range choices {
+		if mode == c {
+			return true
+		}
+	}
+	return false
 }
 
 var errReviseSplit = errors.New("revise refuted split")
@@ -337,6 +359,9 @@ func (e *proofEngine) commitPlan(ctx context.Context, p proof.BlueprintPlan, spl
 		b := e.schedule.active[split.BranchID]
 		prior = b.plan
 		b.splits[split.Parent]++
+		if err := e.deriveSplitCriticBinding(plans, split.BranchID, prior); err != nil {
+			return err
+		}
 	}
 	active := map[string]*branch{}
 	for _, bp := range plans {
@@ -351,6 +376,9 @@ func (e *proofEngine) commitPlan(ctx context.Context, p proof.BlueprintPlan, spl
 	e.schedule.active, e.graph = active, g
 	e.dispositions = append(e.dispositions, p.QueryDispositions...)
 	p.Branches = plans
+	if err := p.Validate(); err != nil {
+		return err
+	}
 	if err = e.writeJSON(blueprintPath, p); err != nil {
 		return err
 	}
