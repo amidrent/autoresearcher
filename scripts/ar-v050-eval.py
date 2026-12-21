@@ -9,8 +9,11 @@ Collection: --evidence-dir DIR --evidence-sha256 PIN [--runs-dir RUNS]
   case3, case4 and universal.
   Each proof case pins run_id and proof_envelope_sha256 plus the measurements
   checked below (wall times, observed semantic query and result hashes, CU
-  recovery and Vault slug). Collection replays the query against the signed
-  index, measures both Quasar trees with the checkout's Go implementation,
+  recovery and Vault slug). For each signal, pin a distinct interrupted run
+  (run_id, proof_envelope_sha256), the controller's signal_utc and the observed
+  session inventory. Collection checks these against Stage 4, the signed ledger
+  and the actual settlement. It replays the queries against the signed index,
+  measures both Quasar trees with the checkout's Go implementation,
   checks the CU boundary and reads live `colab usage` and `colab sessions`.
   No run may supply public fingerprints, a kernel report or a CLI exit code
   in lieu of these checks. See engine/tests/test_v050_eval.py for input shape.
@@ -22,7 +25,8 @@ Collection: --evidence-dir DIR --evidence-sha256 PIN [--runs-dir RUNS]
 Replay: --validate-manifest FILE --evidence-sha256 PIN
   PIN is now the receipt SHA-256 printed by successful collection, retained
   outside the manifest. This authenticates even unsigned host measurements and
-  CLI reports. Replay rechecks the joins and signatures against external trust
+  CLI reports. Replay rechecks the joins and signatures against external trust,
+  remeasures the embedded, audit-bound Quasar sources and CU boundary with Go,
   and reruns the local kernel probes in the pinned Lean sandbox. It neither
   refreshes admission nor grants compute authority.
 """
@@ -31,6 +35,7 @@ import argparse
 import base64
 from collections import Counter
 from datetime import datetime, timezone
+from graphlib import TopologicalSorter
 import hashlib
 import importlib.util
 import math
@@ -348,18 +353,21 @@ MODEL_FIELDS = 'model_id model_revision_sha gpu effective_dtype calls verified_l
 CORE = 'run_id proof_envelope_sha256 proof_envelope audit_receipt pipeline_check mode'
 
 
-def parent(g, challenge, pub):
+def provenance(g, pub, status):
     env = g['proof_envelope']
     closed(env, 'provenance signature')
     p = env['provenance']
     closed(p, PROVENANCE, 'open_prover_models critic_reviews_sha256 colab_egress_sha256')
     require(p['schema_version'] == 'ar.proof_provenance.v2' and p['engine_version'] == VERSION and
-            p['run_id'] == g['run_id'] and p['challenge_sha256'] == challenge and p['authoritative'] is True and
-            p['status'] == 'proved' and p['barrier_report_sha256'] == '' and sha(env) == g['proof_envelope_sha256'],
-            'unproved, stale or mixed parent')
+            p['run_id'] == g['run_id'] and p['authoritative'] is True and p['status'] == status and
+            p['barrier_report_sha256'] == '' and sha(env) == g['proof_envelope_sha256'], 'stale or mixed generation')
     integer(p['ledger_head_seq'], 1)
+    empty = {'barrier_report_sha256', 'citations_trace_sha256'}
+    if status == 'interrupted':
+        require(p['stage_4_mode'] == 'blueprint_portfolio' and p['audit_receipt_sha256'] == p['simplify_receipt_sha256'] == '')
+        empty.update(('audit_receipt_sha256', 'simplify_receipt_sha256'))
     for key, value in p.items():
-        if key.endswith('_sha256') and not (key in ('barrier_report_sha256', 'citations_trace_sha256') and value == ''):
+        if key.endswith('_sha256') and not (key in empty and value == ''):
             hex_hash(value)
     w2.verify_signature(pub, 'proof-meta', p, env['signature'])
     require(g['mode'] in ('STANDARD', 'BOUNDED_MOONSHOT') and
@@ -380,10 +388,13 @@ def parent(g, challenge, pub):
         identities, calls = [], set()
         for model in rows(p['open_prover_models']):
             closed(model, MODEL_FIELDS)
-            identities.append(w2.model_tuple(model, 'model_id'))
+            # A killed allocation can be billed before its first inference.
+            unstarted = status == 'interrupted' and model['effective_dtype'] == 'uninitialized'
+            identities.append(colab_model(model, 'model_id', unstarted))
             bindings = rows(model['verified_leaf_bindings'], 0)
             same(model['verified_leaves'], len(bindings))
-            integer(model['calls'], max(1, len(bindings)))
+            integer(model['calls'], max(int(status == 'proved'), len(bindings)))
+            require(not unstarted or model['calls'] == 0)
             require(type(model['cumulative_cu']) in (int, float) and
                     model['cumulative_cu'] == integer(model['cumulative_cu_milli'], 1) / 1000)
             for binding in bindings:
@@ -394,6 +405,19 @@ def parent(g, challenge, pub):
         require(sorted(set(identities)) == identities, 'duplicate or unsorted attribution')
     if p['stage_4_mode'] != 'blueprint_portfolio':
         closed(p, PROVENANCE)
+    return p
+
+
+def colab_model(record, field='model_repo', unstarted=False):
+    dtype = 'bfloat16' if record['gpu'] == 'A100' else 'fp8_per_tensor'
+    key = w2.model_tuple(dict(record, effective_dtype=dtype), field)
+    same(record['effective_dtype'], 'uninitialized' if unstarted else dtype)
+    return (*key[:3], record['effective_dtype'])
+
+
+def parent(g, challenge, pub):
+    p = provenance(g, pub, 'proved')
+    same(p['challenge_sha256'], challenge)
     # The producer publishes auditName via RunMutation.livePath in 05_verify.
     # Keep the required passed projection outside the signed ar-v6 bytes.
     receipt = g['audit_receipt']
@@ -406,7 +430,7 @@ def parent(g, challenge, pub):
         same(a['resolved_goal_decl'], 'Challenge.' + name)
         same(p['stage_4_mode'], 'blueprint_portfolio')
     same(g['pipeline_check'], {'command': 'pipeline-check --through-stage 5', 'run_id': p['run_id'],
-                               'proof_envelope_sha256': sha(env), 'report': report(5)})
+                               'proof_envelope_sha256': g['proof_envelope_sha256'], 'report': report(5)})
     return p, files
 
 
@@ -441,23 +465,32 @@ def critic(g, p, pub, policy):
         require(e['controller_tab_id'] == r['controller_tab_id'] and e['epoch'] == epoch and
                 e['family'] == r['critic_family'] and e['role'] == canonical(commitment).decode())
         manifest['04_proof/critic_reviews/' + name] = h
-        reviews[h] = r
+        reviews[h] = r, e
     require(not entries and manifest and sha(manifest) == p['critic_reviews_sha256'], 'critic inventory mismatch')
     # The controller commits the candidate before inserting critic_review_sha256.
     branch = g['committed_branch']
     closed(branch, 'branch_id lineage_id critic_review_sha256 strategy_summary nodes')
-    review = reviews[branch['critic_review_sha256']]
+    review, commitment = reviews[branch['critic_review_sha256']]
     epoch = max(e['epoch'] for e in g['run_ledger'] if e['event'] == 'epoch_reserved')
     require(review['wave_epoch'] == epoch and review['branch_id'] == branch['branch_id'] and
             review['lineage_id'] == branch['lineage_id'] and review['verdict'] != 'INCONCLUSIVE_FALLBACK' and
             (review['revision'] == 1 or review['verdict'] == 'PASS') and
             review['blueprint_sha256'] == sha(pick(branch, 'branch_id lineage_id strategy_summary nodes')), 'unbound blueprint')
+    # The signed review must precede a real formalizer turn, not merely
+    # appear somewhere in the same epoch as an already completed attempt.
+    turns = {e['controller_tab_id'] for e in g['run_ledger'] if e['event'] == 'worker_launched' and
+             e['role'] == 'formalizer' and e['family'] == p['prover_family'] and e['epoch'] == epoch and
+             e['seq'] > commitment['seq']}
+    retired = [e for e in g['run_ledger'] if e['event'] == 'worker_retired' and e['controller_tab_id'] in turns]
+    require(retired, 'no post-review formalizer turn')
     seen = set()
     for n in rows(branch['nodes']):
         closed(n, 'node_id node_revision parent_node_id depth deps critical lean_statement tactic_family falsify_spec')
-        require(text(n['node_id']) not in seen and type(n['critical']) is bool and type(n['deps']) is list)
+        require(text(n['node_id']) not in seen and type(n['critical']) is bool and text(n['tactic_family']))
+        deps = rows(n['deps'], 0)
+        require(len(set(deps)) == len(deps) and all(text(dep) for dep in deps))
         seen.add(n['node_id'])
-        integer(n['depth'], 0, 3)
+        integer(n['depth'], 1, 3)
         integer(n['node_revision'], 1)
         spec = n['falsify_spec']
         closed(spec, 'schema_version node_id node_revision lean_statement_sha256 lean_statement kind variables assumptions conclusion smt2_conclusion')
@@ -466,23 +499,25 @@ def critic(g, p, pub, policy):
                 spec['lean_statement_sha256'] == digest(text(n['lean_statement']).encode()))
         for variable in rows(spec['variables'], 0):
             closed(variable, 'name sort grid')
-    return branch['branch_id'], epoch
+    dag = TopologicalSorter({n['node_id']: n['deps'] for n in branch['nodes']})
+    require(set(dag.static_order()) == seen, 'unknown blueprint prerequisite')
+    return branch['branch_id'], epoch, retired[0]
 
 
 def verified_declarations(graph, p, files, target):
-    """Only materialized verified declarations count, never historical branch nodes."""
+    """Only verified prerequisites reachable from the unique winning target count."""
     closed(graph, 'schema_version graph_version checkpoint_event phase max_concurrent_lean_procs nodes')
     require(graph['schema_version'] == 'ar.proof_graph.v1' and graph['phase'] == 'verified' and
             sha(graph) == p['proof_graph_sha256'], 'unbound winning proof graph')
     integer(graph['graph_version'], 1)
     integer(graph['max_concurrent_lean_procs'], 0, 3)
-    declarations, ids, materialized = set(), set(), set()
+    nodes, materialized, roots = {}, set(), []
     for n in rows(graph['nodes']):
         closed(n, 'id name kind file start end deps node_revision lean_statement_sha256 blueprint_id lean_decl_id '
                'parent_node_id depth status branch_id critical live_source_path source_sha256 sorry_count '
                'obstruction_ids vault_ref updated_utc')
-        require(text(n['id']) not in ids and type(n['critical']) is bool)
-        ids.add(n['id'])
+        require(text(n['id']) not in nodes and type(n['critical']) is bool)
+        nodes[n['id']] = n
         integer(n['node_revision'], 1)
         integer(n['depth'], 0, 3)
         hex_hash(n['lean_statement_sha256'])
@@ -491,7 +526,9 @@ def verified_declarations(graph, p, files, target):
             values = rows(n[field], 0)
             require(len(set(values)) == len(values) and all(text(value) for value in values))
         if not n['file']:
-            require(n['status'] not in ('verified', 'proved') and not n['source_sha256'] and not n['live_source_path'])
+            require(n['file'] == n['source_sha256'] == n['live_source_path'] == '' and n['status'] not in ('verified', 'proved'))
+            integer(n['start'], 0, 0)
+            integer(n['end'], 0, 0)
             continue
         name, path = text(n['name']), n['file']
         require(n['status'] == 'verified' and n['lean_decl_id'] == name and n['live_source_path'] == '04_proof/' + path
@@ -499,11 +536,18 @@ def verified_declarations(graph, p, files, target):
         materialized.add((path, name))
         integer(n['sorry_count'], 0, 0)
         integer(n['end'], integer(n['start'], 1))
-        if n['kind'] in ('lemma', 'theorem'):
-            declarations.add((path, name))
-    require(all(set(node['deps']) <= ids for node in graph['nodes']), 'unknown proof dependency')
-    require(any(name == target for _, name in declarations), 'missing verified parent declaration')
-    return declarations
+        if name == target and n['kind'] in ('lemma', 'theorem'):
+            roots.append(n['id'])
+    require(len(roots) == 1, 'missing or ambiguous verified parent declaration')
+    # TopologicalSorter rejects cycles but implicitly adds unknown prerequisites.
+    order = tuple(TopologicalSorter({key: n['deps'] for key, n in nodes.items()}).static_order())
+    require(len(order) == len(nodes), 'unknown proof dependency')
+    reachable = set(roots)
+    for key in reversed(order):
+        if key in reachable:
+            require(nodes[key]['file'], 'historical node in verified proof')
+            reachable.update(nodes[key]['deps'])
+    return {(nodes[key]['file'], nodes[key]['name']) for key in reachable if nodes[key]['kind'] in ('lemma', 'theorem')}
 
 
 def egress(g, p, paid, reviewed, files):
@@ -520,8 +564,7 @@ def egress(g, p, paid, reviewed, files):
         require(r['schema_version'] == 'ar.colab_egress.v1' and r['run_id'] == p['run_id'] and
                 r['allow_colab_prover'] is True and r['authorization_source'] in ('cli_flag', 'intake_opt_in') and
                 name not in settled and re.fullmatch('ar-leaf-[a-z0-9]{8}-[a-z0-9]{8}', name))
-        key = w2.model_tuple(r)
-        require(key[3] == ('bfloat16' if key[2] == 'A100' else 'fp8_per_tensor'))
+        key = colab_model(r)
         cascade = r.get('gpu_cascade_reason')
         if 'gpu_cascade_reason' in r:
             require(key == w2.L4 and cascade in ('tier_32b_capacity_503', 'tier_32b_unverified_preflight'))
@@ -583,8 +626,11 @@ def egress(g, p, paid, reviewed, files):
         require(stamp(prev['timestamp_utc']) <= stamp(local['verified_utc']), 'audit predates intent')
         model['bindings'].append(binding)
         path, decl = binding['assembled_file'], binding['leaf_decl']
-        if (key[:2] == GOEDEL and (r['branch_id'], epoch) == reviewed and
+        if (key[:2] == GOEDEL and (r['branch_id'], epoch) == reviewed[:2] and
                 files.get(path) == binding['assembled_file_sha256'] and (path, decl) in declarations):
+            turn = reviewed[2]
+            require(turn['seq'] < billed[r['egress_event_sha256']]['seq'] and
+                    stamp(turn['timestamp_utc']) <= stamp(prev['timestamp_utc']), 'attempt predates formalizer')
             # VerifyBranchLeaf counts remaining holes in this exact file. The
             # audited final file cannot be the result of a partial splice.
             integer(local['sorry_after'], 0, 0)
@@ -661,7 +707,7 @@ def optimization(a, b, index_sha, pub, policy):
 
 
 def quasar(g, pub, baseline):
-    closed(g, CORE + ' metric protected_public_decls_before protected_public_decls_after simplify_receipt run_ledger')
+    closed(g, CORE + ' metric solution_sources protected_public_decls_before protected_public_decls_after simplify_receipt run_ledger')
     p, final_files = parent(g, QUASAR, pub)
     original_files = file_inventory(baseline['solution_files'])
     require(len(original_files) == 9 and sum(f['loc'] for f in baseline['solution_files']) == 1937)
@@ -732,7 +778,53 @@ def quasar(g, pub, baseline):
     return {'loc_before': before, 'loc_after': after, 'net_reduction': (before - after) / before}
 
 
-def colab(g):
+RECOVERY_INPUT = ('run_id proof_envelope_sha256 signal signal_utc session_name command before after '
+                  'recover_exit_code orphan_sessions')
+
+
+def recovery(event, signal, pub, observed):
+    """The controller observes the signal; the run must independently prove teardown."""
+    closed(event, RECOVERY_INPUT + ' mode proof_envelope run_ledger settlement pipeline_check')
+    name, run = event['session_name'], event['run_id']
+    require(re.fullmatch('ar-leaf-' + digest(run.encode())[:8] + '-[a-z0-9]{8}', name))
+    same(pick(event, 'signal command before after recover_exit_code orphan_sessions'),
+         dict(signal=signal, command='colab sessions', before=[name], after=[], recover_exit_code=0, orphan_sessions=0))
+    same(event['pipeline_check'], report(4))
+    p = provenance(event, pub, 'interrupted')
+    settlement = event['settlement']
+    require(settlement['schema_version'] == 'ar.colab_egress.v1' and settlement['phase'] == 'session_settled' and
+            settlement['run_id'] == run and settlement['session_name'] == name and settlement['allow_colab_prover'] is True and
+            settlement['authorization_source'] in ('cli_flag', 'intake_opt_in'))
+    epoch = integer(settlement['epoch'], 1)
+    h = w2.event_digest(settlement)
+    same(settlement['egress_event_sha256'], h)
+    charge = w2.settlement(settlement)
+    key = colab_model(settlement, unstarted=settlement['effective_dtype'] == 'uninitialized')
+    require(any(colab_model(m, 'model_id', m['effective_dtype'] == 'uninitialized') == key and
+                m['cumulative_cu_milli'] >= charge for m in p['open_prover_models']), 'unbilled recovery')
+    require(stamp(settlement['session_started_utc']) <= stamp(event['signal_utc']) <= stamp(settlement['session_stopped_utc']),
+            'signal outside session')
+    ledger = rows(event['run_ledger'])
+    terminal = ledger[-1]
+    prev, commits = '', []
+    for seq, e in enumerate(ledger, 1):
+        w2.ledger_entry(e, pub)
+        require(e['run_id'] == run and e['seq'] == seq and e['prev_entry_sha256'] == prev, 'broken recovery chain')
+        prev = sha(e)
+        if e['event'] == 'colab_session_settled' and e['controller_tab_id'] == name:
+            commits.append(e)
+        if e['event'] == 'recovery_interrupted':
+            same(seq, len(ledger))
+    require(len(ledger) == p['ledger_head_seq'] and prev == p['ledger_head_sha256'] and
+            terminal['event'] == 'recovery_interrupted' and terminal['epoch'] == epoch and len(commits) == 1,
+            'missing recovery terminal')
+    commit, = commits
+    require(commit['artifact_sha256'] == h and commit['epoch'] == epoch and commit['role'] == 'leaf-prover' and
+            commit['family'] == '' and commit['timestamp_utc'] == settlement['timestamp_utc'] and
+            stamp(commit['timestamp_utc']) <= stamp(terminal['timestamp_utc']) <= observed, 'unbound session settlement')
+
+
+def colab(g, pub):
     closed(g, 'usage boundary recovery')
     usage = g['usage']
     closed(usage, 'command exit_code balance_mcu active_assignments timestamp_utc')
@@ -740,7 +832,7 @@ def colab(g):
     integer(usage['exit_code'], 0, 0)
     integer(usage['balance_mcu'], 1)
     integer(usage['active_assignments'], 0, 0)
-    stamp(usage['timestamp_utc'])
+    observed = stamp(usage['timestamp_utc'])
     # Actual STANDARD selection: an unverified 32B preflight falling back to
     # 8B must not be reported as 32B. One cent is ten, not one, milli-CU.
     same(g['boundary'], [{'balance_mcu': 1_375_000, 'tier': 'tier_8b'},
@@ -749,10 +841,9 @@ def colab(g):
     seen = set()
     for signal, event in g['recovery'].items():
         session = event['session_name']
-        require(re.fullmatch('ar-leaf-[a-z0-9]{8}-[a-z0-9]{8}', session) and session not in seen)
+        require(session not in seen, 'reused recovery session')
         seen.add(session)
-        same(event, {'session_name': session, 'signal': signal, 'command': 'colab sessions', 'before': [session],
-                     'after': [], 'recover_exit_code': 0, 'orphan_sessions': 0})
+        recovery(event, signal, pub, observed)
 
 
 def lemma_probe(source, decl, challenge):
@@ -940,7 +1031,7 @@ def case4(g, pub, policy):
     challenge = fixture('case4_aro_moonshot.lean', MOONSHOT)
     require(len(challenge) == 3770 and g['mode'] == 'BOUNDED_MOONSHOT')
     p, _ = parent(g, MOONSHOT, pub)
-    colab(g['colab'])
+    colab(g['colab'], pub)
     vault(g['vault'], p, challenge)
     publication(g, p, pub, policy)
 
@@ -1000,11 +1091,13 @@ def identity(gates, revision, policy):
     require(meta['git_head_sha'] == revision and meta['engine_version'] == VERSION and sha(policy) == meta['policy_sha256'])
     hex_hash(meta['binary_sha256'])
     seen = set(ARCHIVES)
-    for case in PROOFS:
-        name = gates[case]['run_id']
+    recoveries = gates['case4']['colab']['recovery']
+    closed(recoveries, 'SIGTERM SIGKILL')
+    for run in [*(gates[case] for case in PROOFS), *recoveries.values()]:
+        name = run['run_id']
         require(re.fullmatch('[a-z0-9][a-z0-9_-]{0,127}', name) and name not in seen, 'mixed run')
         seen.add(name)
-        hex_hash(gates[case]['proof_envelope_sha256'])
+        hex_hash(run['proof_envelope_sha256'])
     return trust(policy)
 
 
@@ -1031,6 +1124,11 @@ def validate_manifest(data, revision, policy):
     gates = result['gates']
     replay_refutations(gates['case1'], result['metrics']['case1'])
     probe_vault(gates['case4']['vault'])
+    baseline, = [a for a in gates['universal']['archival_replay'] if a['run_id'] == QUASAR_RUN]
+    fingerprints, boundary = measure_solutions(gates['case3'], baseline)
+    for key, value in fingerprints.items():
+        same(gates['case3'][key], value)
+    same(gates['case4']['colab']['boundary'], boundary)
     return result
 
 
@@ -1281,7 +1379,7 @@ def collect_leaf(stage, g):
     g['committed_branch'] = rows(matches)[0]
 
 
-def collect_semantic(args, g):
+def collect_semantic(args, g, wave):
     tool = g['mathlib_semantic']
     closed(tool, 'run_id command exit_code receipt_sha256 query query_sha256 hybrid results_sha256 result_count')
     require(type(tool['hybrid']) is bool and len(text(tool['query']).encode()) <= 1024 and
@@ -1290,12 +1388,39 @@ def collect_semantic(args, g):
     index = trust_dir / 'mathlib-index' / (w1.SEMANTIC + '.receipt.json')
     g['semantic_index'] = w2.canonical_file(index)
     same(sha(g['semantic_index']), tool['receipt_sha256'])
-    limit = str(integer(tool['result_count'], 1, 50))
-    raw = command(args.binary, 'mathlib-semantic', '--trust-dir', trust_dir, '--lean-root', ROOT / 'verification/lean',
-                  '--query=' + tool['query'], '--limit', limit, '--hybrid=' + str(tool['hybrid']).lower())
-    tool['results'] = decode(raw)
+    same(wave['semantic_receipt_sha256'], tool['receipt_sha256'])
+
+    def query(text, hybrid, limit):
+        raw = command(args.binary, 'mathlib-semantic', '--trust-dir', trust_dir, '--lean-root', ROOT / 'verification/lean',
+                      '--query=' + text, '--limit', str(limit), '--hybrid=' + str(hybrid).lower())
+        return w1.ranked(raw, hybrid, limit=limit)
+
+    tool['results'] = query(tool['query'], tool['hybrid'], integer(tool['result_count'], 1, 50))
     same(sha(tool['results']), tool['results_sha256'])
+    # Self-consistent scores do not establish that the signed index actually
+    # returned the submitted ranking. Replay both modes of every frozen query.
+    for mode, results in wave['semantic'].items():
+        for row in results.values():
+            same(query(row['query'], mode == 'hybrid', 10), row['top10'])
     same(digest(read(index)), tool['receipt_sha256'])
+
+
+def collect_recovery(args, cu, snapshots):
+    closed(cu, 'recovery')
+    for event in cu['recovery'].values():
+        closed(event, RECOVERY_INPUT)
+        run = args.runs_dir / event['run_id']
+        snapshots[run.name] = tree_sha256(run)
+        stage = run / '04_proof'
+        env = w2.canonical_file(stage / 'proof_provenance.json')
+        same(sha(env), event['proof_envelope_sha256'])
+        p = env['provenance']
+        event['mode'] = intake(run, p['challenge_sha256'])
+        event['pipeline_check'] = check(args, run, 4)
+        records = w2.jsonl(stage / 'colab_egress.jsonl')
+        same(digest(b''.join(canonical(r) + b'\n' for r in records)), p['colab_egress_sha256'])
+        settlement, = [r for r in records if r['phase'] == 'session_settled' and r['session_name'] == event['session_name']]
+        event.update(proof_envelope=env, settlement=settlement, run_ledger=w2.jsonl(stage / 'run_ledger.jsonl'))
 
 
 def collect_vault(stage, v):
@@ -1405,31 +1530,43 @@ def measure_go(trees):
         return result
 
 
-def collect_measurements(args, gates, baseline):
-    g = gates['case3']
+def measure_solutions(g, baseline):
+    sources = g['solution_sources']
+    closed(sources, 'before after')
     trees = {}
-    for side, run_id, inventory in (('before', QUASAR_RUN, baseline), ('after', g['run_id'], g['audit_receipt']['receipt'])):
-        files = {}
-        for path, expected in file_inventory(inventory['solution_files']).items():
-            data = read(args.runs_dir / run_id / '04_proof' / path)
-            same(digest(data), expected)
-            files[path] = data
-        trees[side] = files
+    for side, receipt in (('before', baseline), ('after', g['audit_receipt']['receipt'])):
+        closed(sources[side], file_inventory(receipt['solution_files']))
+        trees[side] = {}
+        for f in receipt['solution_files']:
+            path = f['path']
+            data = sources[side][path].encode()
+            same(digest(data), f['sha256'])
+            same(physical_loc(data), f['loc'])
+            trees[side][path] = data
     observations = measure_go(trees)
+    fingerprints = {}
     for side, key in (('before', 'tier1_loc_before'), ('after', 'tier2_loc_after')):
         measurement = observations[side]
         same(measurement['loc'], g['simplify_receipt'][key])
         same(measurement['count'], g['simplify_receipt']['decls_' + side])
-        g['protected_public_decls_' + side] = {
+        fingerprints['protected_public_decls_' + side] = {
             k: dict(kind=d['Kind'], visibility=d['Visibility'], interface_fingerprint=d['InterfaceFingerprint'],
                     active_context_fingerprint=d['ActiveContextFingerprint']) for k, d in measurement['decls'].items()}
-    same(g['protected_public_decls_before'], g['protected_public_decls_after'])
-    g['metric'] = 'paper.AnalyzeSolutionBytes'
+    same(fingerprints['protected_public_decls_before'], fingerprints['protected_public_decls_after'])
+    return fingerprints, observations['boundary']
+
+
+def collect_measurements(args, gates, baseline):
+    g = gates['case3']
+    g['solution_sources'] = {}
+    for side, run_id, receipt in (('before', QUASAR_RUN, baseline), ('after', g['run_id'], g['audit_receipt']['receipt'])):
+        stage = args.runs_dir / run_id / '04_proof'
+        g['solution_sources'][side] = {path: read(stage / path).decode() for path in file_inventory(receipt['solution_files'])}
+    fingerprints, boundary = measure_solutions(g, baseline)
+    g.update(fingerprints, metric='paper.AnalyzeSolutionBytes')
     cu = gates['case4']['colab']
-    closed(cu, 'recovery')
-    cu['boundary'] = observations['boundary']
+    cu['boundary'] = boundary
     cu['usage'] = live_usage()
-    colab(cu)
 
 
 def live_usage():
@@ -1497,10 +1634,11 @@ def collect(args, revision, policy, measurements):
         inventory(run, a)
         if case == 'case2b':
             collect_leaf(stage, g)
-            collect_semantic(args, g)
+            collect_semantic(args, g, gates['case1'])
         elif case == 'case3':
             g.update(run_ledger=w2.jsonl(stage / 'run_ledger.jsonl'), simplify_receipt=w2.canonical_file(stage / 'simplify_receipt.json'))
         elif case == 'case4':
+            collect_recovery(args, g['colab'], snapshots)
             collect_vault(stage, g['vault'])
             collect_paper(args, run, g)
     collect_measurements(args, gates, archive[QUASAR_RUN])

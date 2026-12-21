@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -27,7 +28,7 @@ LARGE = ('Goedel-LM/Goedel-Prover-V2-32B', '851bf85d329b0f819e1a44db30e05d16e07d
 SOURCE = b'theorem parent : True := by trivial\n'
 LEAF_SOURCE = ('namespace Solution.Main\n'
                'theorem lemma1 : ∀ n : ℕ, n ≤ n := by intro n; exact Nat.le_refl n\n'
-               'theorem btn_aro2_ellipsoidal_aarc_duality : True := by trivial\n'
+               'theorem btn_aro2_ellipsoidal_aarc_duality : ∀ n : ℕ, n ≤ n := lemma1\n'
                'end Solution.Main\n').encode()
 VAULT = '''import Challenge
 namespace Solution.Vault.transfer
@@ -140,6 +141,22 @@ def wave_one(index):
     return g
 
 
+def quasar_trees():
+    # Real Go scanner inputs with distinct public/private inventories at the LOC boundary.
+    trees = {}
+    for side, loc, count in [('before', 217, 30), ('after', 1743, 25)]:
+        body = 'namespace Solution.Main\ntheorem quasar : True := by trivial\n'
+        body += ''.join(f'private theorem helper{i} : True := by trivial\n' for i in range(1, count))
+        body += 'end Solution.Main\n'
+        trees[side] = {'Solution/Main.lean': (body + '-- text\n' * (loc - len(body.splitlines()))).encode()}
+    for i in range(8):
+        trees['before'][f'Solution/Q{i}.lean'] = b'-- text\n' * 215
+    return trees
+
+
+QUASAR_TREES = quasar_trees()
+
+
 def universal():
     def suite(cmd, **kwargs):
         return dict(git_head_sha=REV, command=cmd, exit_code=0, tests=50, skipped=0, **kwargs)
@@ -157,8 +174,8 @@ def universal():
         elif name == ev.QUASAR_RUN:
             entry['audit_receipt_sha256'] = ev.QUASAR_AUDIT
             entry['proof_envelope_sha256'] = sha('archive-envelope')
-            entry['solution_files'] = [dict(path='Solution/Main.lean', loc=217, sha256=digest(b'line\n' * 217))] + [
-                dict(path=f'Solution/Q{i}.lean', loc=215, sha256=digest(b'line\n' * 215)) for i in range(8)]
+            entry['solution_files'] = [dict(path=k, loc=len(raw.splitlines()), sha256=digest(raw))
+                                       for k, raw in QUASAR_TREES['before'].items()]
         result['archival_replay'].append(entry)
     return result
 
@@ -167,7 +184,7 @@ def proof(case, name):
     run = 'new-' + case
     challenge = ev.PROOFS[case]
     mode = {'case2a': 'fast_pass', 'case3': 'imported_verified'}.get(case, 'blueprint_portfolio')
-    a = audit(challenge, name, {'case2b': LEAF_SOURCE, 'case3': b'line\n' * 1743}.get(case, SOURCE))
+    a = audit(challenge, name, {'case2b': LEAF_SOURCE, 'case3': QUASAR_TREES['after']['Solution/Main.lean']}.get(case, SOURCE))
     p = dict(schema_version='ar.proof_provenance.v2', engine_version='0.5.0', run_id=run, challenge_sha256=challenge,
              prover_family='openai', strategist_family='', contributing_families=['openai'], stage_4_mode=mode,
              status='proved', authoritative=True, ledger_head_seq=1, ledger_head_sha256=sha('head'),
@@ -188,6 +205,7 @@ def winning_graph():
                           blueprint_id='', lean_decl_id=decl, parent_node_id='', depth=0, status='verified',
                           branch_id='', critical=line == 3, live_source_path='04_proof/Solution/Main.lean',
                           source_sha256=digest(LEAF_SOURCE), sorry_count=0, obstruction_ids=[], vault_ref='', updated_utc=NOW))
+    nodes[1]['deps'] = [nodes[0]['id']]
     return dict(schema_version='ar.proof_graph.v1', graph_version=3, checkpoint_event='proof_verified',
                 phase='verified', max_concurrent_lean_procs=1, nodes=nodes)
 
@@ -247,6 +265,7 @@ class TestRelease(unittest.TestCase):
         gates = dict(identity=identity, case1=wave_one(cls.index), case2a=btn, case2b=cls.leaf(), case3=cls.quasar(),
                      case4=cls.moonshot(), universal=universal())
         cls.manifest = ev.evaluate(gates, REV, cls.policy)
+        cls.go_observations = ev.measure_go(QUASAR_TREES)
 
     @classmethod
     def openssl(cls, *args):
@@ -278,9 +297,12 @@ class TestRelease(unittest.TestCase):
             p['proof_graph_sha256'] = sha(g['proof_graph'])
         if 'simplify_receipt' in g:
             p['simplify_receipt_sha256'] = sha(g['simplify_receipt'])
-        p['audit_receipt_sha256'] = sha(g['audit_receipt']['receipt'])
+        if 'audit_receipt' in g:
+            p['audit_receipt_sha256'] = sha(g['audit_receipt']['receipt'])
         env['signature'] = cls.sign('proof-meta', p)
-        g['proof_envelope_sha256'] = g['pipeline_check']['proof_envelope_sha256'] = sha(env)
+        g['proof_envelope_sha256'] = sha(env)
+        if 'audit_receipt' in g:
+            g['pipeline_check']['proof_envelope_sha256'] = sha(env)
 
     @classmethod
     def leaf(cls, attempts=((LARGE, True),)):
@@ -299,12 +321,13 @@ class TestRelease(unittest.TestCase):
         ledger_event(g, 'worker_launched', 'critic', 'critic1')
         ledger_event(g, 'worker_retired', 'critic', 'critic1')
         spec = ev.w1.request({'id': 'lemma1', 'lean_statement': '∀ n : ℕ, n ≤ n'})
-        node = dict(node_id='lemma1', node_revision=1, parent_node_id='', depth=0, deps=[], critical=True,
+        node = dict(node_id='lemma1', node_revision=1, parent_node_id='', depth=1, deps=[], critical=True,
                     lean_statement=spec['lean_statement'], tactic_family='arithmetic', falsify_spec=spec)
         branch = dict(branch_id='b01', lineage_id='l01', strategy_summary='bound', nodes=[node])
         role = dict(branch_id='b01', lineage_id='l01', revision=0, blueprint_sha256=sha(branch), verdict='PASS')
         review = dict(schema_version='ar.critic_review.v1', run_id=run, wave_epoch=1, critic_family='openai',
-                      critic_model='gpt-6.3-astra', controller_tab_id='critic1', findings=[], timestamp_utc=NOW, **role)
+                      critic_model='gpt-6.3-astra', controller_tab_id='critic1', findings=[],
+                      timestamp_utc='2026-12-21T11:59:50Z', **role)
         review['signature'] = cls.sign('critic-review', review)
         g['committed_branch'] = dict(branch, critic_review_sha256=sha(review))
         g['critic_reviews'] = {'1_l01_r0.json': review}
@@ -312,6 +335,8 @@ class TestRelease(unittest.TestCase):
         ledger_event(g, 'critic_reviewed', encode(role).decode(), 'critic1', artifact_sha256=sha(review))
         ledger_event(g, 'worker_launched', 'formalizer', 'formal1')
         ledger_event(g, 'worker_retired', 'formalizer', 'formal1')
+        for e in g['run_ledger']:
+            e['timestamp_utc'] = review['timestamp_utc']
         for i, ((repo, revision), solved) in enumerate(attempts, 1):
             small = repo == TINY[0]
             call = f'call{i:04}'
@@ -359,8 +384,9 @@ class TestRelease(unittest.TestCase):
     def quasar(cls):
         g = proof('case3', 'quasar')
         public = {'Solution/Main.lean\x00Solution.Main.quasar': dict(kind='theorem', visibility='public',
-                  interface_fingerprint='quasar : Bound', active_context_fingerprint='')}
-        g.update(metric='paper.AnalyzeSolutionBytes', protected_public_decls_before=public,
+                  interface_fingerprint='theorem quasar : True', active_context_fingerprint='""{};"namespace Solution.Main"{}')}
+        sources = {s: {k: raw.decode() for k, raw in tree.items()} for s, tree in QUASAR_TREES.items()}
+        g.update(metric='paper.AnalyzeSolutionBytes', solution_sources=sources, protected_public_decls_before=public,
                  protected_public_decls_after=deepcopy(public))
         binding = dict(source_run_id=ev.QUASAR_RUN, source_provenance_sha256=sha('archive-envelope'),
                        source_audit_sha256=ev.QUASAR_AUDIT, baseline_audit_sha256=sha('reverified'))
@@ -375,16 +401,42 @@ class TestRelease(unittest.TestCase):
         return g
 
     @classmethod
+    def interrupted(cls, signal):
+        run = 'recovered-' + signal.lower()
+        session = 'ar-leaf-' + digest(run.encode())[:8] + '-session1'
+        # The controller can be terminated during provisioning, before the
+        # first intent. Such a session has a cost, not a verified leaf.
+        model = dict(model_id=TINY[0], model_revision_sha=TINY[1], gpu='L4', effective_dtype='uninitialized',
+                     calls=0, verified_leaves=0, verified_leaf_bindings=[], cumulative_cu_milli=50, cumulative_cu=0.05)
+        settlement = dict(schema_version='ar.colab_egress.v1', run_id=run, epoch=1, session_name=session,
+                          allow_colab_prover=True, authorization_source='cli_flag', model_repo=TINY[0],
+                          model_revision_sha=TINY[1], gpu='L4', effective_dtype='uninitialized', phase='session_settled',
+                          timestamp_utc=NOW, session_started_utc='2026-12-21T11:59:00Z', session_stopped_utc=NOW,
+                          elapsed_sec=60, conservative_rate_mcu_per_hr=3000, start_balance_mcu=1200000,
+                          stop_balance_mcu=1199950, session_cu_milli=50)
+        settlement['egress_event_sha256'] = sha(settlement)
+        p = proof('case2b', 'btn_aro2_ellipsoidal_aarc_duality')['proof_envelope']['provenance']
+        p.update(run_id=run, status='interrupted', audit_receipt_sha256='', simplify_receipt_sha256='',
+                 colab_egress_sha256=digest(lines([settlement])), open_prover_models=[model])
+        g = dict(run_id=run, mode='STANDARD', proof_envelope={'provenance': p}, settlement=settlement,
+                 session_name=session, signal=signal, signal_utc='2026-12-21T11:59:30Z', command='colab sessions',
+                 before=[session], after=[], recover_exit_code=0, orphan_sessions=0,
+                 pipeline_check=dict(mode='live', status='PASS', through_stage=4))
+        ledger_event(g, 'contributor_enrolled', 'formalizer', epoch=0)
+        ledger_event(g, 'epoch_reserved', 'blueprint_portfolio', family='')
+        ledger_event(g, 'colab_session_settled', 'leaf-prover', session, family='',
+                     artifact_sha256=settlement['egress_event_sha256'])
+        ledger_event(g, 'recovery_interrupted', '', family='')
+        cls.seal(g)
+        return g
+
+    @classmethod
     def moonshot(cls):
         g = proof('case4', 'aro_multistage_causal_transfer_hierarchy')
         run, p = g['run_id'], g['proof_envelope']['provenance']
         g['mode'] = 'BOUNDED_MOONSHOT'
         p.update(strategist_family='google', contributing_families=['google', 'openai'])
-        recovery = {}
-        for i, signal in enumerate(('SIGTERM', 'SIGKILL')):
-            session = 'ar-leaf-abcdefgh-session' + str(i)
-            recovery[signal] = dict(session_name=session, signal=signal, command='colab sessions', before=[session],
-                                    after=[], recover_exit_code=0, orphan_sessions=0)
+        recovery = {signal: cls.interrupted(signal) for signal in ('SIGTERM', 'SIGKILL')}
         g['colab'] = dict(usage=dict(command='colab usage', exit_code=0, balance_mcu=1750000, active_assignments=0, timestamp_utc=NOW),
                           boundary=[dict(balance_mcu=1375000, tier='tier_8b'), dict(balance_mcu=1375010, tier='tier_32b')], recovery=recovery)
         decl = 'Solution.Vault.transfer.fact'
@@ -439,11 +491,17 @@ class TestRelease(unittest.TestCase):
             unresolved_refs=0, run_dir_unchanged=True, pandoc_version='pandoc 3.1.3', pandoc_sha256=ev.PANDOC)
         return g
 
+    def measured(self, trees):
+        # Reuse real Go measurements only for those exact input bytes. Simulate
+        # verified 32B availability for the positive fixture, not for production.
+        self.assertEqual(trees, QUASAR_TREES)
+        return dict(deepcopy(self.go_observations), boundary=self.manifest['gates']['case4']['colab']['boundary'])
+
     def replay(self, m, pin=None):
         path = self.tmp / 'manifest.json'
         put(path, m)
         with patch.object(ev, 'head', return_value=REV), patch.object(ev, 'compile_lean'), \
-                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                patch.object(ev, 'measure_go', side_effect=self.measured), redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
             return ev.main(['--validate-manifest', str(path), '--clearance-policy', str(self.policy_path),
                             '--evidence-sha256', pin or digest(path.read_bytes())])
 
@@ -467,8 +525,9 @@ class TestRelease(unittest.TestCase):
 
     def test_full_manifest_recomputed(self):
         m = deepcopy(self.manifest)
-        with patch.object(ev, 'compile_lean') as replay:
+        with patch.object(ev, 'compile_lean') as replay, patch.object(ev, 'measure_go', side_effect=self.measured) as measure:
             self.assertIs(ev.validate_manifest(m, REV, self.policy)['passed'], True)
+            measure.assert_called_once_with(QUASAR_TREES)
             self.assertEqual(replay.call_count, 3)
             self.assertEqual(replay.call_args.args[3], 'Solution.Vault.transfer.fact')
         self.assertEqual(ev.evaluate(m['gates'], REV, self.policy), m)
@@ -579,6 +638,41 @@ class TestRelease(unittest.TestCase):
                 g['run_ledger'][-2]['artifact_sha256'] = complete['egress_event_sha256'] = binding['egress_event_sha256'] = h
                 self.seal(g)
                 self.reject(m)
+
+    def test_credit_requires_reachable_leaf_and_pre_lean_critic(self):
+        for case in ('unused', 'cycle', 'historical', 'duplicate_target', 'late_critic', 'early_intent'):
+            with self.subTest(case=case):
+                m = deepcopy(self.manifest)
+                g = m['gates']['case2b']
+                nodes = g['proof_graph']['nodes']
+                leaf, target = nodes
+                if case == 'unused':
+                    target['deps'] = []
+                elif case == 'cycle':
+                    leaf['deps'] = [target['id']]
+                elif case == 'historical':
+                    nodes.append(dict(leaf, id='old', file='', status='superseded', live_source_path='',
+                                      source_sha256='', start=0, end=0, deps=[leaf['id']]))
+                    target['deps'] = ['old']
+                elif case == 'duplicate_target':
+                    other = dict(target, id='other', file='Solution/Other.lean', live_source_path='04_proof/Solution/Other.lean')
+                    nodes.append(other)
+                    g['audit_receipt']['receipt']['solution_files'].append(dict(path=other['file'], sha256=other['source_sha256'], loc=4))
+                elif case == 'late_critic':
+                    ledger = g['run_ledger']
+                    ledger.append(ledger.pop(4))
+                elif case == 'early_intent':
+                    g['colab_egress'][0]['timestamp_utc'] = '2026-12-21T11:59:40Z'
+                self.seal(g)
+                self.reject(m)
+        m = deepcopy(self.manifest)
+        g = m['gates']['case2b']
+        leaf, target = g['proof_graph']['nodes']
+        bridge = dict(leaf, id='bridge', name='bridge', lean_decl_id='bridge', kind='def', deps=[leaf['id']])
+        target['deps'] = [bridge['id']]
+        g['proof_graph']['nodes'] = [target, bridge, leaf]
+        self.seal(g)
+        self.assertEqual(self.replay(m), 0)
 
     def test_shared_wave2_acyclic_publication_vector(self):
         # Same public test seed, timestamps and omitted-zero wire as
@@ -716,6 +810,23 @@ class TestRelease(unittest.TestCase):
         next(iter(m['gates']['case3']['protected_public_decls_after'].values()))['interface_fingerprint'] = 'drift'
         self.reject(m)
 
+    def test_quasar_replay_recomputes_instead_of_comparing_two_claims(self):
+        for case in ('fake_fingerprints', 'wrong_count', 'extra_file', 'source_drift'):
+            with self.subTest(case=case):
+                m = deepcopy(self.manifest)
+                g = m['gates']['case3']
+                if case == 'fake_fingerprints':
+                    for side in ('before', 'after'):
+                        next(iter(g['protected_public_decls_' + side].values()))['interface_fingerprint'] = 'fabricated'
+                elif case == 'wrong_count':
+                    g['simplify_receipt']['decls_before'] = 999
+                    self.seal(g)
+                elif case == 'extra_file':
+                    g['solution_sources']['before']['Solution/Extra.lean'] = 'theorem extra : True := by trivial'
+                elif case == 'source_drift':
+                    g['solution_sources']['after']['Solution/Main.lean'] += ' '
+                self.reject(m)
+
     def test_moonshot_vault_cu_paper_and_export(self):
         self.changes([('gates/case4/' + path, value) for path, value in [
             ('mode', 'STANDARD'), ('vault/probe/loc', 7), ('vault/probe/tactics_solved/simp', True),
@@ -738,6 +849,34 @@ class TestRelease(unittest.TestCase):
                 decision['promoted_sha256']['c1_review.json'] = sha(r)
                 decision['signature'] = self.sign('pc-decision', decision, version='v3')
                 m['gates']['case4']['export_docx']['decision_sha256'] = sha(decision)
+                self.reject(m)
+
+    def test_signal_recovery_needs_a_signed_settlement_and_terminal(self):
+        self.changes([('gates/case4/colab/recovery/SIGKILL/' + field, value) for field, value in [
+            ('run_id', 'new-case2b'), ('signal_utc', '2026-12-21T11:58:00Z'), ('proof_envelope', None),
+            ('settlement/session_cu_milli', 100), ('run_ledger', []), ('pipeline_check/through_stage', 3)]])
+        for case in ('wrong_digest', 'wrong_tab', 'wrong_epoch', 'no_terminal', 'reused_run', 'unbilled', 'not_interrupted'):
+            with self.subTest(case=case):
+                m = deepcopy(self.manifest)
+                recovery = m['gates']['case4']['colab']['recovery']
+                r = recovery['SIGKILL']
+                entry, terminal = r['run_ledger'][-2:]
+                p = r['proof_envelope']['provenance']
+                if case == 'wrong_digest':
+                    entry['artifact_sha256'] = sha('unrelated')
+                elif case == 'wrong_tab':
+                    entry['controller_tab_id'] = recovery['SIGTERM']['session_name']
+                elif case == 'wrong_epoch':
+                    entry['epoch'] = 2
+                elif case == 'no_terminal':
+                    terminal['event'] = 'simplify_rollback'
+                elif case == 'reused_run':
+                    recovery['SIGTERM'] = dict(deepcopy(r), signal='SIGTERM')
+                elif case == 'unbilled':
+                    p['open_prover_models'][0].update(cumulative_cu_milli=49, cumulative_cu=0.049)
+                elif case == 'not_interrupted':
+                    p['status'] = 'proved'
+                self.seal(r)
                 self.reject(m)
 
     def test_vault_kernel_replay_is_mandatory_even_with_all_green_claims(self):
@@ -860,7 +999,7 @@ end Solution.Vault.transfer
             g.pop('pipeline_check')
             put(stage / 'proof_provenance.json', g.pop('proof_envelope'))
             put(run / '05_verify/audit-receipt.json', g.pop('audit_receipt')['receipt'])
-            put(stage / 'Solution/Main.lean', {'case2b': LEAF_SOURCE, 'case3': b'line\n' * 1743}.get(case, SOURCE))
+            put(stage / 'Solution/Main.lean', {'case2b': LEAF_SOURCE, 'case3': QUASAR_TREES['after']['Solution/Main.lean']}.get(case, SOURCE))
             for key in ('run_ledger', 'colab_egress'):
                 if key in g:
                     put(stage / (key + '.jsonl'), lines(g.pop(key)))
@@ -873,12 +1012,21 @@ end Solution.Vault.transfer
                         put(stage / key / name, value)
                 put(stage / 'blueprint_plan.json', dict(branches=[g.pop('committed_branch')]))
             elif case == 'case3':
-                for field in ('protected_public_decls_before', 'protected_public_decls_after', 'metric'):
+                for field in ('protected_public_decls_before', 'protected_public_decls_after', 'metric', 'solution_sources'):
                     g.pop(field)
                 put(stage / 'simplify_receipt.json', g.pop('simplify_receipt'))
             elif case == 'case4':
                 g['colab'].pop('boundary')
                 g['colab'].pop('usage')
+                for event in g['colab']['recovery'].values():
+                    interrupted = root / 'runs' / event['run_id']
+                    put(interrupted / '01_intake/problem.json', dict(run_id=event['run_id'], mode=event.pop('mode'),
+                                                                   challenge_sha256=ev.ARO2))
+                    put(interrupted / '01_intake/Challenge.lean', (ev.FIXTURES / 'case2b_btn_aro2.lean').read_bytes())
+                    put(interrupted / '04_proof/proof_provenance.json', event.pop('proof_envelope'))
+                    put(interrupted / '04_proof/run_ledger.jsonl', lines(event.pop('run_ledger')))
+                    put(interrupted / '04_proof/colab_egress.jsonl', lines([event.pop('settlement')]))
+                    event.pop('pipeline_check')
                 v = g['vault']
                 vault = stage / 'lemma_vault'
                 put(vault / 'index.json', v.pop('index'))
@@ -900,7 +1048,7 @@ end Solution.Vault.transfer
             run = root / 'runs' / entry['run_id']
             put(run / 'id', entry['run_id'])
             for f in entry.get('solution_files', []):
-                put(run / '04_proof' / f['path'], b'line\n' * f['loc'])
+                put(run / '04_proof' / f['path'], QUASAR_TREES['before'][f['path']])
         put(root / 'measurements.json', gates)
         put(root / 'candidate', b'candidate')
         (root / 'candidate').chmod(0o700)
@@ -918,6 +1066,8 @@ end Solution.Vault.transfer
                 return 'STANDARD'
             return real_intake(run, challenge)
 
+        drift_query = None
+
         def execute(*args):
             if args[0] == 'git':
                 return b''
@@ -926,8 +1076,16 @@ end Solution.Vault.transfer
             if args[1] == 'version':
                 return f'autoresearcher 0.5.0 ({REV})'.encode()
             if args[1] == 'mathlib-semantic':
-                self.assertIn('--query=dual norm', args)
-                return encode(gates['case2b']['mathlib_semantic']['results'])
+                if args[args.index('--limit') + 1] == '1':
+                    self.assertIn('--query=dual norm', args)
+                    return encode(gates['case2b']['mathlib_semantic']['results'])
+                self.assertIn('10', args)
+                mode = 'hybrid' if '--hybrid=true' in args else 'dense'
+                row, = [r for r in gates['case1']['semantic'][mode].values() if '--query=' + r['query'] in args]
+                hits = deepcopy(row['top10'])
+                if (mode, row['id']) == drift_query:
+                    hits[0]['signature'] = 'different'
+                return encode(hits)
             if args == ('colab', 'usage'):
                 return b'Current balance: 1750.00 compute units\nUsage rate: 0/hr\nActive assignments: 0\n'
             if args == ('colab', 'sessions'):
@@ -952,25 +1110,21 @@ end Solution.Vault.transfer
                 entry.update(tree_sha256_before=tree, tree_sha256_after=tree)
             return entries
 
-        def measured(trees):
-            self.assertEqual([len(trees[s]) for s in ('before', 'after')], [9, 1])
-            decls = {'Solution/Main.lean\x00Solution.Main.quasar': dict(Kind='theorem', Visibility='public',
-                     InterfaceFingerprint='quasar : Bound', ActiveContextFingerprint='')}
-            return dict(before=dict(loc=1937, count=30, decls=decls), after=dict(loc=1743, count=25, decls=deepcopy(decls)),
-                        boundary=gates['case4']['colab']['boundary'])
-
-        with tempfile.TemporaryDirectory() as tmp, patch.object(ev, 'head', return_value=REV), \
+        # The real executable lookup must succeed even when L1 mounts /tmp noexec.
+        with tempfile.TemporaryDirectory(dir=os.environ.get('GOTMPDIR')) as tmp, patch.object(ev, 'head', return_value=REV), \
                 patch.object(ev, 'intake', side_effect=intake), patch.object(ev, 'compile_lean') as lean, \
-                patch.object(ev, 'archives', side_effect=archive_snapshot), patch.object(ev, 'measure_go', side_effect=measured) as probe, \
-                patch.object(ev, 'command', side_effect=execute) as cli, \
+                patch.object(ev, 'archives', side_effect=archive_snapshot), patch.object(ev, 'measure_go', side_effect=self.measured) as probe, \
+                patch.object(ev, 'command', side_effect=execute) as cli, patch.object(ev, 'datetime') as clock, \
                 redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            clock.now.return_value.isoformat.return_value = NOW
             root = Path(tmp)
             pin = self.materialize(root)
             output = root / 'out.json'
             args = ['--evidence-dir', tmp, '--evidence-sha256', pin, '--binary', str(root / 'candidate'),
                     '--clearance-policy', str(self.policy_path), '--out', str(output)]
             self.assertEqual(ev.main(args), 0)
-            self.assertEqual([c.args[3] for c in cli.call_args_list if c.args[1] == 'pipeline-check'], ['5'] * 4 + ['7'])
+            self.assertEqual([c.args[3] for c in cli.call_args_list if c.args[1] == 'pipeline-check'], ['5'] * 4 + ['4', '4', '7'])
+            self.assertEqual(sum(c.args[1] == 'mathlib-semantic' for c in cli.call_args_list), 41)
             self.assertEqual(lean.call_count, 3)
             self.assertIn('fail_if_success (solve | simp)', lean.call_args.args[1])
             result = json.loads(output.read_bytes())
@@ -978,14 +1132,20 @@ end Solution.Vault.transfer
             self.assertEqual(self.replay(result), 0)
             stage = root / 'runs/new-case2b/04_proof'
             original = output.read_bytes()
-            drift = measured(probe.call_args.args[0])
+            for drift_query in [('hybrid', 'Q01'), ('dense', 'Q20')]:
+                self.assertNotEqual(ev.main(args), 0)
+                self.assertEqual(output.read_bytes(), original)
+            drift_query = None
+            drift = self.measured(probe.call_args.args[0])
             next(iter(drift['after']['decls'].values()))['InterfaceFingerprint'] = 'changed'
             probe.side_effect = None
             probe.return_value = drift
             self.assertNotEqual(ev.main(args), 0)
-            probe.side_effect = measured
+            probe.side_effect = self.measured
             self.assertEqual(output.read_bytes(), original)
             for artifact in [stage / 'run_ledger.jsonl', stage / 'proof_graph.json', next((stage / 'leaf_audits').iterdir()),
+                             root / 'runs/recovered-sigterm/04_proof/run_ledger.jsonl',
+                             root / 'runs/recovered-sigkill/04_proof/colab_egress.jsonl',
                              stage.parent / '05_verify/audit-receipt.json', root / 'runs/new-case4/01_intake/Challenge.lean']:
                 raw = artifact.read_bytes()
                 put(artifact, raw + b' ')
@@ -1021,7 +1181,10 @@ end Solution.Vault.transfer
             cu = deepcopy(self.manifest['gates']['case4']['colab'])
             cu['boundary'] = result['boundary']
             with self.assertRaises(ValueError):
-                ev.colab(cu)
+                ev.colab(cu, ev.trust(self.policy))
+            with patch.object(ev, 'compile_lean'), patch.object(ev, 'measure_go', return_value=self.go_observations):
+                with self.assertRaisesRegex(ValueError, 'evidence mismatch'):
+                    ev.validate_manifest(self.manifest, REV, self.policy)
 
     def test_tree_hash_covers_empty_entries_and_rejects_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
