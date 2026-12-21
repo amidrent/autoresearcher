@@ -1035,7 +1035,7 @@ func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord,
 		return nil, err
 	}
 	idx := newSourceIndex(files)
-	activeContexts, err := declarationActiveContexts(files, decls, idx)
+	activeContexts, err := declarationActiveContextSnapshots(files, decls, idx)
 	if err != nil {
 		return nil, err
 	}
@@ -1072,7 +1072,7 @@ func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord,
 		if _, duplicate := protected[key]; duplicate {
 			return nil, fmt.Errorf("%w: duplicate protected declaration %s", ErrInvalid, key)
 		}
-		protected[key] = publicDeclRecord{Kind: d.Kind, Visibility: d.Visibility, InterfaceFingerprint: fingerprint, ActiveContextFingerprint: activeContexts[key]}
+		protected[key] = publicDeclRecord{Kind: d.Kind, Visibility: d.Visibility, InterfaceFingerprint: fingerprint, ActiveContextFingerprint: activeContexts[key].Fingerprint}
 
 		tokens := identifierSet(edge)
 		deps := dependencySet(d)
@@ -1090,6 +1090,13 @@ func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord,
 				}
 			}
 		}
+		addContextReachable := func(recordKey string) {
+			snapshot, ok := activeContexts[recordKey]
+			if !ok || snapshot.RawText == "" {
+				return
+			}
+			addReachable(identifierSet(snapshot.RawText), nil)
+		}
 		if oneOf(d.Kind, "theorem", "lemma") {
 			// A proof body may freely change; only the theorem/lemma type
 			// interface can create an effective public data dependency.
@@ -1097,6 +1104,7 @@ func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord,
 		} else {
 			addReachable(tokens, deps)
 		}
+		addContextReachable(key)
 		for len(pending) > 0 {
 			target := pending[0]
 			pending = pending[1:]
@@ -1124,7 +1132,7 @@ func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord,
 				return nil, err
 			}
 			targetKey := target.File + "\x00" + target.Name
-			record := publicDeclRecord{Kind: target.Kind, Visibility: target.Visibility, InterfaceFingerprint: targetFingerprint, ActiveContextFingerprint: activeContexts[targetKey]}
+			record := publicDeclRecord{Kind: target.Kind, Visibility: target.Visibility, InterfaceFingerprint: targetFingerprint, ActiveContextFingerprint: activeContexts[targetKey].Fingerprint}
 			if previous, ok := protected[targetKey]; ok {
 				if previous != record {
 					return nil, fmt.Errorf("%w: conflicting protected declaration %s", ErrInvalid, targetKey)
@@ -1133,6 +1141,7 @@ func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord,
 				protected[targetKey] = record
 			}
 			addReachable(identifierSet(targetEdge), targetDeps)
+			addContextReachable(targetKey)
 		}
 	}
 	return protected, nil
@@ -1173,6 +1182,18 @@ func splitLeanName(name string) []string {
 	return append(comps, name[start:])
 }
 
+func canonicalIdentComponents(ident string) []string {
+	parts := splitLeanName(ident)
+	components := make([]string, len(parts))
+	for i, part := range parts {
+		if strings.HasPrefix(part, "«") && strings.HasSuffix(part, "»") && len(part) >= len("«»") {
+			part = part[len("«") : len(part)-len("»")]
+		}
+		components[i] = part
+	}
+	return components
+}
+
 func qualNameSuffixes(name string) []string {
 	comps := splitLeanName(name)
 	suffixes := make([]string, 0, len(comps))
@@ -1183,13 +1204,19 @@ func qualNameSuffixes(name string) []string {
 }
 
 func tokenReferencesName(tokens map[string]bool, name string) bool {
-	suffixes := qualNameSuffixes(name)
+	declComps := canonicalIdentComponents(name)
+	if len(declComps) == 0 {
+		return false
+	}
 	for token := range tokens {
-		parts := splitLeanName(token)
-		for k := 1; k <= len(parts); k++ {
-			prefix := strings.Join(parts[:k], ".")
-			for _, suffix := range suffixes {
-				if prefix == suffix || strings.HasSuffix(prefix, "."+suffix) {
+		tokComps := canonicalIdentComponents(token)
+		if len(tokComps) == 0 {
+			continue
+		}
+		for k := 1; k <= len(tokComps); k++ {
+			prefix := tokComps[:k]
+			for j := 0; j < len(declComps); j++ {
+				if slices.Equal(prefix, declComps[j:]) {
 					return true
 				}
 			}
@@ -1685,11 +1712,19 @@ func isCloseDelim(s string) bool {
 	return false
 }
 
-// theoremHeader returns the public type interface of a theorem/lemma by
-// scanning its full declaration for the true body delimiter. Type-level let,
-// have and match expressions contain their own ':=' and '|' tokens, so plain
-// signature slicing would truncate the public type. Ambiguous spans fail closed
-// to the full slice by returning false.
+func isTheoremHeaderOpenDelim(s string) bool {
+	return s == "(" || s == "[" || s == "{"
+}
+
+func isTheoremHeaderCloseDelim(s string) bool {
+	return s == ")" || s == "]" || s == "}"
+}
+
+// theoremHeader returns the public type interface of a theorem/lemma only when
+// the declaration has a top-level ':=' delimiter and no top-level binding,
+// branch, lambda or tactic introducer before it. Parenthesized type syntax is
+// safe because delimiters are tracked; anything ambiguous fails closed so the
+// full normalized declaration span is fingerprinted.
 func theoremHeader(text string) (string, bool) {
 	tokens := scanLeanTokens(text)
 	if len(tokens) == 0 {
@@ -1705,20 +1740,41 @@ func theoremHeader(text string) (string, bool) {
 	if kindIdx < 0 {
 		return "", false
 	}
-	depth, colonIdx := 0, -1
+	depth, assignIdx := 0, -1
 	for i := kindIdx + 1; i < len(tokens); i++ {
 		token := tokens[i]
-		if isOpenDelim(token.text) {
+		if isTheoremHeaderOpenDelim(token.text) {
 			depth++
 			continue
 		}
-		if isCloseDelim(token.text) {
+		if isTheoremHeaderCloseDelim(token.text) {
 			if depth > 0 {
 				depth--
 			}
 			continue
 		}
-		if depth == 0 && token.text == ":" && token.kind == leanTokenSymbol {
+		if depth == 0 && token.kind == leanTokenSymbol && token.text == ":=" {
+			assignIdx = i
+			break
+		}
+	}
+	if assignIdx < 0 {
+		return "", false
+	}
+	depth, colonIdx := 0, -1
+	for i := kindIdx + 1; i < assignIdx; i++ {
+		token := tokens[i]
+		if isTheoremHeaderOpenDelim(token.text) {
+			depth++
+			continue
+		}
+		if isTheoremHeaderCloseDelim(token.text) {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth == 0 && token.kind == leanTokenSymbol && token.text == ":" {
 			colonIdx = i
 			break
 		}
@@ -1726,14 +1782,19 @@ func theoremHeader(text string) (string, bool) {
 	if colonIdx < 0 {
 		return "", false
 	}
-	depth, binderDepth, matchSeen := 0, 0, false
-	for i := colonIdx + 1; i < len(tokens); i++ {
+	forbidden := map[string]bool{
+		"let": true, "letI": true, "let_fun": true, "let_value": true, "letRec": true,
+		"have": true, "haveI": true, "suffices": true, "match": true, "fun": true,
+		"λ": true, "do": true, "by": true, "where": true,
+	}
+	depth = 0
+	for i := colonIdx + 1; i < assignIdx; i++ {
 		token := tokens[i]
-		if isOpenDelim(token.text) {
+		if isTheoremHeaderOpenDelim(token.text) {
 			depth++
 			continue
 		}
-		if isCloseDelim(token.text) {
+		if isTheoremHeaderCloseDelim(token.text) {
 			if depth > 0 {
 				depth--
 			}
@@ -1743,63 +1804,16 @@ func theoremHeader(text string) (string, bool) {
 			continue
 		}
 		if token.kind == leanTokenIdent {
-			switch token.text {
-			case "let", "have":
-				binderDepth++
-			case "in":
-				if binderDepth > 0 {
-					binderDepth--
-				}
-			case "match":
-				matchSeen = true
-			case "where":
-				if binderDepth == 0 {
-					return text[:token.start], true
-				}
+			if forbidden[token.text] || strings.HasPrefix(token.text, "let") || strings.HasPrefix(token.text, "have") {
+				return "", false
 			}
 			continue
 		}
-		if token.text == ";" && token.kind == leanTokenSymbol {
-			if binderDepth > 0 {
-				binderDepth--
-			}
-			continue
-		}
-		if token.text == ":=" && binderDepth == 0 {
-			return text[:token.start], true
-		}
-		if token.text == "|" && binderDepth == 0 && !matchSeen && equationBarStartsBody(tokens, i) {
-			return text[:token.start], true
+		if token.kind == leanTokenSymbol && token.text == "|" {
+			return "", false
 		}
 	}
-	return "", false
-}
-
-func equationBarStartsBody(tokens []leanScanToken, idx int) bool {
-	depth := 0
-	for i := idx + 1; i < len(tokens); i++ {
-		token := tokens[i]
-		if isOpenDelim(token.text) {
-			depth++
-			continue
-		}
-		if isCloseDelim(token.text) {
-			if depth > 0 {
-				depth--
-			}
-			continue
-		}
-		if depth > 0 {
-			continue
-		}
-		if token.text == "=>" {
-			return true
-		}
-		if token.text == "|" || token.text == ":=" || token.text == "where" || token.text == ";" {
-			return false
-		}
-	}
-	return false
+	return text[:tokens[assignIdx].start], true
 }
 
 var contextDirectiveStarts = map[string]bool{
@@ -1808,7 +1822,15 @@ var contextDirectiveStarts = map[string]bool{
 	"attribute": true, "local": true, "scoped": true, "notation": true,
 	"macro": true, "syntax": true, "infix": true, "infixl": true,
 	"infixr": true, "prefix": true, "postfix": true, "include": true,
-	"omit": true,
+	"omit": true, "set_option": true,
+}
+
+var localInDirectiveStarts = map[string]bool{
+	"include": true, "omit": true, "open": true, "variable": true,
+	"variables": true, "universe": true, "universes": true,
+	"attribute": true, "local": true, "scoped": true, "set_option": true,
+	"notation": true, "macro": true, "syntax": true, "infix": true,
+	"infixl": true, "infixr": true, "prefix": true, "postfix": true,
 }
 
 var scopePushCommands = map[string]bool{"section": true, "namespace": true}
@@ -1816,9 +1838,16 @@ var scopePushCommands = map[string]bool{"section": true, "namespace": true}
 func scopePopCommand(keyword string) bool { return keyword == "end" }
 
 type contextCommand struct {
-	line    int
-	keyword string
-	text    string
+	line      int
+	keyword   string
+	text      string
+	isContext bool
+	localIn   bool
+}
+
+type activeContextSnapshot struct {
+	Fingerprint string
+	RawText     string
 }
 
 type activeContextScope struct {
@@ -1841,9 +1870,9 @@ var topLevelCommandStarts = map[string]bool{
 	"infix": true, "infixl": true, "infixr": true, "prefix": true, "postfix": true,
 }
 
-// scanContextCommands groups top-level context directives outside declaration
-// spans, in source order.
-func scanContextCommands(sf *sourceFile, decls []paper.LeanDecl) ([]contextCommand, error) {
+// scanTopLevelCommands groups top-level commands and context directives outside
+// declaration spans, in source order.
+func scanTopLevelCommands(sf *sourceFile, decls []paper.LeanDecl) ([]contextCommand, error) {
 	excluded := make(map[int]bool)
 	for _, d := range decls {
 		for line := d.LineStart; line <= d.LineEnd; line++ {
@@ -1871,19 +1900,56 @@ func scanContextCommands(sf *sourceFile, decls []paper.LeanDecl) ([]contextComma
 	}
 	var commands []contextCommand
 	for _, group := range groups {
-		if !contextDirectiveStarts[group[0].text] {
-			continue
-		}
+		keyword := group[0].text
+		isContext := contextDirectiveStarts[keyword]
+		localIn := isContext && localInDirectiveStarts[keyword] && groupEndsWithTopLevelIn(group)
 		normalized, err := canonicalFingerprint(sf.stripped[group[0].start:group[len(group)-1].end])
 		if err != nil {
 			return nil, err
 		}
-		commands = append(commands, contextCommand{line: group[0].line, keyword: group[0].text, text: normalized})
+		commands = append(commands, contextCommand{line: group[0].line, keyword: keyword, text: normalized, isContext: isContext, localIn: localIn})
+	}
+	return commands, nil
+}
+
+func groupEndsWithTopLevelIn(group []leanScanToken) bool {
+	if len(group) == 0 {
+		return false
+	}
+	last := group[len(group)-1]
+	if last.kind != leanTokenIdent || last.text != "in" {
+		return false
+	}
+	depth := 0
+	for _, token := range group[:len(group)-1] {
+		if isTheoremHeaderOpenDelim(token.text) {
+			depth++
+		} else if isTheoremHeaderCloseDelim(token.text) && depth > 0 {
+			depth--
+		}
+	}
+	return depth == 0
+}
+
+// scanContextCommands filters top-level commands to context directives.
+func scanContextCommands(sf *sourceFile, decls []paper.LeanDecl) ([]contextCommand, error) {
+	all, err := scanTopLevelCommands(sf, decls)
+	if err != nil {
+		return nil, err
+	}
+	var commands []contextCommand
+	for _, cmd := range all {
+		if cmd.isContext {
+			commands = append(commands, cmd)
+		}
 	}
 	return commands, nil
 }
 
 func applyContextCommand(stack []activeContextScope, cmd contextCommand) []activeContextScope {
+	if cmd.localIn {
+		return stack
+	}
 	switch {
 	case scopePushCommands[cmd.keyword]:
 		return append(stack, activeContextScope{label: cmd.text})
@@ -1928,14 +1994,40 @@ func encodeActiveContext(stack []activeContextScope) string {
 	return b.String()
 }
 
-// declarationActiveContexts snapshots the active scoped context stack at each
-// declaration's LineStart.
-func declarationActiveContexts(files map[string][]byte, decls []paper.LeanDecl, idx sourceIndex) (map[string]string, error) {
+func renderActiveContext(stack []activeContextScope, pendingLocalIn []string) activeContextSnapshot {
+	var rawParts []string
+	for _, frame := range stack {
+		if frame.label != "" {
+			rawParts = append(rawParts, frame.label)
+		}
+		rawParts = append(rawParts, frame.seq...)
+	}
+	rawParts = append(rawParts, pendingLocalIn...)
+	fingerprint := encodeActiveContext(stack)
+	if len(pendingLocalIn) > 0 {
+		var b strings.Builder
+		b.WriteString(fingerprint)
+		b.WriteString(";in[")
+		for i, item := range pendingLocalIn {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Quote(item))
+		}
+		b.WriteByte(']')
+		fingerprint = b.String()
+	}
+	return activeContextSnapshot{Fingerprint: fingerprint, RawText: strings.Join(rawParts, "\n")}
+}
+
+// declarationActiveContextSnapshots snapshots the effective persistent plus
+// command-local context at each declaration start, including private ones.
+func declarationActiveContextSnapshots(files map[string][]byte, decls []paper.LeanDecl, idx sourceIndex) (map[string]activeContextSnapshot, error) {
 	byFile := make(map[string][]paper.LeanDecl)
 	for _, d := range decls {
 		byFile[d.File] = append(byFile[d.File], d)
 	}
-	out := make(map[string]string, len(decls))
+	out := make(map[string]activeContextSnapshot, len(decls))
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		fileDecls := byFile[name]
 		if len(fileDecls) == 0 {
@@ -1945,7 +2037,7 @@ func declarationActiveContexts(files map[string][]byte, decls []paper.LeanDecl, 
 		if err != nil {
 			return nil, err
 		}
-		commands, err := scanContextCommands(sf, fileDecls)
+		commands, err := scanTopLevelCommands(sf, fileDecls)
 		if err != nil {
 			return nil, err
 		}
@@ -1964,18 +2056,42 @@ func declarationActiveContexts(files map[string][]byte, decls []paper.LeanDecl, 
 			return 0
 		})
 		stack := []activeContextScope{{}}
+		var pendingLocalIn []string
 		nextCommand := 0
 		for _, d := range sorted {
 			for nextCommand < len(commands) && commands[nextCommand].line < d.LineStart {
-				stack = applyContextCommand(stack, commands[nextCommand])
+				cmd := commands[nextCommand]
+				switch {
+				case cmd.localIn:
+					pendingLocalIn = append(pendingLocalIn, cmd.text)
+				case cmd.isContext:
+					stack = applyContextCommand(stack, cmd)
+				default:
+					pendingLocalIn = nil
+				}
 				nextCommand++
 			}
 			key := d.File + "\x00" + d.Name
 			if _, duplicate := out[key]; duplicate {
 				return nil, fmt.Errorf("%w: duplicate declaration %s", ErrInvalid, key)
 			}
-			out[key] = encodeActiveContext(stack)
+			out[key] = renderActiveContext(stack, pendingLocalIn)
+			pendingLocalIn = nil
 		}
+	}
+	return out, nil
+}
+
+// declarationActiveContexts snapshots the active scoped context fingerprint at
+// each declaration's LineStart.
+func declarationActiveContexts(files map[string][]byte, decls []paper.LeanDecl, idx sourceIndex) (map[string]string, error) {
+	snapshots, err := declarationActiveContextSnapshots(files, decls, idx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(snapshots))
+	for key, snapshot := range snapshots {
+		out[key] = snapshot.Fingerprint
 	}
 	return out, nil
 }
@@ -2014,6 +2130,10 @@ func contextDirectives(files map[string][]byte) (map[string][]string, error) {
 		stack := []activeContextScope{{}}
 		var sequence []string
 		for _, cmd := range commands {
+			if cmd.localIn {
+				sequence = append(sequence, cmd.text)
+				continue
+			}
 			if cmd.keyword == "open" {
 				cur := &stack[len(stack)-1]
 				if cur.opens == nil {
