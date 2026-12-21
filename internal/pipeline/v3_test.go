@@ -108,7 +108,12 @@ func v3Fixture(t testing.TB, cases ...roundCase) *runfixture.Run {
 
 func newPaperFixture(t testing.TB, extracts string) *paperFixture {
 	t.Helper()
-	f := &paperFixture{Run: sample(t), t: t}
+	return paperFixtureForRun(t, sample(t), extracts)
+}
+
+func paperFixtureForRun(t testing.TB, r *runfixture.Run, extracts string) *paperFixture {
+	t.Helper()
+	f := &paperFixture{Run: r, t: t}
 	// A second verified module contains a private helper. Only the *target*
 	// may also appear by its unqualified alias in the claim map.
 	helper := []byte("namespace Solution.Helper\nprivate lemma aux : True := by trivial\nend Solution.Helper\n")
@@ -160,6 +165,47 @@ func (q *fixtureRound) explorerPage(statement string) []byte {
 	return []byte(fmt.Sprintf(`<script>const data = {"challenge_sha256":%q,"audit_receipt_sha256":%q,"audit_status":%q,"statement_audit_sha256":%q};</script>`, q.P.ChallengeSHA256, q.profile.AuditReceiptSHA256, status, statement))
 }
 
+func aroRun(t testing.TB, id string) *runfixture.Run {
+	t.Helper()
+	r := sample(t)
+	r.P.Track, r.P.DomainProfile = "track4", "optimization"
+	r.P.RunID, r.P.ProblemID = id, "btn-aro2-ellipsoidal-aarc"
+	r.Rebind(t)
+	return r
+}
+
+// Frozen host results let offline L1 replace only the Python process boundary.
+func aroTable() (string, tablecheck.Metrics) {
+	tab := tablecheck.Table{Label: "tab:aro-bench", Skip: []string{}}
+	headers := []string{"Instance", "T", "Gamma", "Static RO", "ADR", "K-Adapt", "C&CG", "OU-ARO"}
+	for i, name := range headers {
+		tab.Headers = append(tab.Headers, tablecheck.Header{Col: i + 1, Contains: name})
+	}
+	var tex strings.Builder
+	tex.WriteString(`\begin{table}\label{tab:aro-bench}\begin{tabular}{lrrrrrrr}
+Instance & T & Gamma & Static RO & ADR & K-Adapt & C\&CG & OU-ARO \\
+`)
+	for i, row := range [][7]float64{
+		{2, 1, 110, 92, 97, 92, 92},
+		{2, 1.5, 100, 84, 91, 84, 84},
+		{3, 1.5, 179.5, 128.6944, 146, 123, 125},
+		{3, 2, 231, 165, 193, 161, 161},
+		{4, 1.5, 246.5, 180.3871, 208.5, 179, 179},
+		{4, 2, 307, 189.3929, 243, 185.1429, 185.1429},
+	} {
+		key := fmt.Sprintf("I%d", i+1)
+		tex.WriteString(key)
+		for j, cost := range row {
+			value := fmt.Sprintf("%.4f", cost)
+			fmt.Fprintf(&tex, " & %s", value)
+			tab.Cells = append(tab.Cells, tablecheck.Cell{Row: key, Col: j + 2, Expected: value, Rule: tablecheck.Rule{Mode: "abs", Abs: "0.0005"}})
+		}
+		tex.WriteString(` \\` + "\n")
+	}
+	tex.WriteString(`\end{tabular}\end{table}`)
+	return tex.String(), tablecheck.Metrics{Version: "ar.metrics.v1", Producer: "aro-bench", Digest: paper.AroBenchScriptSHA256, Tables: []tablecheck.Table{tab}, Scalars: []tablecheck.Scalar{}}
+}
+
 func (q *fixtureRound) tables() (string, []paper.TableCheckV2, []paper.TableReplayRecord) {
 	if q.table == "" {
 		q.json(v3Metrics, tablecheck.Metrics{Version: "ar.metrics.v1"})
@@ -167,7 +213,17 @@ func (q *fixtureRound) tables() (string, []paper.TableCheckV2, []paper.TableRepl
 	}
 	var text string
 	c := paper.TableCheckV2{MetricsPath: v3Metrics}
-	if q.table == "star" {
+	if q.table == "aro" {
+		var m tablecheck.Metrics
+		text, m = aroTable()
+		c.Authority, c.Producer, c.Label = paper.AroBenchOracle, m.Producer, m.Tables[0].Label
+		if q.defect == "aro-rehash" {
+			// Rehash metrics, build, receipt and all dependent PC signatures together.
+			m.Digest = digest([]byte("not a released script"))
+		}
+		c.ProducerScript, c.ScriptSHA256 = paper.AroBenchScript, m.Digest
+		c.MetricsSHA256 = q.json(v3Metrics, m)
+	} else if q.table == "star" {
 		text = string(load(q.t, "../tablecheck/testdata/star_convex_p3.tex"))
 		c.Authority, c.Producer, c.Label = paper.BuiltinGo, "star-convex", "tab:pep"
 		c.MetricsSHA256 = q.json(v3Metrics, tablecheck.StarConvex())
@@ -193,7 +249,7 @@ func (q *fixtureRound) tables() (string, []paper.TableCheckV2, []paper.TableRepl
 		c.MetricsSHA256 = q.json(v3Metrics, m)
 	}
 	replay := paper.TableReplayRecord{Authority: c.Authority, Producer: c.Producer, Label: c.Label, ScriptSHA256: c.ScriptSHA256, MetricsSHA256: c.MetricsSHA256}
-	if c.Authority == paper.Stage3FalsifyOracle {
+	if (c.Authority == paper.Stage3FalsifyOracle || c.Authority == paper.AroBenchOracle) && q.defect != "missing-optimized" {
 		replay.OptimizedMetricsSHA256 = c.MetricsSHA256
 	}
 	if q.defect == "optimized" {
@@ -726,6 +782,45 @@ func siblings(t *testing.T, good, bad []roundCase, stage int, reason string) {
 	expectV3(t, v3Fixture(t, bad...), stage, reason)
 }
 
+func TestV3AroBenchSignedControls(t *testing.T) {
+	for _, tc := range []struct {
+		defect string
+		stage  int
+		reason string
+	}{
+		{"", 0, ""},
+		{"aro-rehash", 6, "C0_TABLE_UNAUTHORIZED_PRODUCER"},
+		{"optimized", 6, "optimized oracle replay mismatch"},
+		{"missing-optimized", 6, "optimized oracle replay mismatch"},
+	} {
+		t.Run("signed-"+tc.defect, func(t *testing.T) {
+			f := paperFixtureForRun(t, aroRun(t, "run-aro"), "")
+			expectV3(t, f.publish(roundCase{table: "aro", defect: tc.defect}), tc.stage, tc.reason)
+		})
+	}
+}
+
+func TestV3HistoricalTableReplayWire(t *testing.T) {
+	for _, producer := range []string{"grid", "star"} {
+		f := v3Fixture(t, roundCase{table: producer})
+		before := load(t, f.Path(v3Contour))
+		env := artifact[paper.Contour0Envelope](t, f, v3Contour)
+		replay := env.Receipt.TableReplays[0]
+		legacy := map[string]string{
+			"authority": string(replay.Authority), "producer": replay.Producer, "label": replay.Label,
+			"script_sha256": replay.ScriptSHA256, "metrics_sha256": replay.MetricsSHA256,
+			"optimized_metrics_sha256": replay.OptimizedMetricsSHA256,
+		}
+		if !bytes.Equal(v3Bytes(t, legacy), v3Bytes(t, replay)) {
+			t.Fatal("changed historical TableReplayRecord wire schema")
+		}
+		runCheck(t, f, 7, 0, archive(t, f, f.P.TargetDecl))
+		if !bytes.Equal(before, load(t, f.Path(v3Contour))) {
+			t.Fatal("modified archived Contour 0 receipt")
+		}
+	}
+}
+
 func TestV3SignedNegativeControls(t *testing.T) {
 	for _, tc := range []struct {
 		name, defect, table string
@@ -753,6 +848,7 @@ func TestV3SignedNegativeControls(t *testing.T) {
 		{"N8b", "table-value", "star", 6, "C0_TABLE_CHECK_FAIL: builtin tab:pep"},
 		{"unregistered-producer", "unregistered", "grid", 6, "C0_TABLE_UNAUTHORIZED_PRODUCER"},
 		{"optimized-replay", "optimized", "grid", 6, "optimized oracle replay mismatch"},
+		{"missing-optimized-replay", "missing-optimized", "grid", 6, "optimized oracle replay mismatch"},
 		{"C0-signature", "bad-seal", "", 6, "invalid contour0_receipt Ed25519 signature"},
 		{"redaction-unattested", "no-redaction", "", 6, "missing secret_redaction_checked"},
 		{"raw-secret", "secret", "", 6, "C0_SECRET_LEAK"},

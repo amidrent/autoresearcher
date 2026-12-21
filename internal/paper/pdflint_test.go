@@ -26,6 +26,81 @@ const (
 	bboxOutput  = `<html><body><doc><page width="100" height="200"><flow><block><line><word xMin="10" yMin="10" xMax="20" yMax="20">one</word><word xMin="19.5" yMin="10" xMax="30" yMax="20">two</word></line></block></flow></page></doc></body></html>`
 )
 
+func TestAroBenchSandbox(t *testing.T) {
+	root := t.TempDir()
+	site := filepath.Join(root, ".venv/lib/python3.12/site-packages")
+	if err := os.MkdirAll(site, 0700); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := ToolOptions{RepoRoot: root}
+	o.aroSite, err = o.pinSitePackages(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.aroSite.Close()
+	// The original descriptor, not a replacement at the same pathname, must
+	// remain the source of both read-only mounts.
+	if err := os.Rename(site, site+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(site, 0700); err != nil {
+		t.Fatal(err)
+	}
+	o.Run = func(_ context.Context, dir string, argv []string) (ToolOutput, error) {
+		pinned, err := o.aroSite.Stat()
+		if err != nil || !os.SameFile(pinned, before) {
+			t.Fatal("lost original site-packages descriptor")
+		}
+		args := strings.Join(argv, " ")
+		for _, want := range []string{
+			"bwrap --unshare-net", "--clearenv", "--ro-bind-fd 3 /opt/site-packages",
+			"--setenv PATH /usr/bin:/bin", "--setenv PYTHONPATH /opt/site-packages", "--setenv PYTHONHASHSEED 0",
+			"--setenv OPENBLAS_NUM_THREADS 1", "--setenv OMP_NUM_THREADS 1", "--setenv MKL_NUM_THREADS 1", "--setenv HIGHS_THREADS 1",
+			"--ro-bind " + filepath.Join(dir, AroBenchScript) + " /work/" + AroBenchScript,
+		} {
+			if strings.Count(args, want) != 1 {
+				t.Fatalf("missing or duplicate %s: %s", want, args)
+			}
+		}
+		if strings.Contains(args, site) || strings.Contains(args, "/usr/local/bin") || strings.Count(args, "--setenv PATH ") != 1 {
+			t.Fatalf("ambient path exposed: %s", args)
+		}
+		return ToolOutput{}, nil
+	}
+	if _, err := o.isolated(t.Context(), t.TempDir(), []string{AroBenchScript}, "python3", "-B", AroBenchScript); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAroBenchSitePackagesResolution(t *testing.T) {
+	repo := t.TempDir()
+	o := ToolOptions{RepoRoot: repo}
+	if _, err := o.pinSitePackages(repo); !errors.Is(err, ErrMissingTool) {
+		t.Fatalf("missing virtual environment: %v", err)
+	}
+	for _, version := range []string{"python3.11", "python3.12"} {
+		if err := os.MkdirAll(filepath.Join(repo, ".venv/lib", version, "site-packages"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := o.pinSitePackages(repo); !errors.Is(err, ErrMissingTool) {
+		t.Fatalf("ambiguous virtual environment: %v", err)
+	}
+	link := filepath.Join(repo, "redirect")
+	if err := os.Symlink(filepath.Join(repo, ".venv/lib"), link); err != nil {
+		t.Fatal(err)
+	}
+	o.VenvSitePackages = filepath.Join(link, "python3.12/site-packages")
+	if f, err := o.pinSitePackages(repo); err == nil {
+		f.Close()
+		t.Fatal("accepted symlinked site-packages ancestor")
+	}
+}
+
 func TestFinalLogClassification(t *testing.T) {
 	for _, c := range []struct {
 		line    string

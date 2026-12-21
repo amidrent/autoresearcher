@@ -240,9 +240,15 @@ type FigureInput struct {
 type TableAuthority string
 
 const (
-	BuiltinGo           TableAuthority = "builtin_go"
-	Stage3FalsifyOracle TableAuthority = "stage3_falsify_oracle"
+	BuiltinGo            TableAuthority = "builtin_go"
+	Stage3FalsifyOracle  TableAuthority = "stage3_falsify_oracle"
+	AroBenchOracle       TableAuthority = "aro_bench_oracle"
+	AroBenchScript                      = "scripts/ar-aro-bench.py"
+	AroBenchScriptSHA256                = "551eb07e61ba6f7acf5a6db29d3b4f397e4554ac952aaa8f961a35609e59487c"
 )
+
+// IsAuthorizedAroBenchSHA256 is independent of the checkout and replay receipts.
+func IsAuthorizedAroBenchSHA256(sha string) bool { return sha == AroBenchScriptSHA256 }
 
 type TableCheckV2 struct {
 	Authority      TableAuthority `json:"authority"`

@@ -32,10 +32,55 @@ var pdfTools = []string{"bwrap", "pdflatex", "bibtex", "chktex", "pdfimages", "p
 // ToolOptions is supplied by the trusted caller, never from a manuscript.
 // A test runner receives the complete bwrap argv and its private scratch dir.
 type ToolOptions struct {
-	TrustDir      string
-	ObserverToken string
-	LookPath      func(string) (string, error)
-	Run           func(context.Context, string, []string) (ToolOutput, error)
+	TrustDir         string
+	ObserverToken    string
+	RepoRoot         string
+	VenvSitePackages string
+	LookPath         func(string) (string, error)
+	Run              func(context.Context, string, []string) (ToolOutput, error)
+
+	// Set only on RunAroBench's local copy, held across both Python runs.
+	aroSite *os.File
+}
+
+// Pin every component. A single O_NOFOLLOW on the leaf would still let an
+// ancestor symlink redirect the mount to a different Python environment.
+func pinToolDir(name string) (*os.File, error) {
+	abs, err := filepath.Abs(name)
+	if err != nil || filepath.Clean(name) != name || abs == "/" {
+		return nil, errors.New("invalid Contour 0 directory")
+	}
+	dir, err := os.Open("/")
+	if err != nil {
+		return nil, err
+	}
+	for part := range strings.SplitSeq(abs[1:], "/") {
+		fd, err := syscall.Openat(int(dir.Fd()), part, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		dir.Close()
+		if err != nil {
+			return nil, err
+		}
+		dir = os.NewFile(uintptr(fd), part)
+	}
+	return dir, nil
+}
+
+func (o ToolOptions) pinSitePackages(repo string) (*os.File, error) {
+	name := o.VenvSitePackages
+	if name == "" {
+		// Keep discovery inside the checkout; its own pathname is not a glob.
+		root, err := os.OpenRoot(repo)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		matches, err := fs.Glob(root.FS(), ".venv/lib/python*/site-packages")
+		if err != nil || len(matches) != 1 {
+			return nil, fmt.Errorf("%w: expected one .venv site-packages", ErrMissingTool)
+		}
+		name = filepath.Join(repo, matches[0])
+	}
+	return pinToolDir(name)
 }
 
 type ToolOutput struct {
@@ -66,11 +111,12 @@ func (b *toolBuffer) Write(p []byte) (int, error) {
 	return b.data.Write(p)
 }
 
-func runTool(ctx context.Context, dir string, argv []string) (ToolOutput, error) {
+func runTool(ctx context.Context, dir string, argv []string, files ...*os.File) (ToolOutput, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
+	cmd.ExtraFiles = files
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8"}
 	var stdout, stderr toolBuffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -127,14 +173,28 @@ func (o ToolOptions) isolated(ctx context.Context, dir string, inputs []string, 
 		}
 		argv = append(argv, "--ro-bind", filepath.Join(dir, name), "/work/"+name)
 	}
-	argv = append(argv, "--clearenv", "--setenv", "HOME", home, "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--setenv", "LC_ALL", "C.UTF-8",
-		"--setenv", "SOURCE_DATE_EPOCH", "1797465600", "--setenv", "FORCE_SOURCE_DATE", "1", "--setenv", "TZ", "UTC",
-		"--setenv", "openout_any", "p", "--setenv", "openin_any", "p", "--chdir", "/work", "--")
-	run := o.Run
-	if run == nil {
-		run = runTool
+	var files []*os.File
+	argv = append(argv, "--clearenv", "--setenv", "LC_ALL", "C.UTF-8")
+	if o.aroSite != nil {
+		// os/exec maps ExtraFiles[0] to child fd 3. Never re-resolve the path.
+		files = append(files, o.aroSite)
+		argv = append(argv, "--ro-bind-fd", "3", "/opt/site-packages",
+			"--setenv", "HOME", "/tmp", "--setenv", "PATH", "/usr/bin:/bin",
+			"--setenv", "PYTHONPATH", "/opt/site-packages", "--setenv", "PYTHONHASHSEED", "0")
+		for _, key := range []string{"OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "HIGHS_THREADS"} {
+			argv = append(argv, "--setenv", key, "1")
+		}
+	} else {
+		argv = append(argv, "--setenv", "HOME", home, "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+			"--setenv", "SOURCE_DATE_EPOCH", "1797465600", "--setenv", "FORCE_SOURCE_DATE", "1", "--setenv", "TZ", "UTC",
+			"--setenv", "openout_any", "p", "--setenv", "openin_any", "p")
 	}
-	return run(ctx, dir, append(argv, command...))
+	argv = append(argv, "--chdir", "/work", "--")
+	argv = append(argv, command...)
+	if o.Run != nil {
+		return o.Run(ctx, dir, argv)
+	}
+	return runTool(ctx, dir, argv, files...)
 }
 
 var (
