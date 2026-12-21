@@ -42,6 +42,7 @@ CI_PYTEST_STDLIB_TESTS = \
 	engine/tests/test_falsify_num_unit.py \
 	engine/tests/test_v4_memory.py \
 	engine/tests/test_w2_eval.py \
+	engine/tests/test_v050_eval.py \
 	learn/tests/test_build_pack.py \
 	learn/tests/test_push_and_pull_unit.py::TestPushAndPullUnit::test_multipart_payload_contains_files_and_paths_in_order \
 	learn/tests/test_push_and_pull_unit.py::TestPushAndPullUnit::test_dry_run_makes_zero_http_calls_and_writes_no_state \
