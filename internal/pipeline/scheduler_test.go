@@ -264,3 +264,158 @@ func TestSchedulerDAGAndRecursiveBounds(t *testing.T) {
 		t.Fatal("recursive cycle", err)
 	}
 }
+
+func TestSchedulerLineageAssignmentAndSiblingPreservation(t *testing.T) {
+	t.Parallel()
+	s := newScheduler(admission.Moonshot)
+	plans := []proof.BlueprintBranch{{BranchID: "b02"}, {BranchID: "b01"}}
+	must(t, s.assignLineages(plans))
+	got := map[string]string{}
+	for _, p := range plans {
+		got[p.BranchID] = p.LineageID
+	}
+	if got["b01"] != "l01" || got["b02"] != "l02" {
+		t.Fatal("unexpected initial lineages", got)
+	}
+	b1, b2 := newBranch("b01"), newBranch("b02")
+	b1.plan.LineageID, b2.plan.LineageID = "l01", "l02"
+	s.active["b01"], s.active["b02"], s.allocated = b1, b2, 2
+	delete(s.active, "b01")
+	plans = []proof.BlueprintBranch{{BranchID: "b03"}, {BranchID: "b02"}}
+	must(t, s.assignLineages(plans))
+	got = map[string]string{}
+	for _, p := range plans {
+		got[p.BranchID] = p.LineageID
+	}
+	if got["b02"] != "l02" || got["b03"] != "l01" {
+		t.Fatal("replacement did not inherit freed slot or touched sibling", got)
+	}
+	b3 := newBranch("b03")
+	b3.plan.LineageID = "l01"
+	s.active["b03"], s.allocated = b3, 3
+	delete(s.active, "b03")
+	plans = []proof.BlueprintBranch{{BranchID: "b04"}, {BranchID: "b02"}}
+	must(t, s.assignLineages(plans))
+	if plans[0].BranchID == "b04" && plans[0].LineageID != "l01" || plans[1].LineageID != "l02" {
+		t.Fatal("recursive replacement lineage", plans)
+	}
+}
+
+func TestSchedulerDirectSwapReclaimsActiveLineage(t *testing.T) {
+	t.Parallel()
+	s := newScheduler(admission.Moonshot)
+	b1, b2 := newBranch("b01"), newBranch("b02")
+	b1.plan.LineageID, b2.plan.LineageID = "l01", "l02"
+	s.active["b01"], s.active["b02"], s.allocated = b1, b2, 2
+	// b01 is still active while the direct swap preview assigns lineages.
+	plans := []proof.BlueprintBranch{{BranchID: "b02"}, {BranchID: "b03"}}
+	must(t, s.assignLineages(plans))
+	got := map[string]string{}
+	for _, p := range plans {
+		got[p.BranchID] = p.LineageID
+	}
+	if got["b02"] != "l02" || got["b03"] != "l01" || len(s.freeLineages) != 0 {
+		t.Fatal("direct swap did not reclaim active lineage", got, s.freeLineages)
+	}
+
+	// Seeding from an already committed active plan must not duplicate slots.
+	s2 := newScheduler(admission.Moonshot)
+	c1 := newBranch("b01")
+	c1.plan.LineageID = "l01"
+	s2.active["b01"], s2.allocated = c1, 1
+	seeded := []proof.BlueprintBranch{{BranchID: "b01"}, {BranchID: "b02"}}
+	must(t, s2.assignLineages(seeded))
+	if seeded[0].LineageID != "l01" || seeded[1].LineageID != "l02" {
+		t.Fatal("active lineage seed collided", seeded)
+	}
+}
+
+func TestSchedulerRepeatedPreviewAndRevisionLineagesStayUnique(t *testing.T) {
+	t.Parallel()
+	assign := func(t *testing.T, s *scheduler, ids ...string) map[string]string {
+		t.Helper()
+		plans := make([]proof.BlueprintBranch, len(ids))
+		for i, id := range ids {
+			plans[i] = proof.BlueprintBranch{BranchID: id}
+		}
+		must(t, s.assignLineages(plans))
+		got := map[string]string{}
+		seen := map[string]string{}
+		for _, p := range plans {
+			if p.LineageID == "" {
+				t.Fatalf("missing lineage for %s", p.BranchID)
+			}
+			if prior, dup := seen[p.LineageID]; dup {
+				t.Fatalf("duplicate lineage %s for %s and %s", p.LineageID, prior, p.BranchID)
+			}
+			seen[p.LineageID] = p.BranchID
+			got[p.BranchID] = p.LineageID
+		}
+		freeCount := map[string]int{}
+		for _, l := range s.freeLineages {
+			freeCount[l]++
+			if freeCount[l] > 1 {
+				t.Fatalf("duplicate free lineage %s", l)
+			}
+			if _, assigned := seen[l]; assigned {
+				t.Fatalf("free lineage %s also assigned in %v", l, got)
+			}
+		}
+		return got
+	}
+
+	t.Run("repeated-preview", func(t *testing.T) {
+		s := newScheduler(admission.Moonshot)
+		b1, b2 := newBranch("b01"), newBranch("b02")
+		b1.plan.LineageID, b2.plan.LineageID = "l01", "l02"
+		s.active["b01"], s.active["b02"], s.allocated = b1, b2, 2
+		first := assign(t, &s, "b02", "b03")
+		second := assign(t, &s, "b02", "b03")
+		for id, lineage := range first {
+			if second[id] != lineage {
+				t.Fatalf("repeated preview changed lineage for %s: %s vs %s", id, lineage, second[id])
+			}
+		}
+		assign(t, &s, "b03", "b04")
+	})
+
+	t.Run("revision-swap", func(t *testing.T) {
+		s := newScheduler(admission.Moonshot)
+		b1, b2 := newBranch("b01"), newBranch("b02")
+		b1.plan.LineageID, b2.plan.LineageID = "l01", "l02"
+		s.active["b01"], s.active["b02"], s.allocated = b1, b2, 2
+		if got := assign(t, &s, "b02", "b03"); got["b03"] != "l01" {
+			t.Fatalf("preview did not free b01 lineage: %v", got)
+		}
+		assign(t, &s, "b01", "b03")
+	})
+}
+
+func TestSchedulerEchoedLineageIDsAreReset(t *testing.T) {
+	t.Parallel()
+	s := newScheduler(admission.Moonshot)
+	b1, b2 := newBranch("b01"), newBranch("b02")
+	b1.plan.LineageID, b2.plan.LineageID = "l01", "l02"
+	s.active["b01"], s.active["b02"], s.allocated = b1, b2, 2
+	preview := []proof.BlueprintBranch{{BranchID: "b02"}, {BranchID: "b03"}}
+	must(t, s.assignLineages(preview))
+	if preview[0].LineageID != "l02" || preview[1].LineageID != "l01" {
+		t.Fatal("unexpected preview lineages", preview)
+	}
+	// The Strategist echoes the same lineage on both revised branches. The
+	// controller must clear both and assign unique authoritative lineages.
+	revision := []proof.BlueprintBranch{
+		{BranchID: "b01", LineageID: "l01"},
+		{BranchID: "b03", LineageID: "l01"},
+	}
+	must(t, s.assignLineages(revision))
+	if revision[0].LineageID != "l02" || revision[1].LineageID != "l01" {
+		t.Fatal("controller did not override echoed lineages", revision)
+	}
+	fresh := newScheduler(admission.Moonshot)
+	freshPlans := []proof.BlueprintBranch{{BranchID: "b01", LineageID: "l01"}}
+	must(t, fresh.assignLineages(freshPlans))
+	if freshPlans[0].LineageID != "l01" {
+		t.Fatal("fresh controller lineage assignment failed", freshPlans)
+	}
+}

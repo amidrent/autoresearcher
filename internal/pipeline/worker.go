@@ -294,15 +294,42 @@ func (e *proofEngine) evidence() (map[string][]byte, error) {
 		}
 		out[name] = data
 	}
-	for _, path := range []string{admission.ProblemPath, admission.ExtractsPath, graphPath, guardPath, vaultPath, blueprintPath, tracePath} {
+	for _, path := range []string{admission.ProblemPath, admission.ExtractsPath, graphPath, guardPath, vaultPath, blueprintPath, tracePath, candidateBlueprintPath} {
 		data, err := e.pin.ReadFile(path, maxSource)
-		if errors.Is(err, fs.ErrNotExist) && (path == blueprintPath || path == tracePath) {
+		if errors.Is(err, fs.ErrNotExist) && (path == blueprintPath || path == tracePath || path == candidateBlueprintPath) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
 		out[path] = data
+	}
+	dir, syncFile, err := openCriticReviews(e.root)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil {
+		entries, readErr := fs.ReadDir(dir.FS(), ".")
+		if readErr != nil {
+			return nil, errors.Join(readErr, dir.Close(), syncFile.Close())
+		}
+		for _, entry := range entries {
+			info, statErr := dir.Lstat(entry.Name())
+			if statErr != nil || !regular(info) || !strings.HasSuffix(entry.Name(), ".json") {
+				return nil, errors.Join(proof.ErrInvalid, dir.Close(), syncFile.Close())
+			}
+		}
+		for _, entry := range entries {
+			path := criticReviewDir + "/" + entry.Name()
+			data, readFileErr := e.pin.ReadFile(path, maxSource)
+			if readFileErr != nil {
+				return nil, errors.Join(readFileErr, dir.Close(), syncFile.Close())
+			}
+			out[path] = data
+		}
+		if closeErr := errors.Join(dir.Close(), syncFile.Close()); closeErr != nil {
+			return nil, closeErr
+		}
 	}
 	// The exact in-memory snapshot, not hints arriving mid-turn, is injected.
 	raw, err := novelty.Canonical(e.inbox)

@@ -164,7 +164,10 @@ func (c hostCLI) recoverBeforeCommit(t *testing.T) {
 	// Drive a real Fast Pass to the precise kernel/commit boundary. No live
 	// provider or Herdr tab is needed to supply the deterministic source.
 	svc := engineServices{
-		actor: func(_ context.Context, req runnerRequest) ([]byte, error) {
+		actor: func(ctx context.Context, req runnerRequest) ([]byte, error) {
+			if req.Role != "formalizer" {
+				return nil, errors.New("unexpected Fast Pass role")
+			}
 			return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(solution), 0600)
 		},
 		published: func(event string) error {

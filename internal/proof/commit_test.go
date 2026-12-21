@@ -900,7 +900,7 @@ func TestCommittedCriticSnapshotEpochs(t *testing.T) {
 			{"interrupted", "interrupted", "", true},
 			{"stopped", "budget_exhausted", "", true},
 			{"other-lineage", "interrupted", "l02", true},
-			{"superseded", "interrupted", "l01", false},
+			{"swapped", "interrupted", "l01", true},
 			{"proved", "proved", "", false},
 		} {
 			t.Run(binding+"/"+tc.name, func(t *testing.T) {

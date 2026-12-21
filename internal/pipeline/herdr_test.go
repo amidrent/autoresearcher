@@ -486,6 +486,10 @@ assert not any('token' in name or 'credential' in name for name in files)
 if ROLE=='strategist':
     assert not req['rw_dir'] and not req['tool_socket']
     payload=json.loads(PLAN)
+elif ROLE=='critic':
+    assert not req['rw_dir'] and not req['tool_socket']
+    assert '04_proof/candidate_blueprint.json' in files
+    payload={'verdict':'PASS','findings':[]}
 else:
     assert req['rw_dir'].endswith('/.branches/b01/Solution') and os.path.isdir(req['rw_dir'])
     assert req['tool_socket'].endswith('/ar-tools.sock') and os.path.exists(req['tool_socket'])
@@ -495,7 +499,7 @@ reply={k:req[k] for k in ('controller_tab_id','role','family','model')}
 reply.update(schema_version='ar.proof_runner_resp.v1',session_id=req['controller_tab_id'],status='ok',structured_json=payload,summary_md='',changed_files=[],elapsed_ms=1)
 print(json.dumps(reply))
 `
-		for role, family := range map[string]string{"strategist": "google", "formalizer": "openai"} {
+		for role, family := range map[string]string{"strategist": "google", "formalizer": "openai", "critic": "openai"} {
 			script := strings.NewReplacer("ROLE", strconv.Quote(role), "PLAN", strconv.Quote(string(data))).Replace(body)
 			must(t, os.WriteFile(filepath.Join(dir, "proof-"+role+"-"+family), []byte(script), 0700))
 		}
@@ -506,6 +510,18 @@ print(json.dumps(reply))
 			t.Fatal(m, err)
 		}
 		assertEpochs(t, r, 1, 2)
+		criticLaunches, criticReviews := 0, 0
+		for _, entry := range engineLedger(t, r) {
+			switch {
+			case entry.Event == "worker_launched" && entry.Role == "critic" && entry.Family == "openai":
+				criticLaunches++
+			case entry.Event == "critic_reviewed" && entry.Epoch == 1:
+				criticReviews++
+			}
+		}
+		if criticLaunches != 1 || criticReviews != 1 {
+			t.Fatal("missing critic runner IPC launch", criticLaunches, criticReviews)
+		}
 		runCheck(t, r, 4, 0, "")
 		assertAbsent(t, templates)
 	})

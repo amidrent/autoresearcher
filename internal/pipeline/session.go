@@ -195,10 +195,17 @@ func (e *proofEngine) lookup(ctx context.Context, turn *proof.StrategistTurn, p 
 // Mint a separate host-only capability for each turn, including refinement.
 // Close it before another role, a child screen or a second turn can start.
 func (e *proofEngine) askStrategist(ctx context.Context, mode string, split *splitRequest) (proof.BlueprintPlan, error) {
+	return e.askStrategistNote(ctx, mode, split, "")
+}
+
+func (e *proofEngine) askStrategistNote(ctx context.Context, mode string, split *splitRequest, note string) (proof.BlueprintPlan, error) {
 	req, err := e.strategistRequest(mode, split)
 	var plan proof.BlueprintPlan
 	if err != nil {
 		return plan, err
+	}
+	if note != "" {
+		req.Task += "\n" + note
 	}
 	var delivered []string
 	ask := func() (err error) {
@@ -257,6 +264,7 @@ func checkDeliveredHits(dispositions []proof.QueryDisposition, evidence map[stri
 func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([]proof.BlueprintBranch, proof.ProofGraph, error) {
 	plans := slices.Clone(p.Branches)
 	var graph proof.ProofGraph
+	splitIdx := -1
 	if split != nil {
 		if len(p.Branches) != 1 || p.Branches[0].BranchID != split.BranchID || len(p.AcknowledgedHintIDs) != 0 {
 			return nil, graph, proof.ErrInvalid
@@ -272,8 +280,15 @@ func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([
 		plans = e.plans()
 		for i, old := range plans {
 			if old.BranchID == split.BranchID {
-				plans[i] = next
+				plans[i], splitIdx = next, i
+				continue
 			}
+			if sibling := e.schedule.active[old.BranchID]; sibling != nil && sibling.committedPlan.BranchID != "" {
+				plans[i] = cloneBranch(sibling.committedPlan)
+			}
+		}
+		if splitIdx < 0 {
+			return nil, graph, proof.ErrInvalid
 		}
 	} else {
 		if err := e.schedule.checkAllocation(plans); err != nil {
@@ -298,27 +313,71 @@ func (e *proofEngine) previewPlan(p proof.BlueprintPlan, split *splitRequest) ([
 		return nil, graph, errors.New("unresolved delivered hints at triage")
 	}
 	// Validate the model's own revision transition first. A helper may have
-	// consumed that revision even while hint triage was in flight.
-	if err := e.alignRevisions(plans); err != nil {
+	// consumed that revision even while hint triage was in flight. A split
+	// never realigns unaffected sibling branches: their reviewed snapshot must
+	// keep its exact CanonicalDigest and CriticReviewSHA256.
+	if split != nil {
+		single := []proof.BlueprintBranch{plans[splitIdx]}
+		if err := e.alignRevisions(single); err != nil {
+			return nil, graph, err
+		}
+		plans[splitIdx] = single[0]
+	} else if err := e.alignRevisions(plans); err != nil {
 		return nil, graph, err
 	}
-	graph, err := e.planGraph(plans)
+	graph, err := e.planGraphForSplit(plans, split)
 	return plans, graph, err
 }
 
 func (e *proofEngine) strategize(ctx context.Context, mode string, split *splitRequest) error {
+	published := false
 	for {
 		p, err := e.askStrategist(ctx, mode, split)
 		if err != nil {
 			return err
 		}
-		if err := e.commitPlan(ctx, p, split); err != errReviseSplit {
-			return err
+		reviewed := split == nil && e.mode == portfolio && oneOfMode(mode, "blueprint", "replacement", "hint_triage")
+		if reviewed {
+			p, err = e.criticReviewPlan(ctx, p, mode, &published)
+			if err != nil {
+				return err
+			}
+		}
+		var commitErr error
+		for attempt := 0; ; attempt++ {
+			commitErr = e.commitPlan(ctx, p, split)
+			if !errors.Is(commitErr, errRealignCritic) {
+				break
+			}
+			if !reviewed || attempt >= 3 {
+				return commitErr
+			}
+			// A concurrent portfolio RPC aligned a helper after the critic
+			// review. Rebind only the critic state before retrying the commit.
+			p, err = e.criticReviewPlan(ctx, p, mode, &published)
+			if err != nil {
+				return err
+			}
+		}
+		if commitErr != errReviseSplit {
+			return commitErr
 		}
 	}
 }
 
-var errReviseSplit = errors.New("revise refuted split")
+func oneOfMode(mode string, choices ...string) bool {
+	for _, c := range choices {
+		if mode == c {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	errReviseSplit   = errors.New("revise refuted split")
+	errRealignCritic = errors.New("critic review requires realignment")
+)
 
 // Do not hold the interactive gate during the model turn. Serialize only
 // the final log replay, revision allocation and durable screens.
@@ -328,15 +387,32 @@ func (e *proofEngine) commitPlan(ctx context.Context, p proof.BlueprintPlan, spl
 	if err := e.absorbObstructions(); err != nil {
 		return err
 	}
+	preCommit := map[string]proof.BlueprintBranch{}
+	if split == nil && e.mode == portfolio {
+		for _, bp := range p.Branches {
+			preCommit[bp.BranchID] = bp
+		}
+	}
 	plans, g, err := e.previewPlan(p, split)
 	if err != nil {
 		return err
+	}
+	if split == nil && e.mode == portfolio {
+		for _, bp := range plans {
+			pre, ok := preCommit[bp.BranchID]
+			if !ok || bp.LineageID != pre.LineageID || bp.CanonicalDigest() != pre.CanonicalDigest() {
+				return errRealignCritic
+			}
+		}
 	}
 	var prior proof.BlueprintBranch
 	if split != nil {
 		b := e.schedule.active[split.BranchID]
 		prior = b.plan
 		b.splits[split.Parent]++
+		if err := e.deriveSplitCriticBinding(plans, split.BranchID, prior); err != nil {
+			return err
+		}
 	}
 	active := map[string]*branch{}
 	for _, bp := range plans {
@@ -345,12 +421,20 @@ func (e *proofEngine) commitPlan(ctx context.Context, p proof.BlueprintPlan, spl
 			b = newBranch(bp.BranchID)
 			e.schedule.allocated++
 		}
-		b.plan = bp
+		if split == nil || bp.BranchID == split.BranchID {
+			b.plan = bp
+			b.committedPlan = cloneBranch(bp)
+		} else if b.committedPlan.BranchID == "" {
+			b.committedPlan = cloneBranch(bp)
+		}
 		active[b.id()] = b
 	}
 	e.schedule.active, e.graph = active, g
 	e.dispositions = append(e.dispositions, p.QueryDispositions...)
 	p.Branches = plans
+	if err := p.Validate(); err != nil {
+		return err
+	}
 	if err = e.writeJSON(blueprintPath, p); err != nil {
 		return err
 	}
@@ -365,7 +449,12 @@ func (e *proofEngine) commitPlan(ctx context.Context, p proof.BlueprintPlan, spl
 	}
 	// Do not silently consume hints arriving while the planner was working.
 	e.inbox = slices.DeleteFunc(e.inbox, func(h HintEvent) bool { return slices.Contains(p.AcknowledgedHintIDs, h.HintID) })
-	err = adjudicate(e.schedule.ranked(), func(b *branch) error { return e.screenPlan(ctx, b, split) })
+	err = adjudicate(e.schedule.ranked(), func(b *branch) error {
+		if split != nil && b.id() != split.BranchID {
+			return nil
+		}
+		return e.screenPlan(ctx, b, split)
+	})
 	if err != errReviseSplit {
 		return err
 	}
@@ -384,8 +473,19 @@ func (e *proofEngine) detachSplit(p proof.BlueprintPlan, prior proof.BlueprintBr
 			b.plan.Nodes[i].Deps = n.Deps
 		}
 	}
-	p.Branches = e.plans()
-	g, err := e.planGraph(p.Branches)
+	b.committedPlan = cloneBranch(b.plan)
+	plans := e.plans()
+	for i, bp := range plans {
+		if bp.BranchID == b.id() {
+			plans[i] = cloneBranch(b.committedPlan)
+			continue
+		}
+		if sibling := e.schedule.active[bp.BranchID]; sibling != nil && sibling.committedPlan.BranchID != "" {
+			plans[i] = cloneBranch(sibling.committedPlan)
+		}
+	}
+	p.Branches = plans
+	g, err := e.planGraphForSplit(p.Branches, &splitRequest{BranchID: b.id()})
 	if err != nil {
 		return err
 	}
