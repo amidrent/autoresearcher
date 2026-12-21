@@ -28,7 +28,7 @@ func w3ProofSource(lines int, promoted bool) []byte {
 	if promoted {
 		b.WriteString("  rfl\n")
 	} else {
-		b.WriteString("  exact helper\n")
+		b.WriteString("  exact helper n\n")
 	}
 	b.WriteString("end Solution.Main\n")
 	return []byte(b.String())

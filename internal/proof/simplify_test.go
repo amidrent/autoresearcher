@@ -1126,6 +1126,260 @@ end Solution
 	}
 }
 
+func TestSimplifyTypeLevelHaveAndMatchInTheoremSignature(t *testing.T) {
+	module := func(body string) map[string][]byte { return map[string][]byte{simplifyFile: []byte(body)} }
+	const haveBase = `import Challenge
+namespace Solution
+theorem helper : have h : True := trivial; True := by trivial
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	haveMutated := strings.Replace(haveBase, "have h : True := trivial; True := by trivial", "have h : True := trivial; 0 = 0 := by rfl", 1)
+	haveBodyOnly := strings.Replace(haveBase, ":= by trivial", ":= by exact trivial", 1)
+	if err := antiGolf(module(haveBase), module(haveMutated), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("type-level have header mutation accepted")
+	}
+	if err := antiGolf(module(haveBase), module(haveBodyOnly), simplifyTarget, []string{"f"}, nil); err != nil {
+		t.Fatalf("proof-body-only change rejected for type-level have: %v", err)
+	}
+	haveBefore, err := protectedPublicDecls(module(haveBase))
+	must(t, err)
+	haveAfter, err := protectedPublicDecls(module(haveMutated))
+	must(t, err)
+	if maps.Equal(haveBefore, haveAfter) {
+		t.Fatal("type-level have header mutation did not change protected fingerprints")
+	}
+
+	const matchBase = `import Challenge
+namespace Solution
+theorem helper : match true with | true => True | false => True := by trivial
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	matchMutated := strings.Replace(matchBase, "| false => True := by trivial", "| false => 0 = 0 := by rfl", 1)
+	matchBodyOnly := strings.Replace(matchBase, ":= by trivial", ":= by exact trivial", 1)
+	if err := antiGolf(module(matchBase), module(matchMutated), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("type-level match header mutation accepted")
+	}
+	if err := antiGolf(module(matchBase), module(matchBodyOnly), simplifyTarget, []string{"f"}, nil); err != nil {
+		t.Fatalf("proof-body-only change rejected for type-level match: %v", err)
+	}
+	matchBefore, err := protectedPublicDecls(module(matchBase))
+	must(t, err)
+	matchAfter, err := protectedPublicDecls(module(matchMutated))
+	must(t, err)
+	if maps.Equal(matchBefore, matchAfter) {
+		t.Fatal("type-level match header mutation did not change protected fingerprints")
+	}
+}
+
+func TestSimplifyDottedProjectionPrivateDependency(t *testing.T) {
+	module := func(body string) map[string][]byte { return map[string][]byte{simplifyFile: []byte(body)} }
+	const direct = `import Challenge
+namespace Solution
+private def pair := ((0 : Nat), (0 : Nat))
+theorem helper : pair.fst = pair.fst := rfl
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	directMutated := strings.Replace(direct, "private def pair := ((0 : Nat), (0 : Nat))", "private def pair := (false, (0 : Nat))", 1)
+	if err := antiGolf(module(direct), module(directMutated), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("direct projection private dependency mutation accepted")
+	}
+	before, err := protectedPublicDecls(module(direct))
+	must(t, err)
+	after, err := protectedPublicDecls(module(directMutated))
+	must(t, err)
+	if maps.Equal(before, after) {
+		t.Fatal("dotted projection did not protect private dependency")
+	}
+
+	const chain = `import Challenge
+namespace Solution
+private def leaf := (0 : Nat)
+private def wrap := (leaf, leaf)
+theorem helper : wrap.fst = wrap.fst := rfl
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	chainMutated := strings.Replace(chain, "private def leaf := (0 : Nat)", "private def leaf := false", 1)
+	if err := antiGolf(module(chain), module(chainMutated), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("transitive projection private dependency mutation accepted")
+	}
+}
+
+func TestSimplifyPrivateTheoremInProtectedInterface(t *testing.T) {
+	module := func(body string) map[string][]byte { return map[string][]byte{simplifyFile: []byte(body)} }
+	const base = `import Challenge
+namespace Solution
+private theorem witness : True := trivial
+def exported := witness
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	mutated := strings.Replace(base, "private theorem witness : True := trivial", "private theorem witness : 0 = 0 := rfl", 1)
+	if err := antiGolf(module(base), module(mutated), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("private theorem header mutation in protected interface accepted")
+	}
+	before, err := protectedPublicDecls(module(base))
+	must(t, err)
+	after, err := protectedPublicDecls(module(mutated))
+	must(t, err)
+	if maps.Equal(before, after) {
+		t.Fatal("private theorem in public def interface was not protected")
+	}
+
+	const proofA = `import Challenge
+namespace Solution
+private theorem witness : True := by trivial
+def exported := witness
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	proofB := strings.Replace(proofA, ":= by trivial", ":= by exact trivial", 1)
+	if err := antiGolf(module(proofA), module(proofB), simplifyTarget, []string{"f"}, nil); err != nil {
+		t.Fatalf("private theorem proof-body-only change rejected: %v", err)
+	}
+	protectedA, err := protectedPublicDecls(module(proofA))
+	must(t, err)
+	protectedB, err := protectedPublicDecls(module(proofB))
+	must(t, err)
+	if !maps.Equal(protectedA, protectedB) {
+		t.Fatal("private theorem proof body altered protected fingerprint")
+	}
+}
+
+func TestSimplifyActiveContextPerProtectedDeclaration(t *testing.T) {
+	module := func(body string) map[string][]byte { return map[string][]byte{simplifyFile: []byte(body)} }
+	const sectionsBefore = `import Challenge
+namespace Solution
+section
+variable (x : Nat)
+def exported := x
+end
+section
+variable (x : Bool)
+theorem square : Example.square := fun _ => rfl
+end
+end Solution
+`
+	const sectionsAfter = `import Challenge
+namespace Solution
+section
+variable (x : Nat)
+end
+section
+variable (x : Bool)
+def exported := x
+theorem square : Example.square := fun _ => rfl
+end
+end Solution
+`
+	if err := antiGolf(module(sectionsBefore), module(sectionsAfter), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("declaration moved across variable section boundary accepted")
+	}
+	before, err := protectedPublicDecls(module(sectionsBefore))
+	must(t, err)
+	after, err := protectedPublicDecls(module(sectionsAfter))
+	must(t, err)
+	if maps.Equal(before, after) {
+		t.Fatal("section context change did not alter protected declaration record")
+	}
+
+	const openBefore = `import Challenge
+namespace Solution
+open Nat
+def exported := (1 : Nat)
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	const openAfter = `import Challenge
+namespace Solution
+def exported := (1 : Nat)
+open Nat
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	if err := antiGolf(module(openBefore), module(openAfter), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("declaration moved across open boundary accepted")
+	}
+
+	const includeBefore = `import Challenge
+namespace Solution
+variable (x : Nat)
+include x
+def exported := x
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	includeRemoved := strings.Replace(includeBefore, "include x\n", "", 1)
+	if err := antiGolf(module(includeBefore), module(includeRemoved), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("removing include affecting protected declaration accepted")
+	}
+	const omitBefore = `import Challenge
+namespace Solution
+variable (x : Nat)
+def exported := x
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	omitAdded := strings.Replace(omitBefore, "variable (x : Nat)\n", "variable (x : Nat)\nomit x\n", 1)
+	if err := antiGolf(module(omitBefore), module(omitAdded), simplifyTarget, []string{"f"}, nil); err == nil {
+		t.Fatal("adding omit affecting protected declaration accepted")
+	}
+
+	const dupOpen = `import Challenge
+namespace Solution
+open Nat
+open Nat
+def exported := (1 : Nat)
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	dedupedOpen := strings.Replace(dupOpen, "open Nat\nopen Nat\n", "open Nat\n", 1)
+	if err := antiGolf(module(dupOpen), module(dedupedOpen), simplifyTarget, []string{"f"}, nil); err != nil {
+		t.Fatalf("duplicate open pruning rejected: %v", err)
+	}
+	dedupContext, err := contextDirectives(module(dedupedOpen))
+	must(t, err)
+	dupContext, err := contextDirectives(module(dupOpen))
+	must(t, err)
+	if !maps.EqualFunc(dupContext, dedupContext, slices.Equal) {
+		t.Fatal("duplicate open changed context directive sequence")
+	}
+}
+
+func TestSimplifyMultibyteCharLiteralNormalization(t *testing.T) {
+	module := func(body string) map[string][]byte { return map[string][]byte{simplifyFile: []byte(body)} }
+	const lambdaFile = `import Challenge
+namespace Solution
+def marker := 'λ'
+def text := "-- keep //- #'"
+theorem square : Example.square := fun _ => rfl
+end Solution
+`
+	alphaFile := strings.Replace(lambdaFile, "'λ'", "'α'", 1)
+	changedText := strings.Replace(lambdaFile, "\"-- keep //- #'\"", "\"--other//-#'\"", 1)
+	before, err := protectedPublicDecls(module(lambdaFile))
+	must(t, err)
+	after, err := protectedPublicDecls(module(alphaFile))
+	must(t, err)
+	if maps.Equal(before, after) {
+		t.Fatal("multibyte char literal mutation produced identical fingerprints")
+	}
+	textAfter, err := protectedPublicDecls(module(changedText))
+	must(t, err)
+	if maps.Equal(before, textAfter) {
+		t.Fatal("comment-like content inside literal was altered or collapsed")
+	}
+	if normalizeLeanSource("def marker := 'λ'") == normalizeLeanSource("def marker := 'α'") {
+		t.Fatal("multibyte char literals normalized identically")
+	}
+	if normalizeLeanSource(`def text := "-- keep //-"`) == normalizeLeanSource(`def text := "--other//-"`) {
+		t.Fatal("comment-like literal content was stripped during normalization")
+	}
+}
+
 func TestSimplifySecondPassUsesTier2EntryLOC(t *testing.T) {
 	f := newPolish(t, 544, true)
 	f.stages(t, polishSource(494))

@@ -66,12 +66,18 @@ cosmetic edits:
 - Private declarations may be added, inlined, folded, factored or removed freely. All non-private
   declarations are mechanically protected: the controller fingerprints every non-private declaration
   and its effective public type, including every transitively referenced `private` data declaration
-  (`def`, `abbrev`, `structure`, `class`, `inductive`, `instance`, `opaque`), and rejects any drift.
-  Private proof helpers (`private theorem`/`private lemma`) remain foldable.
-- File-level context directives outside declaration bodies (`variable`, `variables`, `universe`,
-  `universes`, `open`, `namespace`, `end`, `section`, `attribute`, `local`, `scoped`, `notation`,
-  `macro`, `syntax`, `infix`, `infixl`, `infixr`, `prefix`, `postfix`) are frozen and compared as an
-  ordered normalized sequence; changing them is rejected even when declaration text is unchanged.
+  (`def`, `abbrev`, `structure`, `class`, `inductive`, `instance`, `opaque`) and the type header
+  (never the proof body) of any `private theorem`/`private lemma` referenced by that effective
+  public interface, and rejects any drift. Private proof helpers (`private theorem`/`private lemma`)
+  used only inside proof bodies remain freely foldable.
+- Scoped context outside declaration bodies (`variable`, `variables`, `universe`, `universes`,
+  `open`, `namespace`, `end`, `section`, `attribute`, `local`, `scoped`, `notation`, `macro`,
+  `syntax`, `infix`, `infixl`, `infixr`, `prefix`, `postfix`, `include`, `omit`) is frozen as an
+  active context stack per protected declaration and checked at that declaration's start line.
+  Changing, adding or removing context is rejected even when declaration text is unchanged. Within
+  one open scope, repeated identical `open` directives are normalized as a deduplicated ordered set,
+  so pruning a duplicate `open` in the same scope is allowed; removing a unique `open`, reordering
+  distinct opens or moving a declaration across an `open` boundary is rejected.
 
 ## Unconditional anti-golf rules (both roles, every file)
 
