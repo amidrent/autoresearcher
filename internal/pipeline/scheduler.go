@@ -165,6 +165,11 @@ func (s *scheduler) initLineages() {
 // touching unaffected siblings. Every returned lineage is unique.
 func (s *scheduler) assignLineages(plans []proof.BlueprintBranch) error {
 	s.initLineages()
+	// A Strategist may echo lineage IDs in its JSON. Clear them so the
+	// controller always assigns authoritative, unique lineages from scratch.
+	for i := range plans {
+		plans[i].LineageID = ""
+	}
 	lineageHeld := func(lineage string) bool {
 		if slices.Contains(s.freeLineages, lineage) {
 			return true

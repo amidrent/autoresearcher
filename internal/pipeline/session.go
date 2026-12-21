@@ -449,7 +449,12 @@ func (e *proofEngine) commitPlan(ctx context.Context, p proof.BlueprintPlan, spl
 	}
 	// Do not silently consume hints arriving while the planner was working.
 	e.inbox = slices.DeleteFunc(e.inbox, func(h HintEvent) bool { return slices.Contains(p.AcknowledgedHintIDs, h.HintID) })
-	err = adjudicate(e.schedule.ranked(), func(b *branch) error { return e.screenPlan(ctx, b, split) })
+	err = adjudicate(e.schedule.ranked(), func(b *branch) error {
+		if split != nil && b.id() != split.BranchID {
+			return nil
+		}
+		return e.screenPlan(ctx, b, split)
+	})
 	if err != errReviseSplit {
 		return err
 	}

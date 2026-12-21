@@ -447,16 +447,26 @@ func mergeDispositions(dst, src []proof.QueryDisposition) []proof.QueryDispositi
 	return dst
 }
 
+func wrapCriticInterrupted(published *bool, err error) error {
+	if published != nil && *published {
+		return fmt.Errorf("%w: interrupted after critic review publication (%v)", errCriticTransactionInterrupted, err)
+	}
+	return err
+}
+
 func (e *proofEngine) criticReviewPlan(ctx context.Context, p proof.BlueprintPlan, mode string, published *bool) (out proof.BlueprintPlan, err error) {
 	if e.mode != portfolio {
 		return p, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return p, wrapCriticInterrupted(published, err)
 	}
 	if published == nil {
 		published = new(bool)
 	}
 	defer func() {
-		if err != nil && *published {
-			err = fmt.Errorf("%w: interrupted after critic review publication (%v)", errCriticTransactionInterrupted, err)
+		if err != nil && !errors.Is(err, errCriticTransactionInterrupted) {
+			err = wrapCriticInterrupted(published, err)
 		}
 	}()
 	revisionTried := map[string]bool{}
@@ -501,6 +511,9 @@ func (e *proofEngine) criticReviewPlan(ctx context.Context, p proof.BlueprintPla
 		p.QueryDispositions = dispositions
 		if err := p.Validate(); err != nil {
 			return p, err
+		}
+		if err := ctx.Err(); err != nil {
+			return p, wrapCriticInterrupted(published, err)
 		}
 		return p, nil
 	}

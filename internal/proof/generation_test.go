@@ -132,3 +132,51 @@ func TestCommittedCriticSnapshotRejectsStaleWave1AfterWave2(t *testing.T) {
 		}
 	}
 }
+
+func TestCommittedCriticSnapshotInterruptedRequiresImmediatelyPrecedingWave(t *testing.T) {
+	t.Run("stale_wave1_l02_after_wave3_review", func(t *testing.T) {
+		f := newPortfolioFixture(t)
+		l02 := criticBranch()
+		l02.BranchID, l02.LineageID = "b02", "l02"
+		r1 := f.review(t, l02, 1, 0, "PASS")
+		l02.CriticReviewSHA256 = r1
+		l01 := criticBranch()
+		f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 2, Role: "blueprint_portfolio"})
+		f.review(t, l01, 2, 0, "PASS")
+		f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 3, Role: "blueprint_portfolio"})
+		f.review(t, l02, 3, 0, "PASS")
+		f.publishPlan(t, l02)
+		requireUnboundBranch(t, f.stop(t, "interrupted", 3, nil))
+	})
+	t.Run("wave2_committed_l01_accepted", func(t *testing.T) {
+		f := newPortfolioFixture(t)
+		l02 := criticBranch()
+		l02.BranchID, l02.LineageID = "b02", "l02"
+		f.review(t, l02, 1, 0, "PASS")
+		f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 2, Role: "blueprint_portfolio"})
+		l01 := criticBranch()
+		r2 := f.review(t, l01, 2, 0, "PASS")
+		l01.CriticReviewSHA256 = r2
+		f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 3, Role: "blueprint_portfolio"})
+		f.review(t, l02, 3, 0, "PASS")
+		f.publishPlan(t, l01)
+		must(t, f.stop(t, "interrupted", 3, nil))
+		if _, err := VerifyProvenance(f.root, f.auth.Policy); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("wave2_crash_wave1_preceding_wave_accepted", func(t *testing.T) {
+		f := newPortfolioFixture(t)
+		l02 := criticBranch()
+		l02.BranchID, l02.LineageID = "b02", "l02"
+		r1 := f.review(t, l02, 1, 0, "PASS")
+		l02.CriticReviewSHA256 = r1
+		f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 2, Role: "blueprint_portfolio"})
+		f.review(t, l02, 2, 0, "PASS")
+		f.publishPlan(t, l02)
+		must(t, f.stop(t, "interrupted", 2, nil))
+		if _, err := VerifyProvenance(f.root, f.auth.Policy); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

@@ -390,3 +390,32 @@ func TestSchedulerRepeatedPreviewAndRevisionLineagesStayUnique(t *testing.T) {
 		assign(t, &s, "b01", "b03")
 	})
 }
+
+func TestSchedulerEchoedLineageIDsAreReset(t *testing.T) {
+	t.Parallel()
+	s := newScheduler(admission.Moonshot)
+	b1, b2 := newBranch("b01"), newBranch("b02")
+	b1.plan.LineageID, b2.plan.LineageID = "l01", "l02"
+	s.active["b01"], s.active["b02"], s.allocated = b1, b2, 2
+	preview := []proof.BlueprintBranch{{BranchID: "b02"}, {BranchID: "b03"}}
+	must(t, s.assignLineages(preview))
+	if preview[0].LineageID != "l02" || preview[1].LineageID != "l01" {
+		t.Fatal("unexpected preview lineages", preview)
+	}
+	// The Strategist echoes the same lineage on both revised branches. The
+	// controller must clear both and assign unique authoritative lineages.
+	revision := []proof.BlueprintBranch{
+		{BranchID: "b01", LineageID: "l01"},
+		{BranchID: "b03", LineageID: "l01"},
+	}
+	must(t, s.assignLineages(revision))
+	if revision[0].LineageID != "l02" || revision[1].LineageID != "l01" {
+		t.Fatal("controller did not override echoed lineages", revision)
+	}
+	fresh := newScheduler(admission.Moonshot)
+	freshPlans := []proof.BlueprintBranch{{BranchID: "b01", LineageID: "l01"}}
+	must(t, fresh.assignLineages(freshPlans))
+	if freshPlans[0].LineageID != "l01" {
+		t.Fatal("fresh controller lineage assignment failed", freshPlans)
+	}
+}

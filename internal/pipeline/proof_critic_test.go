@@ -1231,6 +1231,144 @@ func TestProofCriticSplitAfterSiblingGateEdits(t *testing.T) {
 	}
 }
 
+func TestProofCriticSplitSkipsFalsifiedSiblingRescreen(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	admit(t, r)
+	e := reservedPortfolio(t, r)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	b02Node := testNode("base", "∀ (x : ℕ), x < 0")
+	b02Node.Critical = false
+	b02 := testBranch("b02", b02Node)
+	e.tools.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		switch req.Role {
+		case "strategist":
+			return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "1 = 1")), b02))
+		case "critic":
+			return criticPASSReply(ctx, req)
+		default:
+			return nil, errors.New("unexpected role")
+		}
+	}
+	must(t, e.strategize(ctx, "blueprint", nil))
+	before := byBranch(artifact[proof.BlueprintPlan](t, r, blueprintPath).Branches)["b02"]
+	if before.CriticReviewSHA256 == "" {
+		t.Fatal("sibling not reviewed", before)
+	}
+	sibling := e.schedule.active["b02"]
+	if sibling == nil || sibling.plan.Nodes[0].NodeRevision != 1 {
+		t.Fatal("missing sibling branch", sibling)
+	}
+	sol := r.Path(branchDir("b02") + "/Solution")
+	must(t, os.MkdirAll(sol, 0700))
+	pin, err := proof.PinDir(sol)
+	must(t, err)
+	t.Cleanup(func() { must(t, pin.Close()) })
+	if e.branchPins == nil {
+		e.branchPins = map[string]*proof.PinnedDir{}
+	}
+	e.branchPins["b02"] = pin
+	edited := testNode("base", "True ∧ True")
+	edited.NodeRevision, edited.FalsifySpec.NodeRevision = 2, 2
+	record, err := fixtureCheck(ctx, r.Dir, "b02", plannedCheck("b02", edited))
+	must(t, err)
+	e.tools.screen = func(context.Context, proof.HelperScreenOptions) (proof.ScreenedSolution, error) {
+		return proof.ScreenedSolution{Files: map[string][]byte{}, Records: []proof.SubLemmaScreenRecord{record}}, nil
+	}
+	if _, err := e.gate(ctx, sibling); err != nil {
+		t.Fatal(err)
+	}
+	beforeGate := graphNode(&e.graph, "b02:base")
+	if beforeGate == nil || beforeGate.NodeRevision != 2 || beforeGate.Status != "active" ||
+		beforeGate.LeanStatementSHA256 != digest([]byte("True ∧ True")) || len(beforeGate.ObstructionIDs) != 0 {
+		t.Fatal("gate did not repair sibling graph node", beforeGate)
+	}
+	// The repaired rev-2 statement differs from the stale rev-1 plan, so the
+	// sibling branch still carries its old rev-1 obligation here.
+	if sibling.plan.Nodes[0].NodeRevision != 1 {
+		t.Fatal("sibling plan unexpectedly advanced", sibling.plan.Nodes[0])
+	}
+	checks := 0
+	origCheck := e.tools.check
+	e.tools.check = func(ctx context.Context, root, branch string, spec proof.SubLemmaCheckSpec) (proof.SubLemmaScreenRecord, error) {
+		if branch == "b02" {
+			checks++
+		}
+		return origCheck(ctx, root, branch, spec)
+	}
+	split := &splitRequest{BranchID: "b01", Parent: "base", Depth: 1}
+	splitPlan := testPlan("split_sorry", testBranch("b01", testChildren("base", 2, "left", "right")...))
+	must(t, e.commitPlan(ctx, splitPlan, split))
+	if checks != 0 {
+		t.Fatal("split re-screened unaffected sibling b02", checks)
+	}
+	afterGate := graphNode(&e.graph, "b02:base")
+	if afterGate == nil || !reflect.DeepEqual(*afterGate, *beforeGate) {
+		t.Fatal("split mutated sibling graph node", beforeGate, afterGate)
+	}
+	after := byBranch(artifact[proof.BlueprintPlan](t, r, blueprintPath).Branches)["b02"]
+	if after.CanonicalDigest() != before.CanonicalDigest() || after.CriticReviewSHA256 != before.CriticReviewSHA256 || !reflect.DeepEqual(after.Nodes, before.Nodes) {
+		t.Fatal("split changed sibling snapshot", before, after)
+	}
+	_, err = e.sealStop(interrupted, 0)
+	must(t, err)
+	releasePortfolioLease(t, e)
+	if _, err := proof.VerifyProvenance(r.Dir, r.K.P); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProofCriticExhaustedRetryChecksCancelledContext(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	admit(t, r)
+	e := reservedPortfolio(t, r)
+	baseCtx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	trigger := &deadlineTrigger{Context: t.Context(), done: make(chan struct{})}
+	strategistCalls, criticCalls := 0, 0
+	e.tools.actor = func(ctx context.Context, req runnerRequest) ([]byte, error) {
+		switch req.Role {
+		case "strategist":
+			strategistCalls++
+			if strategistCalls == 1 {
+				return novelty.Canonical(testPlan("blueprint", testBranch("b01", testNode("base", "True")), testBranch("b02", testNode("base", "True"))))
+			}
+			revised := testBranch("b01", testNode("base", "True"))
+			revised.StrategySummary = "Revised strategy"
+			return novelty.Canonical(testPlan("blueprint", revised, testBranch("b02", testNode("base", "True"))))
+		case "critic":
+			criticCalls++
+			if criticCalls == 3 {
+				appendScreenRevision(t, r, "b01", "base", "True ∧ True")
+				trigger.expire()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return criticPASSReply(ctx, req)
+		default:
+			return nil, errors.New("unexpected role")
+		}
+	}
+	must(t, e.strategize(baseCtx, "blueprint", nil))
+	if criticCalls != 2 {
+		t.Fatal("initial reviews", criticCalls)
+	}
+	ctx2, cancel2 := context.WithTimeout(trigger, time.Minute)
+	defer cancel2()
+	err := e.strategize(ctx2, "blueprint", nil)
+	if !errors.Is(err, errCriticTransactionInterrupted) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrGuardStop) {
+		t.Fatalf("expected critic transaction interruption, got %v", err)
+	}
+	if strategistCalls != 2 || criticCalls != 3 {
+		t.Fatal("unexpected calls", strategistCalls, criticCalls)
+	}
+	if fileExists(r.Path(criticReviewPath(1, "l01", 1))) != nil {
+		t.Fatal("b01 revision review was not published")
+	}
+}
+
 func TestProofCriticRealignRetryPreservesPublishedInterruption(t *testing.T) {
 	r := sample(t)
 	moonshot(t, r)
