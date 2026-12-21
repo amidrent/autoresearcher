@@ -175,8 +175,11 @@ func (e RunLedgerEntry) Validate() error {
 	if e.Seq == 1 && e.PrevEntrySHA256 != "" || e.Seq > 1 && !hashes(e.PrevEntrySHA256) {
 		return ErrInvalid
 	}
-	if e.Family != "" && !oneOf(e.Family, "openai", "google") {
+	if e.Family != "" && !oneOf(e.Family, "openai", "google", "deepseek") {
 		return ErrInvalid
+	}
+	if err := e.validateArtifact(); err != nil {
+		return err
 	}
 	if e.Event == "import_event" {
 		if e.SchemaVersion != ImportEventSchema || e.Seq != 1 {
@@ -193,16 +196,220 @@ func (e RunLedgerEntry) Validate() error {
 			return ErrInvalid
 		}
 	case "epoch_reserved":
-		if e.Epoch < 1 {
+		if e.Epoch < 1 || !oneOf(e.Role, "", "local_test", "fast_pass", "blueprint_portfolio") {
 			return ErrInvalid
 		}
 	case "worker_launched", "worker_retired":
 		if !nonempty(e.ControllerTabID) || e.Event == "worker_launched" && e.Family == "" {
 			return ErrInvalid
 		}
+	case "critic_reviewed", "open_prover_attempt", "colab_session_settled": // checked by validateArtifact
 	case "simplify_launch", "simplify_rollback", "recovery_interrupted", "recovery_preserved_proved":
 	default:
 		return ErrInvalid
+	}
+	return nil
+}
+
+func (e RunLedgerEntry) validateArtifact() error {
+	switch e.Event {
+	case "critic_reviewed":
+		var c criticLedgerCommitment
+		if e.Family == "" || !workerTabPattern.MatchString(e.ControllerTabID) || Decode([]byte(e.Role), &c) != nil {
+			return fmt.Errorf("%w: critic commitment", ErrInvalid)
+		}
+		if raw, err := novelty.Canonical(c); err != nil || string(raw) != e.Role {
+			return fmt.Errorf("%w: noncanonical critic commitment", ErrInvalid)
+		}
+	case "open_prover_attempt", "colab_session_settled":
+		if e.Family != "" || e.Role != "leaf-prover" || !sessionPattern.MatchString(e.ControllerTabID) {
+			return fmt.Errorf("%w: Colab identity", ErrInvalid)
+		}
+	default:
+		if e.ArtifactSHA256 != "" {
+			return fmt.Errorf("%w: unexpected artifact commitment", ErrInvalid)
+		}
+		return nil
+	}
+	if e.Epoch < 1 || !hashes(e.ArtifactSHA256) {
+		return fmt.Errorf("%w: artifact epoch or digest", ErrInvalid)
+	}
+	return nil
+}
+
+// AvailablePCFamilies excludes every contributor, not just the last worker.
+// L3's vote allowlist is not the PC key inventory.
+func AvailablePCFamilies(policy novelty.Policy, contributors []string) []string {
+	var clean []string
+	for _, f := range []string{"anthropic", "deepseek", "google", "openai"} {
+		if policy.RedTeamPubs[f] != nil && !slices.Contains(contributors, f) {
+			clean = append(clean, f)
+		}
+	}
+	return clean
+}
+
+// LedgerState is a pure replay projection. It deliberately has no run root:
+// missing files and unledgered publications belong to recovery, not replay.
+type LedgerState struct {
+	Families                                    []string
+	Pending                                     map[string]RunLedgerEntry
+	Epochs                                      int
+	CurrentMode, StrategistFamily, LastRecovery string
+	Imported, TestOnly, Polish                  bool
+	seen, artifacts, settled                    map[string]bool
+	retired                                     map[string]RunLedgerEntry
+}
+
+func ReplayRunLedger(entries []RunLedgerEntry) (LedgerState, error) {
+	s := LedgerState{Pending: map[string]RunLedgerEntry{}, retired: map[string]RunLedgerEntry{},
+		seen: map[string]bool{}, artifacts: map[string]bool{}, settled: map[string]bool{}}
+	for i, e := range entries {
+		if e.validateArtifact() != nil || s.apply(e) != nil {
+			return LedgerState{}, fmt.Errorf("%w: %s at ledger sequence %d", ErrInvalid, e.Event, i+1)
+		}
+	}
+	slices.Sort(s.Families)
+	return s, nil
+}
+
+func (s *LedgerState) proofOpen() bool { return !s.Imported && !s.Polish && s.LastRecovery == "" }
+
+func (s *LedgerState) portfolio(e RunLedgerEntry) bool {
+	return s.proofOpen() && s.Epochs >= 1 && e.Epoch == s.Epochs && s.CurrentMode == "blueprint_portfolio"
+}
+
+func (s *LedgerState) apply(e RunLedgerEntry) error {
+	switch e.Event {
+	case "contributor_enrolled":
+		return s.enroll(e)
+	case "import_event":
+		if !s.proofOpen() || len(s.Families) != 0 {
+			return ErrInvalid
+		}
+		s.Imported = true
+	case "epoch_reserved":
+		return s.reserve(e)
+	case "worker_launched", "simplify_launch":
+		return s.launch(e)
+	case "worker_retired":
+		return s.retire(e)
+	case "critic_reviewed", "open_prover_attempt", "colab_session_settled":
+		return s.artifact(e)
+	case "simplify_rollback":
+		s.Polish = true
+	case "recovery_preserved_proved", "recovery_interrupted":
+		return s.recovered(e.Event)
+	default:
+		return ErrInvalid
+	}
+	return nil
+}
+
+func (s *LedgerState) enroll(e RunLedgerEntry) error {
+	families := append(s.Families, e.Family)
+	if !s.proofOpen() || s.Epochs != 0 || !validFamilies(e.Family, families) {
+		return ErrInvalid
+	}
+	s.Families = families
+	s.TestOnly = s.TestOnly || e.Role == "local_test"
+	if e.Role == "strategist" {
+		if s.StrategistFamily != "" {
+			return ErrInvalid
+		}
+		s.StrategistFamily = e.Family
+	}
+	return nil
+}
+
+func (s *LedgerState) reserve(e RunLedgerEntry) error {
+	if !s.proofOpen() || e.Epoch != s.Epochs+1 || len(s.Families) == 0 || len(s.Pending) > 0 ||
+		!oneOf(e.Role, "", "local_test", "fast_pass", "blueprint_portfolio") || e.Role == "local_test" && !s.TestOnly {
+		return ErrInvalid
+	}
+	s.Epochs, s.CurrentMode = e.Epoch, e.Role
+	return nil
+}
+
+func (s *LedgerState) launch(e RunLedgerEntry) error {
+	if e.Event == "simplify_launch" {
+		s.Polish = true
+		if e.ControllerTabID == "" {
+			return nil // deterministic compressor
+		}
+	} else {
+		if !s.proofOpen() || s.Epochs < 1 || !slices.Contains(s.Families, e.Family) || e.Epoch != 0 && e.Epoch != s.Epochs {
+			return ErrInvalid
+		}
+		if e.Role == "critic" && !s.portfolio(e) {
+			return ErrInvalid
+		}
+		if e.Role == "strategist" {
+			if s.StrategistFamily != "" && s.StrategistFamily != e.Family {
+				return ErrInvalid
+			}
+			s.StrategistFamily = e.Family
+		}
+	}
+	if s.seen[e.ControllerTabID] || !workerTabPattern.MatchString(e.ControllerTabID) {
+		return ErrInvalid
+	}
+	s.seen[e.ControllerTabID] = true
+	s.Pending[e.ControllerTabID] = e
+	return nil
+}
+
+func (s *LedgerState) retire(e RunLedgerEntry) error {
+	launch, ok := s.Pending[e.ControllerTabID]
+	if !ok || launch.Event != "worker_launched" || e.Family != "" && launch.Family != e.Family || e.Epoch != 0 && launch.Epoch != e.Epoch || e.Role != "" && launch.Role != e.Role {
+		return ErrInvalid
+	}
+	if launch.Role == "critic" {
+		// Unlike legacy workers, a critic never had an abbreviated retirement.
+		if e.Role != launch.Role || e.Family != launch.Family || e.Epoch != launch.Epoch {
+			return ErrInvalid
+		}
+		s.retired[e.ControllerTabID] = launch
+	}
+	delete(s.Pending, e.ControllerTabID)
+	return nil
+}
+
+func (s *LedgerState) artifact(e RunLedgerEntry) error {
+	if !s.portfolio(e) || s.artifacts[e.ArtifactSHA256] {
+		return ErrInvalid
+	}
+	s.artifacts[e.ArtifactSHA256] = true
+	if e.Event == "critic_reviewed" {
+		launch := s.retired[e.ControllerTabID]
+		if launch.Role != "critic" || launch.Family != e.Family || launch.Epoch != e.Epoch || !slices.Contains(s.Families, e.Family) {
+			return ErrInvalid
+		}
+		delete(s.retired, e.ControllerTabID)
+		return nil
+	}
+	// Recovery can settle first, then checkpoint a pre-existing complete
+	// record. Physical replay still forbids inference after teardown.
+	if e.Event == "colab_session_settled" {
+		if s.settled[e.ControllerTabID] {
+			return ErrInvalid
+		}
+		s.settled[e.ControllerTabID] = true
+	}
+	return nil
+}
+
+func (s *LedgerState) recovered(event string) error {
+	if s.LastRecovery != "" && s.LastRecovery != event {
+		return ErrInvalid
+	}
+	s.LastRecovery = event
+	if event == "recovery_preserved_proved" {
+		for id, launch := range s.Pending {
+			if launch.Event == "simplify_launch" {
+				delete(s.Pending, id)
+			}
+		}
 	}
 	return nil
 }
@@ -271,6 +478,14 @@ func appendLedger(d *PinnedDir, auth Authority, e RunLedgerEntry) (RunLedgerEntr
 		if err := e.Validate(); err != nil {
 			return nil, err
 		}
+		// This is a live signing boundary, not an archival replay. A v2
+		// three-key policy cannot launch a two-family proof today.
+		if e.Event == "worker_launched" {
+			state, err := ReplayRunLedger(entries)
+			if err != nil || len(AvailablePCFamilies(auth.Policy, state.Families)) < 2 {
+				return nil, fmt.Errorf("%w: insufficient independent PC families", ErrInvalid)
+			}
+		}
 		e.Signature, err = novelty.SignV3(auth.TrustDir, auth.Policy, novelty.V4RunLedger, e)
 		return e, err
 	})
@@ -293,7 +508,14 @@ func readLedger(d *PinnedDir, policy novelty.Policy, runID string) ([]RunLedgerE
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("%w: empty ledger", ErrInvalid)
 	}
-	return parseLedger(raw, policy, runID)
+	entries, err := parseLedger(raw, policy, runID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ReplayRunLedger(entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 func VerifyRunLedger(runRoot string, policy novelty.Policy, runID string) ([]RunLedgerEntry, error) {
@@ -306,7 +528,7 @@ func VerifyRunLedger(runRoot string, policy novelty.Policy, runID string) ([]Run
 }
 
 func (p ProofProvenance) Validate() error {
-	if p.SchemaVersion != ProofProvenanceSchema || !nonempty(p.EngineVersion) || !nonempty(p.RunID) || p.LedgerHeadSeq == 0 || p.LedgerHeadSeq > 1<<53-1 {
+	if !oneOf(p.SchemaVersion, ProofProvenanceSchemaV1, ProofProvenanceSchema) || !nonempty(p.EngineVersion) || !nonempty(p.RunID) || p.LedgerHeadSeq == 0 || p.LedgerHeadSeq > 1<<53-1 {
 		return ErrInvalid
 	}
 	if !validFamilies(p.ProverFamily, p.ContributingFamilies) || p.StrategistFamily != "" && !slices.Contains(p.ContributingFamilies, p.StrategistFamily) {
@@ -321,13 +543,36 @@ func (p ProofProvenance) Validate() error {
 	if p.Status == "proved" && !hashes(p.AuditReceiptSHA256, p.SimplifyReceiptSHA256) || oneOf(p.Status, "budget_exhausted", "barrier_documented") && !hashes(p.BarrierReportSHA256) {
 		return ErrInvalid
 	}
-	for _, h := range []string{p.AuditReceiptSHA256, p.SimplifyReceiptSHA256, p.BarrierReportSHA256, p.CitationsTraceSHA256} {
+	if err := p.validateCompute(); err != nil {
+		return err
+	}
+	for _, h := range []string{p.AuditReceiptSHA256, p.SimplifyReceiptSHA256, p.BarrierReportSHA256, p.CitationsTraceSHA256, p.CriticReviewsSHA256, p.ColabEgressSHA256} {
 		if h != "" && !hashes(h) {
 			return ErrInvalid
 		}
 	}
 	return nil
 }
+
+func (p ProofProvenance) validateCompute() error {
+	if p.SchemaVersion == ProofProvenanceSchemaV1 {
+		if p.OpenProverModels != nil || p.InheritedOpenProverModels != nil || p.CriticReviewsSHA256 != "" || p.ColabEgressSHA256 != "" {
+			return ErrInvalid
+		}
+		return nil
+	}
+	if p.Stage4Mode != "blueprint_portfolio" && (len(p.OpenProverModels) != 0 || p.ColabEgressSHA256 != "" || p.CriticReviewsSHA256 != "") {
+		return fmt.Errorf("%w: local portfolio compute outside portfolio", ErrInvalid)
+	}
+	if p.Stage4Mode == "imported_verified" {
+		return validateAttributions(p.InheritedOpenProverModels)
+	}
+	if len(p.InheritedOpenProverModels) != 0 || (p.ColabEgressSHA256 != "") != (len(p.OpenProverModels) > 0) {
+		return fmt.Errorf("%w: open prover attribution", ErrInvalid)
+	}
+	return validateAttributions(p.OpenProverModels)
+}
+
 func (e ProofEnvelope) Validate() error {
 	if len(e.Signature) != ed25519.SignatureSize {
 		return ErrInvalid
@@ -348,6 +593,9 @@ func (p ProofProvenance) checkHead(entries []RunLedgerEntry) error {
 		return fmt.Errorf("%w: ledger tip", ErrInvalid)
 	}
 	for _, e := range entries {
+		if (p.SchemaVersion == ProofProvenanceSchemaV1 || p.Stage4Mode != "blueprint_portfolio") && (e.ArtifactSHA256 != "" || e.Role == "critic") {
+			return fmt.Errorf("%w: unexpected portfolio event", ErrInvalid)
+		}
 		if e.RunID != p.RunID || e.Family != "" && !slices.Contains(p.ContributingFamilies, e.Family) {
 			return fmt.Errorf("%w: ledger contributor", ErrInvalid)
 		}

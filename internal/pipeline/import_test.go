@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -122,7 +123,11 @@ func TestProofImportCompleteBootstrap(t *testing.T) {
 			}
 			var binding importBinding
 			must(t, novelty.Decode([]byte(ledger[0].Role), &binding))
-			if binding != (importBinding{src.P.RunID, sourcePin, digest(load(t, src.Path(auditPath))), digest(load(t, d.Path(auditPath)))}) {
+			want := importBinding{SourceRunID: src.P.RunID, SourceProvenanceSHA256: sourcePin, SourceAuditSHA256: digest(load(t, src.Path(auditPath))), BaselineAuditSHA256: digest(load(t, d.Path(auditPath)))}
+			if kind == "sweep" {
+				want.SourceProvenanceJSON = string(load(t, src.Path(provenancePath)))
+			}
+			if binding != want {
 				t.Fatal("wrong import bindings")
 			}
 			p, err := proof.VerifyProvenance(d.Dir, d.K.P)
@@ -348,6 +353,68 @@ func TestImportGraphPrerequisites(t *testing.T) {
 	if _, err := importGraph(files, "Solution.Main.missing"); err == nil {
 		t.Fatal("accepted missing target")
 	}
+}
+
+// Publish from an authenticated v2 envelope, then re-import the resulting
+// on-disk run through the full source authentication and verification path.
+func TestProofImportV2PreservesOnlyInheritedCompute(t *testing.T) {
+	base := proofFixture(t)
+	origin := artifact[proof.ProofEnvelope](t, base, provenancePath)
+	model := proof.OpenProverAttribution{ModelID: "Goedel-LM/Goedel-Prover-V2-8B", ModelRevisionSHA: "dfd02e6271a58375dfbf3ece0175277cf6b6a89a",
+		GPU: "L4", EffectiveDtype: "fp8_per_tensor", Calls: 2, VerifiedLeaves: 1, CumulativeCUMilli: 51, CumulativeCU: 0.051}
+	model.VerifiedLeafBindings = []proof.VerifiedLeafBinding{{CallID: "call0001", LeafDecl: "Solution.Main.reflexive", BranchID: "b01", NodeID: "leaf", NodeRevision: 1,
+		GoalSHA256: digest([]byte(challenge)), CandidateSHA256: digest([]byte("rfl")), AssembledFile: "Solution/Main.lean", AssembledFileSHA256: digest([]byte(solution)),
+		LocalAuditReceiptSHA256: digest([]byte("receipt")), ModelRepo: model.ModelID, ModelRevisionSHA: model.ModelRevisionSHA, Round: 1, EgressEventSHA256: digest([]byte("complete"))}}
+	origin.Provenance.OpenProverModels = []proof.OpenProverAttribution{model}
+	origin.Provenance.ColabEgressSHA256 = digest([]byte("source egress"))
+	origin.Signature = v3Sign(t, base, novelty.V4ProofMeta, origin.Provenance)
+	must(t, origin.Verify(base.K.P))
+	raw := v3Bytes(t, origin)
+	input := importSource{runID: base.P.RunID, prover: base.P.ProverFamily, families: origin.Provenance.ContributingFamilies,
+		files: map[string][]byte{"Solution/Main.lean": []byte(solution)}, auditHash: origin.Provenance.AuditReceiptSHA256,
+		provenanceHash: digest(raw), sourceProvenance: string(raw), openProver: origin.Provenance.SourceOpenProverModels()}
+	src, o, _ := importDestination(t, base)
+	src.P.RunID = "imported-source"
+	src.Rebind(t)
+	admit(t, src)
+	t.Run("publish", func(t *testing.T) {
+		root, err := openDir(src.Dir)
+		must(t, err)
+		defer root.Close()
+		r := &run{root: root, problem: src.P, policy: src.K.P}
+		lease, err := proof.AcquireRunMutationExclusive(src.Dir)
+		must(t, err)
+		defer lease.Close()
+		stage, err := proof.PinDir(src.Path(proofDir))
+		must(t, err)
+		defer stage.Close()
+		_, err = r.publishImport(lease, stage, o.TrustDir, input, verified(src))
+		must(t, err)
+	})
+	dest, opts, budget := importDestination(t, src)
+	_, err := proofImport(t.Context(), opts, importVerifier(t, dest, budget), budget)
+	must(t, err)
+	for _, r := range []*runfixture.Run{src, dest} {
+		p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+		must(t, err)
+		if !reflect.DeepEqual(p.InheritedOpenProverModels, origin.Provenance.OpenProverModels) || len(p.OpenProverModels) != 0 || p.ColabEgressSHA256 != "" || p.CriticReviewsSHA256 != "" {
+			t.Fatal("imported attribution drift", p)
+		}
+		ledger := engineLedger(t, r)
+		if len(ledger) != 1 || ledger[0].Event != "import_event" {
+			t.Fatal("fabricated attempts", ledger)
+		}
+		assertAbsent(t, r.Path(proofDir+"/colab_egress.jsonl"), r.Path(proofDir+"/leaf_audits"), r.Path(proofDir+"/critic_reviews"))
+		runCheck(t, r, 5, 0, "")
+	}
+	rebindProof(t, dest, func(p *proof.ProofProvenance) { p.InheritedOpenProverModels[0].Calls++ })
+	// The altered tuple is valid in isolation but disagrees with the exact
+	// source envelope captured by the destination's signed import_event.
+	must(t, artifact[proof.ProofEnvelope](t, dest, provenancePath).Verify(dest.K.P))
+	if _, err := proof.VerifyProvenance(dest.Dir, dest.K.P); err == nil {
+		t.Fatal("re-signed inherited attribution changed")
+	}
+	runCheck(t, dest, 5, 4, "")
 }
 
 func TestProofImportPreservesContributorsAndTraceThroughSimplifyRecovery(t *testing.T) {

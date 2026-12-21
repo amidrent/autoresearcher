@@ -103,7 +103,7 @@ func upgradeFixtureV3(t testing.TB, r *runfixture.Run) {
 	p.RedTeamPubs = maps.Clone(old.RedTeamPubs)
 	p.RedTeamPubs["deepseek"] = pub
 	p.ModelFamilyMap = map[string]string{
-		"gemini-4-neon": "google", v3OpenAI: "openai", v3Anthropic: "anthropic", deepSeekModel: "deepseek",
+		"gemini-4-neon": "google", v3OpenAI: "openai", "gpt-6.3-astra": "openai", v3Anthropic: "anthropic", deepSeekModel: "deepseek",
 	}
 	p.AuxModelFamilyMap = map[string]string{heliumModel: "google", "gemini-helium": "google"}
 	p.AllowedRedTeamFamilies = []string{"google", "openai", "deepseek"}
@@ -140,6 +140,17 @@ func moonshotPaperV3(t *testing.T, strategist string) *paperFixture {
 
 func moonshot(t testing.TB, r *runfixture.Run) {
 	t.Helper()
+	if r.K.P.SchemaVersion != 3 {
+		upgradeFixtureV3(t, r)
+	}
+	r.P.ProverFamily, r.P.ProverModel, r.P.ReviewerFamily = "openai", v3OpenAI, "google"
+	r.Rebind(t)
+	admitMoonshot(t, r)
+}
+
+// Archive and old journal tests retain their original family and policy.
+func admitMoonshot(t testing.TB, r *runfixture.Run) {
+	t.Helper()
 	r.P.Mode = admission.Moonshot
 	r.P.BudgetCap = admission.BudgetCap{MaxWallMinutes: 1, MaxWaves: 3, StallWaves: 1, RequireBarrierArtifactOnStop: true}
 	admit(t, r)
@@ -175,13 +186,13 @@ func sealFixture(t testing.TB, r *runfixture.Run, rec verifier.Receipt, files ma
 	auth := fixtureAuthority(t, r)
 	must(t, proof.InitProofLogs(r.Dir))
 	must(t, proof.InitVault(r.Dir))
-	families, err := proofFamilies(r.P, strategist)
+	families, err := verifyProofFamilies(r.P, strategist, r.K.P)
 	must(t, err)
 	for _, family := range families {
 		_, err := proof.AppendRunLedger(r.Dir, auth, proof.RunLedgerEntry{RunID: r.P.RunID, Event: "contributor_enrolled", Family: family})
 		must(t, err)
 	}
-	_, err = proof.AppendRunLedger(r.Dir, auth, proof.RunLedgerEntry{RunID: r.P.RunID, Event: "epoch_reserved", Epoch: 1})
+	_, err = proof.AppendRunLedger(r.Dir, auth, proof.RunLedgerEntry{RunID: r.P.RunID, Event: "epoch_reserved", Epoch: 1, Role: portfolio})
 	must(t, err)
 	graph, err := importGraph(files, rec.ResolvedProofDecl)
 	must(t, err)

@@ -141,6 +141,8 @@ func TestV4Authorities(t *testing.T) {
 	}{
 		{n.V4KernelReplay, "kernel-replay", "ar.kernel_replay_receipt.v1", "sweep"},
 		{n.V4ProofMeta, "proof-meta", "ar.proof_provenance.v1", "sweep"},
+		{n.V4ProofMeta, "proof-meta", "ar.proof_provenance.v2", "sweep"},
+		{n.V4CriticReview, "critic-review", "ar.critic_review.v1", "sweep"},
 		{n.V4RunLedger, "run-ledger", "ar.run_ledger.v1", "sweep"},
 		{n.V4RunLedger, "run-ledger", "ar.import_event.v1", "sweep"},
 		{n.V4LegacyRunAttestation, "legacy-run", "ar.legacy_run_attestation.v1", "owner"},
@@ -148,14 +150,14 @@ func TestV4Authorities(t *testing.T) {
 		t.Run(tc.schema, func(t *testing.T) {
 			payload := map[string]any{"schema_version": tc.schema, "run_id": "control"}
 			want := testkeys.SignDomain(k.Priv[tc.role], "autoresearcher/v4/"+tc.name+"/v1\x00", payload)
-			if tc.domain == n.V4RunLedger {
+			if tc.domain == n.V4RunLedger || tc.domain == n.V4CriticReview {
 				payload["signature"] = []byte{}
 			}
 			sig, err := n.SignV3(dir, k.P, tc.domain, payload)
 			if err != nil || !slices.Equal(sig, want) || !n.VerifyV3(k.P, tc.domain, payload, sig) {
 				t.Fatal("incorrect v4 authority or domain", err)
 			}
-			for _, other := range []n.V3Domain{n.V3OwnerPaperOverride, n.V4LegacyRunAttestation, n.V4ProofMeta, n.V4RunLedger, n.V4KernelReplay} {
+			for _, other := range []n.V3Domain{n.V3OwnerPaperOverride, n.V4LegacyRunAttestation, n.V4ProofMeta, n.V4CriticReview, n.V4RunLedger, n.V4KernelReplay} {
 				if tc.domain != other {
 					if _, err := n.SignV3(dir, k.P, other, payload); err == nil || n.VerifyV3(k.P, other, payload, sig) {
 						t.Fatal("schema replay", other)

@@ -114,6 +114,178 @@ func TestStudioProjectionAtThreeCheckpoints(t *testing.T) {
 	}
 }
 
+// Shared Wave 2 / Wave 3 vector. The wire digests below were generated
+// independently with sorted compact UTF-8 JSON, deleting the event key first.
+// The inert fixture script is pinned only for the duration of each offline test.
+func vectorIntent(t *testing.T) ColabEgressRecord {
+	t.Helper()
+	previous := colabWorkerScriptSHA256
+	colabWorkerScriptSHA256 = digest([]byte("print(0)\n"))
+	t.Cleanup(func() { colabWorkerScriptSHA256 = previous })
+	return ColabEgressRecord{
+		SchemaVersion: ColabEgressSchema, Phase: "intent", RunID: "run", Epoch: 1, SessionName: "ar-leaf-run00001-call0001",
+		CallID: "call0001", BranchID: "b01", NodeID: "leaf", NodeRevision: 1, LeafDecl: "Solution.Main.t0", GoalSHA256: digest([]byte("True")),
+		AllowColabProver: true, AuthorizationSource: "intake_opt_in", SanitizedOK: true, PromptSHA256: digest([]byte("{}")), WorkerScriptSHA256: colabWorkerScriptSHA256,
+		ModelRepo: "Goedel-LM/Goedel-Prover-V2-8B", ModelRevisionSHA: "dfd02e6271a58375dfbf3ece0175277cf6b6a89a", GPU: "L4", EffectiveDtype: "fp8_per_tensor",
+		TimestampUTC: "2026-12-01T11:59:40Z",
+	}
+}
+
+func vectorReceipt(r ColabEgressRecord) LeafAuditReceipt {
+	return LeafAuditReceipt{
+		SchemaVersion: LeafAuditReceiptSchema, RunID: r.RunID, CallID: r.CallID, Round: r.Round, BranchID: r.BranchID,
+		NodeID: r.NodeID, NodeRevision: r.NodeRevision, LeafDecl: r.LeafDecl, GoalSHA256: r.GoalSHA256,
+		CandidateIndex: 0, CandidateSHA256: digest([]byte("trivial")), AssembledFile: "Solution/Main.lean",
+		AssembledFileSHA256: digest([]byte("theorem t0 : True := trivial -- 1\n")), SorryBefore: 1, SorryAfter: 0,
+		IsolatedPassed: true, AssembledPassed: true, Axioms: []string{}, ModelRepo: r.ModelRepo, ModelRevisionSHA: r.ModelRevisionSHA,
+		GPU: r.GPU, EffectiveDtype: r.EffectiveDtype, VerifiedUTC: testTime,
+	}
+}
+
+func vectorComplete(r ColabEgressRecord, receipt string) ColabEgressRecord {
+	r.Phase, r.TimestampUTC, r.ElapsedMS = "complete", testTime, 20000
+	r.CandidatesReturned, r.CandidatesAttemptedCompile = 16, 1
+	if receipt != "" {
+		r.CandidatesVerified, r.SelectedCandidateIndex, r.LocalAuditReceiptSHA256 = 1, new(int), receipt
+	}
+	r.EgressEventSHA256 = r.EventDigest()
+	return r
+}
+
+func vectorSettlement(r ColabEgressRecord) ColabEgressRecord {
+	settled := ColabEgressRecord{
+		SchemaVersion: ColabEgressSchema, Phase: "session_settled", RunID: r.RunID, Epoch: r.Epoch, SessionName: r.SessionName,
+		AllowColabProver: true, AuthorizationSource: r.AuthorizationSource, ModelRepo: r.ModelRepo, ModelRevisionSHA: r.ModelRevisionSHA,
+		GPU: r.GPU, EffectiveDtype: r.EffectiveDtype, SessionStartedUTC: "2026-12-01T11:59:00Z", SessionStoppedUTC: "2026-12-01T12:00:00.000000001Z",
+		ElapsedSec: 61, ConservativeRateMCUPerHr: 3000, StartBalanceMCU: 100000, StopBalanceMCU: 99980, SessionCUMilli: 51,
+		TimestampUTC: "2026-12-01T12:00:01Z",
+	}
+	settled.EgressEventSHA256 = settled.EventDigest()
+	return settled
+}
+
+func vectorAttribution(r ColabEgressRecord, calls int, bindings ...VerifiedLeafBinding) OpenProverAttribution {
+	return OpenProverAttribution{ModelID: r.ModelRepo, ModelRevisionSHA: r.ModelRevisionSHA, GPU: r.GPU, EffectiveDtype: r.EffectiveDtype,
+		Calls: calls, CumulativeCUMilli: r.SessionCUMilli, CumulativeCU: float64(r.SessionCUMilli) / 1000,
+		VerifiedLeaves: len(bindings), VerifiedLeafBindings: append([]VerifiedLeafBinding{}, bindings...)}
+}
+
+func TestColabInferenceRequiresInstalledWorkerPin(t *testing.T) {
+	intent := vectorIntent(t)
+	colabWorkerScriptSHA256 = ""
+	if intent.Validate() == nil || vectorComplete(intent, "").Validate() == nil {
+		t.Fatal("the run cannot supply its own trusted worker pin")
+	}
+	// Teardown before inference remains independently verifiable.
+	settled := vectorSettlement(intent)
+	settled.EffectiveDtype = "uninitialized"
+	settled.EgressEventSHA256 = settled.EventDigest()
+	must(t, settled.Validate())
+}
+
+func TestColabEgressStrictWire(t *testing.T) {
+	intent := vectorIntent(t)
+	audit := vectorReceipt(intent)
+	complete := vectorComplete(intent, canonicalDigest(audit))
+	settled := vectorSettlement(intent)
+	orphan := intent
+	orphan.Phase, orphan.OrphanReceiptSHA256 = "interrupted", canonicalDigest(audit)
+	orphan.EgressEventSHA256 = orphan.EventDigest()
+	for _, row := range []ColabEgressRecord{intent, complete, settled, orphan, vectorComplete(intent, "")} {
+		raw := canonical(t, row)
+		must(t, Decode(raw, &ColabEgressRecord{}))
+		if Decode(append([]byte(`{"unknown":1,`), raw[1:]...), &ColabEgressRecord{}) == nil {
+			t.Fatal("unknown member", row.Phase)
+		}
+		if row.Phase != "intent" {
+			var fields map[string]any
+			must(t, novelty.Decode(raw, &fields))
+			delete(fields, "egress_event_sha256")
+			if row.EventDigest() != digest(canonical(t, fields)) {
+				t.Fatal("self reference was not omitted", row.Phase)
+			}
+		}
+	}
+	if bytes.Contains(canonical(t, audit), []byte("egress_event_sha256")) || bytes.Contains(canonical(t, intent), []byte(`"round"`)) ||
+		!bytes.Contains(canonical(t, complete), []byte(`"selected_candidate_index":0`)) {
+		t.Fatal("cyclic receipt or wrong omitzero projection")
+	}
+	for _, tc := range []struct {
+		row    ColabEgressRecord
+		mutate func(*ColabEgressRecord)
+	}{
+		{intent, func(r *ColabEgressRecord) { r.EgressEventSHA256 = r.EventDigest() }},
+		{intent, func(r *ColabEgressRecord) { r.PromptSHA256 = "" }},
+		{intent, func(r *ColabEgressRecord) { r.WorkerScriptSHA256 = digest(nil) }},
+		{intent, func(r *ColabEgressRecord) { r.SanitizedOK = false }},
+		{intent, func(r *ColabEgressRecord) { r.BranchID = "fast_pass" }},
+		{intent, func(r *ColabEgressRecord) { r.SessionName += "1" }},
+		{intent, func(r *ColabEgressRecord) { r.EffectiveDtype = "uninitialized" }},
+		{complete, func(r *ColabEgressRecord) { r.SessionCUMilli = 1 }},
+		{complete, func(r *ColabEgressRecord) { r.Round = 4 }},
+		{complete, func(r *ColabEgressRecord) { r.SelectedCandidateIndex = nil }},
+		{complete, func(r *ColabEgressRecord) { idx := 16; r.SelectedCandidateIndex = &idx }},
+		{complete, func(r *ColabEgressRecord) { r.OrphanReceiptSHA256 = digest(nil) }},
+		{complete, func(r *ColabEgressRecord) { r.CandidatesStaticallyRejected = 16 }},
+		{orphan, func(r *ColabEgressRecord) { r.CandidatesReturned = 1 }},
+		{orphan, func(r *ColabEgressRecord) { r.LocalAuditReceiptSHA256 = digest(nil) }},
+		{settled, func(r *ColabEgressRecord) { r.CallID = intent.CallID }},
+		{settled, func(r *ColabEgressRecord) { r.ConservativeRateMCUPerHr-- }},
+		{settled, func(r *ColabEgressRecord) { r.ElapsedSec-- }},
+		{settled, func(r *ColabEgressRecord) { r.SessionCUMilli-- }},
+		{settled, func(r *ColabEgressRecord) { r.StopBalanceMCU = 99000 }},
+		{settled, func(r *ColabEgressRecord) { r.StartBalanceMCU = -1 }},
+		{settled, func(r *ColabEgressRecord) { r.SessionStoppedUTC = "2026-12-01T11:58:59Z" }},
+	} {
+		r := tc.row
+		tc.mutate(&r)
+		if r.Phase != "intent" {
+			r.EgressEventSHA256 = r.EventDigest()
+		}
+		if r.Validate() == nil {
+			t.Fatalf("accepted %+v", r)
+		}
+	}
+	settled.SessionStoppedUTC, settled.ElapsedSec, settled.StartBalanceMCU, settled.StopBalanceMCU, settled.SessionCUMilli = settled.SessionStartedUTC, 0, 0, 0, 0
+	settled.EgressEventSHA256 = settled.EventDigest()
+	must(t, Decode(canonical(t, settled), &ColabEgressRecord{}))
+}
+
+func TestLeafReceiptAndModelConstraints(t *testing.T) {
+	i := vectorIntent(t)
+	a := vectorReceipt(i)
+	must(t, Decode(canonical(t, a), &LeafAuditReceipt{}))
+	for _, change := range []func(*LeafAuditReceipt){
+		func(r *LeafAuditReceipt) { r.SorryBefore = 2 }, func(r *LeafAuditReceipt) { r.AssembledPassed = false },
+		func(r *LeafAuditReceipt) { r.IsolatedPassed = false }, func(r *LeafAuditReceipt) { r.Axioms = []string{"sorryAx"} },
+		func(r *LeafAuditReceipt) { r.Axioms = []string{"propext", "Classical.choice"} }, func(r *LeafAuditReceipt) { r.Axioms = []string{"propext", "propext"} },
+		func(r *LeafAuditReceipt) { r.AssembledFile = "../Challenge.lean" },
+	} {
+		bad := a
+		change(&bad)
+		if bad.Validate() == nil {
+			t.Fatal("invalid leaf receipt", bad)
+		}
+	}
+	m := vectorAttribution(vectorSettlement(i), 1, a.Binding(vectorComplete(i, canonicalDigest(a)).EventDigest()))
+	must(t, m.Validate())
+	for _, change := range []func(*OpenProverAttribution){
+		func(m *OpenProverAttribution) { m.ModelID += "-other" }, func(m *OpenProverAttribution) { m.ModelRevisionSHA = strings.Repeat("1", 40) },
+		func(m *OpenProverAttribution) { m.GPU = "H100" }, func(m *OpenProverAttribution) { m.EffectiveDtype = "uninitialized" },
+		func(m *OpenProverAttribution) { m.Calls = 0 }, func(m *OpenProverAttribution) { m.VerifiedLeaves++ },
+		func(m *OpenProverAttribution) { m.CumulativeCUMilli++ }, func(m *OpenProverAttribution) { m.CumulativeCU = -1 },
+	} {
+		bad := m
+		change(&bad)
+		if bad.Validate() == nil {
+			t.Fatal("invalid attribution", bad)
+		}
+	}
+	if validateAttributions([]OpenProverAttribution{m, m}) == nil {
+		t.Fatal("duplicate model tuple")
+	}
+}
+
 func TestBlueprintBindingsAndRevisions(t *testing.T) {
 	ref := StatementRef{"leaf", 1, digest([]byte("True"))}
 	n := BlueprintNode{NodeID: ref.NodeID, NodeRevision: 1, Depth: 1, LeanStatement: "True", FalsifySpec: SubLemmaCheckSpec{SchemaVersion: SubLemmaCheckSchema, StatementRef: ref, LeanStatement: "True", Kind: "auto"}}
@@ -133,6 +305,41 @@ func TestBlueprintBindingsAndRevisions(t *testing.T) {
 	if p.Validate() == nil {
 		t.Fatal("duplicate query")
 	}
+}
+
+func TestCriticFindingAndSignedAuthority(t *testing.T) {
+	auth := testAuthority(t)
+	finding := CriticFinding{Category: "condition_defect", Severity: "major", NodeID: "leaf", Detail: "A strict lower bound is missing."}
+	r := CriticReviewRecord{SchemaVersion: CriticReviewSchema, RunID: "run", WaveEpoch: 1, LineageID: "l01", BranchID: "b01", Revision: 0, BlueprintSHA256: digest(nil),
+		CriticFamily: "openai", CriticModel: "served", ControllerTabID: "ar-proof-critic", Verdict: "CONDITION_DEFECT", Findings: []CriticFinding{finding}, TimestampUTC: testTime}
+	sign := func(r CriticReviewRecord) CriticReviewRecord {
+		sig, err := novelty.SignV3(auth.TrustDir, auth.Policy, novelty.V4CriticReview, r)
+		must(t, err)
+		r.Signature = sig
+		return r
+	}
+	must(t, sign(r).Verify(auth.Policy, []string{"openai"}))
+	if sign(r).Verify(auth.Policy, []string{"google"}) == nil {
+		t.Fatal("unenrolled critic")
+	}
+	for _, change := range []func(*CriticReviewRecord){
+		func(r *CriticReviewRecord) { r.CriticModel = "missing" }, func(r *CriticReviewRecord) { r.CriticFamily = "google" },
+		func(r *CriticReviewRecord) { r.Revision = 2 }, func(r *CriticReviewRecord) { r.LineageID = "l00" },
+		func(r *CriticReviewRecord) { r.BranchID = "fast_pass" }, func(r *CriticReviewRecord) { r.Verdict = "unknown" },
+		func(r *CriticReviewRecord) { r.Verdict = "INCONCLUSIVE_FALLBACK" }, func(r *CriticReviewRecord) { r.Findings = nil },
+		func(r *CriticReviewRecord) { r.Verdict = "REVISE_SKETCH"; r.Findings = nil },
+		func(r *CriticReviewRecord) { r.Findings[0].Category = "unknown" }, func(r *CriticReviewRecord) { r.Findings[0].Severity = "unknown" },
+		func(r *CriticReviewRecord) { r.Findings[0].Detail = strings.Repeat("x", 2049) },
+	} {
+		bad := r
+		bad.Findings = slices.Clone(r.Findings)
+		change(&bad)
+		if sign(bad).Verify(auth.Policy, []string{"google", "openai"}) == nil {
+			t.Fatal("unauthorized signed review", bad)
+		}
+	}
+	r.Verdict, r.Findings = "INCONCLUSIVE_FALLBACK", []CriticFinding{}
+	must(t, sign(r).Verify(auth.Policy, []string{"openai"}))
 }
 
 func TestCitationAndSimplifyEvidence(t *testing.T) {

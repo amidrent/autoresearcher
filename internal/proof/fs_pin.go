@@ -287,13 +287,24 @@ func (d *PinnedDir) readOpen(f *os.File, name string, limit int64) ([]byte, erro
 
 // WriteAtomic publishes a durable, private file by same-directory rename.
 func (d *PinnedDir) WriteAtomic(rel string, data []byte) error {
-	// Permanent locks and append-only logs must not be replaceable through
-	// this convenience API, even when called on the run's parent directory.
-	base := filepath.Base(rel)
-	if oneOf(base, ledgerName, obstructionsName, falsifyName, warningsName) || strings.HasSuffix(base, ".lock") {
+	if reservedPublication(rel) {
 		return ErrUnsafePath
 	}
 	return d.publish(rel, data, 0600, false)
+}
+
+// WriteImmutable durably publishes once; a competing publisher gets fs.ErrExist.
+func (d *PinnedDir) WriteImmutable(rel string, data []byte) error {
+	if reservedPublication(rel) {
+		return ErrUnsafePath
+	}
+	return d.publish(rel, data, 0600, true)
+}
+
+// Permanent locks and append-only logs are reserved even from a parent pin.
+func reservedPublication(rel string) bool {
+	base := filepath.Base(rel)
+	return oneOf(base, ledgerName, obstructionsName, falsifyName, warningsName, "colab_egress.jsonl") || strings.HasSuffix(base, ".lock")
 }
 
 func (d *PinnedDir) publish(rel string, data []byte, mode os.FileMode, immutable bool) error {

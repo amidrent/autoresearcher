@@ -105,7 +105,7 @@ func (s *Scorecard) decide(p Problem) {
 	if s.CriteriaValid {
 		s.Sum = impact + readiness + fit + safety
 	}
-	s.HardFail = !s.NoveltyClearance || !s.SpecIntegrity || !s.FalsifySignal || !s.CriteriaValid
+	s.HardFail = !s.NoveltyClearance || !s.SpecIntegrity || !s.FalsifySignal || !s.CriteriaValid || p.WorkerTemplate() == ""
 	switch {
 	case s.HardFail:
 		s.Verdict = Reject

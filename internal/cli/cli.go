@@ -26,6 +26,7 @@ var AllowedEnvKeys = []string{
 	"LC_ALL",
 	"ELAN_HOME",
 	"LEAN_NUM_THREADS",
+	"AR_PRIVATE_HYGIENE_HASHES",
 }
 
 // ScrubEnv strips all environment variables outside AllowedEnvKeys.

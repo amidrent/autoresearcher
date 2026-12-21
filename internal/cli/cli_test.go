@@ -85,6 +85,7 @@ func TestScrubEnvAllowlistRemovesARV6Python(t *testing.T) {
 	_ = os.Setenv("AR_V6_PYTHON", "/tmp/evil-python")
 	_ = os.Setenv("OPENAI_API_KEY", "sk-secret")
 	_ = os.Setenv("GITHUB_TOKEN", "ghp-secret")
+	_ = os.Setenv("AR_PRIVATE_HYGIENE_HASHES", "operator-denylist")
 	_ = os.Setenv("LEAN_NUM_THREADS", "2")
 	_ = os.Setenv("LANG", "C.UTF-8")
 
@@ -95,6 +96,9 @@ func TestScrubEnvAllowlistRemovesARV6Python(t *testing.T) {
 		if v, ok := os.LookupEnv(forbidden); ok {
 			t.Fatalf("ScrubEnv failed to remove %s=%q", forbidden, v)
 		}
+	}
+	if os.Getenv("AR_PRIVATE_HYGIENE_HASHES") != "operator-denylist" {
+		t.Fatal("ScrubEnv dropped the operator's privacy denylist")
 	}
 	if got := os.Getenv("LEAN_NUM_THREADS"); got != "2" {
 		t.Fatalf("ScrubEnv dropped allowed LEAN_NUM_THREADS: got %q", got)

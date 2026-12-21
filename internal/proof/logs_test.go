@@ -58,6 +58,8 @@ func TestConcurrentLedgerAndTampering(t *testing.T) {
 	if _, err = AppendRunLedger(root, auth, first); err == nil {
 		t.Fatal("replayed signed event")
 	}
+	_, err = AppendRunLedger(root, auth, RunLedgerEntry{RunID: "run", Event: "epoch_reserved", Epoch: 1, Role: "fast_pass"})
+	must(t, err)
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Go(func() {
@@ -70,7 +72,7 @@ func TestConcurrentLedgerAndTampering(t *testing.T) {
 	wg.Wait()
 	entries, err := VerifyRunLedger(root, auth.Policy, "run")
 	must(t, err)
-	if len(entries) != 9 || entries[1].PrevEntrySHA256 != first.Digest() {
+	if len(entries) != 10 || entries[1].PrevEntrySHA256 != first.Digest() {
 		t.Fatal("lost chain")
 	}
 	if _, err := VerifyRunLedger(root, auth.Policy, "other"); err == nil {
@@ -83,9 +85,9 @@ func TestConcurrentLedgerAndTampering(t *testing.T) {
 	if p.checkHead(entries) == nil {
 		t.Fatal("unsealed worker launch accepted")
 	}
-	p.LedgerHeadSeq, p.LedgerHeadSHA256 = 9, entries[8].Digest()
+	p.LedgerHeadSeq, p.LedgerHeadSHA256 = 10, entries[9].Digest()
 	must(t, p.checkHead(entries))
-	if p.checkHead(entries[:8]) == nil {
+	if p.checkHead(entries[:9]) == nil {
 		t.Fatal("truncated tip")
 	}
 	p.ContributingFamilies = []string{"google"}
@@ -137,10 +139,111 @@ func TestLedgerRejectsInvalidSignedPredecessorAndEvents(t *testing.T) {
 	}
 }
 
+func TestPortfolioEventsNeedSignedPortfolioReservation(t *testing.T) {
+	for _, mode := range []string{"fast_pass", "", "blueprint_portfolio"} {
+		for _, event := range []string{"critic", "critic_reviewed", "open_prover_attempt", "colab_session_settled"} {
+			t.Run(mode+"/"+event, func(t *testing.T) {
+				f := &portfolioFixture{root: t.TempDir(), auth: testAuthority(t)}
+				f.event(t, RunLedgerEntry{Event: "contributor_enrolled", Family: "openai"})
+				f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 1, Role: mode})
+				launch := RunLedgerEntry{Event: "worker_launched", ControllerTabID: "ar-proof-critic", Epoch: 1, Role: "critic", Family: "openai"}
+				switch event {
+				case "critic":
+					f.event(t, launch)
+				case "critic_reviewed":
+					f.event(t, launch)
+					launch.Event = "worker_retired"
+					f.event(t, launch)
+					launch.Event, launch.ArtifactSHA256 = event, digest(nil)
+					launch.Role = CriticReviewRecord{BranchID: "b01", LineageID: "l01", Verdict: "PASS", BlueprintSHA256: digest(nil)}.LedgerRole()
+					f.event(t, launch)
+				default:
+					f.event(t, RunLedgerEntry{Event: event, Epoch: 1, Role: "leaf-prover", ControllerTabID: "ar-leaf-run00001-call0001", ArtifactSHA256: digest(nil)})
+				}
+				// Deliberately unusable physical artifacts must not prevent recovery.
+				for _, name := range []string{criticDir, leafAuditDir, egressName} {
+					writeTest(t, filepath.Join(f.root, proofDir, name), []byte("partial"))
+				}
+				_, err := VerifyRunLedger(f.root, f.auth.Policy, "run")
+				if (err == nil) != (mode == "blueprint_portfolio") {
+					t.Fatal(event, mode, err)
+				}
+			})
+		}
+	}
+}
+
+func TestLedgerArtifactStateMachine(t *testing.T) {
+	initial := []RunLedgerEntry{{Event: "contributor_enrolled", Family: "openai"}, {Event: "epoch_reserved", Epoch: 1, Role: "blueprint_portfolio"}}
+	launch := RunLedgerEntry{Event: "worker_launched", Epoch: 1, Role: "critic", Family: "openai", ControllerTabID: "ar-proof-1"}
+	retire := launch
+	retire.Event = "worker_retired"
+	review := retire
+	review.Event = "critic_reviewed"
+	review.ArtifactSHA256 = digest(nil)
+	review.Role = CriticReviewRecord{LineageID: "l01", BranchID: "b01", Revision: 0, BlueprintSHA256: digest(nil), Verdict: "PASS"}.LedgerRole()
+	settle := RunLedgerEntry{Event: "colab_session_settled", Epoch: 1, ControllerTabID: "ar-leaf-run00001-call0001", ArtifactSHA256: digest([]byte("settle")), Role: "leaf-prover"}
+	_, err := ReplayRunLedger(append(initial, launch, retire, review, settle))
+	must(t, err)
+	second := settle
+	second.ArtifactSHA256 = digest([]byte("another"))
+	other := review
+	other.ControllerTabID = "ar-proof-2"
+	wrongEpoch := review
+	wrongEpoch.Epoch = 2
+	wrongFamily := review
+	wrongFamily.Family = "google"
+	noncanonical := review
+	noncanonical.Role += " "
+	badHash := review
+	badHash.ArtifactSHA256 = ""
+	for _, suffix := range [][]RunLedgerEntry{
+		{launch, review}, {launch, retire, other}, {launch, retire, wrongEpoch}, {launch, retire, wrongFamily}, {launch, retire, noncanonical},
+		{launch, retire, badHash}, {launch, retire, review, review}, {settle, second}, {{Event: "recovery_interrupted"}, settle},
+		{{Event: "simplify_launch"}, launch}, {{Event: "contributor_enrolled", Family: "google"}},
+		{{Event: "epoch_reserved", Role: "blueprint_portfolio", Epoch: 3}}, {{Event: "worker_launched", Role: "critic", Family: "google", Epoch: 1, ControllerTabID: "t"}},
+	} {
+		if _, err := ReplayRunLedger(append(initial, suffix...)); err == nil {
+			t.Fatal("invalid ledger suffix", suffix)
+		}
+	}
+	for _, mutate := range []func(*RunLedgerEntry){func(e *RunLedgerEntry) { e.Role = "formalizer" }, func(e *RunLedgerEntry) { e.Family = "deepseek" }, func(e *RunLedgerEntry) { e.ControllerTabID = "bad" }, func(e *RunLedgerEntry) { e.Event = "simplify_launch" }} {
+		e := settle
+		mutate(&e)
+		if e.validateArtifact() == nil {
+			t.Fatal("invalid artifact event", e)
+		}
+	}
+}
+
+func TestOnlyTwoContributorsAndLivePCCapacity(t *testing.T) {
+	f := &portfolioFixture{root: t.TempDir(), auth: testAuthority(t)}
+	for _, family := range []string{"openai", "google"} {
+		f.event(t, RunLedgerEntry{Event: "contributor_enrolled", Family: family})
+	}
+	f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 1, Role: "blueprint_portfolio"})
+	if _, err := AppendRunLedger(f.root, f.auth, RunLedgerEntry{RunID: "run", Event: "worker_launched", Family: "openai", Epoch: 1, ControllerTabID: "worker", Role: "formalizer"}); err == nil {
+		t.Fatal("one-family PC authorized live worker")
+	}
+	if !validFamilies("deepseek", []string{"deepseek"}) {
+		t.Fatal("sole DeepSeek prover rejected")
+	}
+	for _, families := range [][]string{{"openai", "openai"}, {"openai", "deepseek"}, {"google", "openai", "deepseek"}} {
+		if validFamilies("openai", families) {
+			t.Fatal("invalid contributors", families)
+		}
+	}
+}
+
 func TestLegacyAttestation(t *testing.T) {
 	auth := testAuthority(t)
 	h := digest([]byte("fixture"))
 	a := LegacyRunAttestation{SchemaVersion: LegacyRunAttestationSchema, RunID: "old", ChallengeSHA256: h, AuditReceiptSHA256: h, RunMetaSHA256: h, GuardStateSHA256: h, SourceSolutionSHA256: h, SourceProverFamily: "openai", SourceContributingFamilies: []string{"openai"}, SourceAuthoritative: true, LegacyEngineVersion: "0.3.0"}
+	modern := a
+	modern.SourceProverFamily, modern.SourceContributingFamilies = "deepseek", []string{"deepseek"}
+	if modern.Validate() == nil {
+		t.Fatal("legacy attestation cannot authorize a new family")
+	}
 	sig, err := novelty.SignV3(auth.TrustDir, auth.Policy, novelty.V4LegacyRunAttestation, a)
 	must(t, err)
 	env := LegacyEnvelope{a, sig}

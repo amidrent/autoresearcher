@@ -63,6 +63,30 @@ func cliSimplifyInput(t *testing.T, authoritative bool) (*runfixture.Run, []stri
 	return r, []string{"--run-dir", r.Dir, "--clearance-policy", r.K.Config.PolicyPath, "--trust-dir", trust}
 }
 
+func TestSimplifyDeepSeekShims(t *testing.T) {
+	trust := t.TempDir()
+	if err := os.Chmod(trust, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(trust, "runners")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"simplify-editor", "simplify-finder"} {
+		if err := os.WriteFile(filepath.Join(dir, "proof-"+role+"-deepseek"), []byte("#!/bin/sh\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		f, err := simplifyShim(trust, role, "deepseek")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+	if _, err := simplifyShim(trust, "critic", "deepseek"); err != proof.ErrInvalid {
+		t.Fatal("critic is not a simplification role", err)
+	}
+}
+
 func TestProofSimplifyCLIRecoveryAndClosedFlags(t *testing.T) {
 	r, flags := cliSimplifyInput(t, true)
 	var out, stderr bytes.Buffer

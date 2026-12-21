@@ -457,26 +457,21 @@ print(out["role"])
 }
 
 func TestV4InstalledRunnerIPC(t *testing.T) {
-	for _, family := range []string{"openai", "google"} {
-		t.Run(family, func(t *testing.T) {
-			home := t.TempDir()
-			t.Setenv("HOME", home)
-			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-			templates := filepath.Join(home, ".config/herdr-core/templates")
-			assertAbsent(t, templates)
-			r := sample(t)
-			if family == "openai" {
-				r.P.ProverFamily, r.P.ProverModel, r.P.ReviewerFamily = family, "gpt-6.3-astra-persistent", "google"
-				r.Rebind(t)
-			}
-			moonshot(t, r)
-			r.P.BudgetCap.MaxWaves = 1
-			admit(t, r)
-			dir := filepath.Join(filepath.Dir(r.K.Config.PolicyPath), "runners")
-			must(t, os.Mkdir(dir, 0700))
-			plan := testPlan("blueprint", testBranch("b01", testNode("base", "True")))
-			data := v3Bytes(t, plan)
-			const body = `#!/usr/bin/python3 -B
+	t.Run("google-openai", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+		templates := filepath.Join(home, ".config/herdr-core/templates")
+		assertAbsent(t, templates)
+		r := sample(t)
+		moonshot(t, r)
+		r.P.BudgetCap.MaxWaves = 1
+		admit(t, r)
+		dir := filepath.Join(filepath.Dir(r.K.Config.PolicyPath), "runners")
+		must(t, os.Mkdir(dir, 0700))
+		plan := testPlan("blueprint", testBranch("b01", testNode("base", "True")))
+		data := v3Bytes(t, plan)
+		const body = `#!/usr/bin/python3 -B
 import base64,json,os,sys
 req=json.load(sys.stdin)
 assert req['schema_version']=='ar.proof_runner_req.v1'
@@ -500,20 +495,48 @@ reply={k:req[k] for k in ('controller_tab_id','role','family','model')}
 reply.update(schema_version='ar.proof_runner_resp.v1',session_id=req['controller_tab_id'],status='ok',structured_json=payload,summary_md='',changed_files=[],elapsed_ms=1)
 print(json.dumps(reply))
 `
-			for _, role := range []string{"strategist", "formalizer"} {
-				script := strings.NewReplacer("ROLE", strconv.Quote(role), "PLAN", strconv.Quote(string(data))).Replace(body)
-				must(t, os.WriteFile(filepath.Join(dir, "proof-"+role+"-"+family), []byte(script), 0700))
+		for role, family := range map[string]string{"strategist": "google", "formalizer": "openai"} {
+			script := strings.NewReplacer("ROLE", strconv.Quote(role), "PLAN", strconv.Quote(string(data))).Replace(body)
+			must(t, os.WriteFile(filepath.Join(dir, "proof-"+role+"-"+family), []byte(script), 0700))
+		}
+		svc := testServices(t, r)
+		svc.actor = nil
+		m, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
+		if !errors.Is(err, ErrGuardStop) || m.Status != barrier {
+			t.Fatal(m, err)
+		}
+		assertEpochs(t, r, 1, 2)
+		runCheck(t, r, 4, 0, "")
+		assertAbsent(t, templates)
+	})
+}
+
+func TestV4CriticAndDeepSeekProofShims(t *testing.T) {
+	trust := t.TempDir()
+	must(t, os.Chmod(trust, 0700))
+	dir := filepath.Join(trust, "runners")
+	must(t, os.Mkdir(dir, 0700))
+	for _, tc := range []struct{ role, family, model string }{
+		{"critic", "deepseek", deepSeekModel}, {"critic", "google", "gemini-4-neon"},
+		{"critic", "openai", "gpt-6.3-astra"}, {"formalizer", "deepseek", deepSeekModel},
+	} {
+		req := runnerRequest{Role: tc.role, Family: tc.family, Model: tc.model, ControllerTabID: "ar-proof-tab", RunID: "run"}
+		resp := runnerResponse{Schema: "ar.proof_runner_resp.v1", Role: req.Role, Family: req.Family, Model: req.Model, SessionID: "tab", Status: "ok", ControllerTabID: req.ControllerTabID, Structured: []byte(`{"verdict":"PASS"}`)}
+		raw, err := novelty.Canonical(resp)
+		must(t, err)
+		path := filepath.Join(dir, "proof-"+tc.role+"-"+tc.family)
+		must(t, os.WriteFile(path, []byte("#!/bin/sh\nprintf '%s' "+shellArg(string(raw))), 0700))
+		got, err := invokeProofShim(t.Context(), trust, req)
+		must(t, err)
+		if !bytes.Equal(got, resp.Structured) {
+			t.Fatal(tc, string(got))
+		}
+		if req.Role == "critic" {
+			req.ToolSocket = "ar-tools.sock"
+			if _, err := invokeProofShim(t.Context(), trust, req); !errors.Is(err, proof.ErrInvalid) {
+				t.Fatal("critic got tools", err)
 			}
-			svc := testServices(t, r)
-			svc.actor = nil
-			m, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
-			if !errors.Is(err, ErrGuardStop) || m.Status != barrier {
-				t.Fatal(m, err)
-			}
-			assertEpochs(t, r, 1, 2)
-			runCheck(t, r, 4, 0, "")
-			assertAbsent(t, templates)
-		})
+		}
 	}
 }
 

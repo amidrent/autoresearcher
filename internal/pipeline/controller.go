@@ -178,7 +178,13 @@ func (r *run) newProofEngine(o ProofOptions, tools engineServices, minute time.D
 	if err != nil {
 		return nil, err
 	}
-	families, err := proofFamilies(r.problem, o.StrategistFamily)
+	authorize := liveProofFamilies
+	if o.Recover || o.WorkerCmd != "" {
+		// Neither teardown nor an explicitly non-authoritative local guard
+		// exercise launches a cloud proof worker.
+		authorize = verifyProofFamilies
+	}
+	families, err := authorize(r.problem, o.StrategistFamily, r.policy)
 	if err != nil {
 		return nil, err
 	}

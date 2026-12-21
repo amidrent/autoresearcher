@@ -32,6 +32,8 @@ type importSource struct {
 	families                                 []string
 	files                                    map[string][]byte
 	trace                                    []byte
+	sourceProvenance                         string
+	openProver                               []proof.OpenProverAttribution
 }
 
 // The legacy solution commitment is SHA-256 of the canonical JSON object
@@ -101,7 +103,8 @@ func readLegacy(pin *proof.PinnedDir, external string) ([]byte, error) {
 func (s *importSource) legacy(root *os.Root, pin *proof.PinnedDir, policy novelty.Policy, challenge, external string) error {
 	// A damaged or stripped v4 run is not a historical run. In particular,
 	// never fall through here on a failed signature or authoritative:false.
-	for _, name := range []string{provenancePath, proofDir + "/run_ledger.jsonl", proofDir + "/simplify_state.json", tracePath} {
+	for _, name := range []string{provenancePath, proofDir + "/run_ledger.jsonl", proofDir + "/simplify_state.json", tracePath,
+		proofDir + "/critic_reviews", proofDir + "/leaf_audits", proofDir + "/colab_egress.jsonl"} {
 		if present(root, name) {
 			return errors.New("v4 evidence cannot be authenticated as legacy")
 		}
@@ -152,6 +155,12 @@ func (s *importSource) signed(root *os.Root, pin *proof.PinnedDir, policy novelt
 		if err != nil || digest(s.trace) != p.CitationsTraceSHA256 {
 			return errors.New("changed source citation trace")
 		}
+	}
+	if p.SchemaVersion == proof.ProofProvenanceSchema {
+		// Replay must be independent of the source directory's lifetime. Pin
+		// the exact authenticated envelope, not a caller-provided summary.
+		s.sourceProvenance = string(raw)
+		s.openProver = p.SourceOpenProverModels()
 	}
 	s.prover, s.families, s.provenanceHash = p.ProverFamily, p.ContributingFamilies, digest(raw)
 	return nil
@@ -321,10 +330,15 @@ func (r *run) verifyImport(ctx context.Context, lean string, source importSource
 }
 
 func generationFor(meta RunMeta, guard GuardState, graph proof.ProofGraph, files map[string][]byte, audit []byte, runID, challenge string) (proof.Generation, error) {
+	return generationForWithOpenProver(meta, guard, graph, files, audit, runID, challenge, nil, nil)
+}
+
+func generationForWithOpenProver(meta RunMeta, guard GuardState, graph proof.ProofGraph, files map[string][]byte, audit []byte, runID, challenge string, openProver, inheritedOpenProver []proof.OpenProverAttribution) (proof.Generation, error) {
 	g := proof.Generation{Solution: files, AuditReceipt: audit, Provenance: proof.ProofProvenance{
 		SchemaVersion: proof.ProofProvenanceSchema, EngineVersion: version.BaseVersion(), RunID: runID, ChallengeSHA256: challenge,
 		ProverFamily: meta.ProverFamily, StrategistFamily: meta.StrategistFamily, ContributingFamilies: meta.ContributingFamilies,
 		Stage4Mode: meta.Stage4Mode, Status: meta.Status, Authoritative: true,
+		OpenProverModels: openProver, InheritedOpenProverModels: inheritedOpenProver,
 	}}
 	for dst, v := range map[*[]byte]any{
 		&g.RunMeta: meta, &g.GuardState: guard, &g.ProofGraph: graph,
@@ -343,18 +357,13 @@ func generationFor(meta RunMeta, guard GuardState, graph proof.ProofGraph, files
 // An import has no worker role or tab. The existing closed ledger DTO stores
 // its event-specific commitment as canonical JSON in the otherwise unused role
 // slot, so V4RunLedger authenticates these bytes without a mutable sidecar.
-type importBinding struct {
-	SourceRunID            string `json:"source_run_id"`
-	SourceProvenanceSHA256 string `json:"source_provenance_sha256"`
-	SourceAuditSHA256      string `json:"source_audit_sha256"`
-	BaselineAuditSHA256    string `json:"baseline_audit_sha256"`
-}
+type importBinding = proof.ImportBinding
 
 func (r *run) publishImport(lock *proof.RunMutation, stage *proof.PinnedDir, trust string, s importSource, rec verifier.Receipt) (RunMeta, error) {
 	var zero RunMeta
 	meta := RunMeta{Status: proved, Stage4Mode: "imported_verified", ProverFamily: r.problem.ProverFamily, ContributingFamilies: slices.Clone(s.families), SimplifyOutcome: "pending"}
 	slices.Sort(meta.ContributingFamilies)
-	if err := meta.checkFamilies(r.problem); err != nil {
+	if err := meta.checkFamilies(r.problem, r.policy); err != nil {
 		return zero, err
 	}
 	graph, err := importGraph(s.files, rec.ResolvedProofDecl)
@@ -365,11 +374,14 @@ func (r *run) publishImport(lock *proof.RunMutation, stage *proof.PinnedDir, tru
 	if err != nil {
 		return zero, err
 	}
-	g, err := generationFor(meta, GuardState{Status: proved}, graph, s.files, audit, r.problem.RunID, r.problem.ChallengeSHA256)
+	g, err := generationForWithOpenProver(meta, GuardState{Status: proved}, graph, s.files, audit, r.problem.RunID, r.problem.ChallengeSHA256, nil, s.openProver)
 	if err != nil {
 		return zero, err
 	}
-	binding, err := novelty.Canonical(importBinding{s.runID, s.provenanceHash, s.auditHash, digest(audit)})
+	binding, err := novelty.Canonical(importBinding{
+		SourceRunID: s.runID, SourceProvenanceSHA256: s.provenanceHash, SourceAuditSHA256: s.auditHash,
+		BaselineAuditSHA256: digest(audit), SourceProvenanceJSON: s.sourceProvenance,
+	})
 	if err != nil {
 		return zero, err
 	}

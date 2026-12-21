@@ -27,6 +27,7 @@ const (
 	V3OwnerPaperOverride   V3Domain = "autoresearcher/v3/owner-paper-override/v1\x00"
 	V4KernelReplay         V3Domain = "autoresearcher/v4/kernel-replay/v1\x00"
 	V4ProofMeta            V3Domain = "autoresearcher/v4/proof-meta/v1\x00"
+	V4CriticReview         V3Domain = "autoresearcher/v4/critic-review/v1\x00"
 	V4RunLedger            V3Domain = "autoresearcher/v4/run-ledger/v1\x00"
 	V4LegacyRunAttestation V3Domain = "autoresearcher/v4/legacy-run/v1\x00"
 	V4SemanticIndex        V3Domain = "autoresearcher/v4/semantic-index/v1\x00"
@@ -63,10 +64,14 @@ func v3Message(p Policy, domain V3Domain, payload any) (v3Subject, error) {
 		}
 		inline = false
 	case V4ProofMeta:
-		if head.Schema != "ar.proof_provenance.v1" {
+		if head.Schema != "ar.proof_provenance.v1" && head.Schema != "ar.proof_provenance.v2" {
 			return bad, errV3Auth
 		}
 		inline = false
+	case V4CriticReview:
+		if head.Schema != "ar.critic_review.v1" {
+			return bad, errV3Auth
+		}
 	case V4RunLedger:
 		if head.Schema != "ar.run_ledger.v1" && head.Schema != "ar.import_event.v1" {
 			return bad, errV3Auth

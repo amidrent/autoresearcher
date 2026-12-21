@@ -342,8 +342,8 @@ func (c trustConfig) runnerFiles(dir string) []runnerFileSpec {
 			files = append(files, runnerFileSpec{name, []byte(body), 0700})
 		}
 		shim("redteam-"+route.family, runnerFile)
-		if route.family == "openai" || route.family == "google" {
-			for _, role := range []string{"strategist", "formalizer", "simplify-finder", "simplify-editor"} {
+		if route.family == "openai" || route.family == "google" || route.family == "deepseek" {
+			for _, role := range []string{"strategist", "formalizer", "critic", "simplify-finder", "simplify-editor"} {
 				shim("proof-"+role+"-"+route.family, proofRunnerFile, "--role", role)
 			}
 		}

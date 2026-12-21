@@ -28,7 +28,7 @@ func familyFixture(t *testing.T, mode, prover, strategist string) *runfixture.Ru
 	}
 	r.Rebind(t)
 	if mode == admission.Moonshot {
-		moonshot(t, r)
+		admitMoonshot(t, r)
 	} else {
 		admit(t, r)
 	}
@@ -50,18 +50,19 @@ func assertPCBlocked(t *testing.T, f *runfixture.Run) {
 	}
 }
 
-func TestV4ModeProverStrategistMatrix(t *testing.T) {
+func TestV4ArchiveModeProverStrategistMatrix(t *testing.T) {
+	policy := testkeys.New(t).P
 	for _, mode := range []string{admission.Standard, admission.Moonshot} {
 		for _, prover := range []string{"openai", "google"} {
 			for _, strategist := range []string{"", "openai", "google", "anthropic", "carbon", "other"} {
 				t.Run(mode+"/"+prover+"/"+strategist, func(t *testing.T) {
 					t.Parallel()
 					p := admission.Problem{Mode: mode, ProverFamily: prover}
-					families, err := proofFamilies(p, strategist)
+					families, err := verifyProofFamilies(p, strategist, policy)
 					cross := mode == admission.Moonshot && prover == "openai" && strategist == "google"
 					if !cross && strategist != "" && strategist != prover {
 						m := RunMeta{Stage4Mode: "blueprint_portfolio", ProverFamily: prover, StrategistFamily: strategist, ContributingFamilies: []string{prover, strategist}}
-						if err == nil || m.checkFamilies(p) == nil {
+						if err == nil || m.checkFamilies(p, policy) == nil {
 							t.Fatal("unauthorized family pair")
 						}
 						return
@@ -84,8 +85,113 @@ func TestV4ModeProverStrategistMatrix(t *testing.T) {
 	p := admission.Problem{Mode: admission.Moonshot, ProverFamily: "openai"}
 	for _, families := range [][]string{nil, {}, {"openai"}, {"google"}, {"openai", "openai"}, {"google", "openai", "anthropic"}} {
 		m := RunMeta{ProverFamily: "openai", StrategistFamily: "google", Stage4Mode: "blueprint_portfolio", ContributingFamilies: families}
-		if m.checkFamilies(p) == nil {
+		if m.checkFamilies(p, policy) == nil {
 			t.Fatal("accepted inconsistent contributors", families)
+		}
+	}
+}
+
+func TestLiveProofMatrixAndArchivalSeparation(t *testing.T) {
+	r := sample(t)
+	old := r.K.P
+	upgradeFixtureV3(t, r)
+	policy := r.K.P
+	for _, tc := range []struct {
+		mode, prover, strategist string
+		want                     []string
+	}{
+		{admission.Standard, "openai", "", []string{"openai"}},
+		{admission.Standard, "google", "google", []string{"google"}},
+		{admission.Standard, "deepseek", "", []string{"deepseek"}},
+		{admission.Standard, "deepseek", "deepseek", []string{"deepseek"}},
+		{admission.Standard, "deepseek", "google", nil},
+		{admission.Standard, "openai", "deepseek", nil},
+		{admission.Standard, "anthropic", "", nil},
+		{admission.Moonshot, "openai", "google", []string{"google", "openai"}},
+		{admission.Moonshot, "google", "openai", nil},
+		{admission.Moonshot, "openai", "", nil},
+		{admission.Moonshot, "openai", "openai", nil},
+		{admission.Moonshot, "google", "", nil},
+		{admission.Moonshot, "deepseek", "", nil},
+	} {
+		p := admission.Problem{Mode: tc.mode, ProverFamily: tc.prover}
+		got, err := liveProofFamilies(p, tc.strategist, policy)
+		if (err == nil) != (tc.want != nil) || !slices.Equal(got, tc.want) {
+			t.Fatal(tc, got, err)
+		}
+		if err == nil && len(proof.AvailablePCFamilies(policy, got)) != 4-len(got) {
+			t.Fatal("lost independent PC", got)
+		}
+	}
+	p := admission.Problem{Mode: admission.Moonshot, ProverFamily: "openai"}
+	if _, err := liveProofFamilies(p, "google", old); err == nil {
+		t.Fatal("old policy has only one clean PC family")
+	}
+	for _, strategist := range []string{"", "google"} {
+		if _, err := verifyProofFamilies(p, strategist, old); err != nil {
+			t.Fatal("lost archival route", err)
+		}
+	}
+	p.Mode = admission.Standard
+	delete(policy.RedTeamPubs, "deepseek")
+	delete(policy.RedTeamPubs, "anthropic")
+	if _, err := liveProofFamilies(p, "", policy); err == nil {
+		t.Fatal("STANDARD with no independent PC")
+	}
+}
+
+func TestLiveStandardFourFamilyFastPass(t *testing.T) {
+	for family, model := range map[string]string{"openai": "gpt-6.3-astra", "google": "gemini-4-neon", "deepseek": deepSeekModel} {
+		t.Run(family, func(t *testing.T) {
+			r := sample(t)
+			upgradeFixtureV3(t, r)
+			r.P.ProverFamily, r.P.ProverModel = family, model
+			if family == "openai" {
+				r.P.ReviewerFamily = "google"
+			}
+			r.Rebind(t)
+			if family != "openai" {
+				r.B.Vote.ServedModel = v3OpenAI
+				r.K.Sign(&r.B)
+				testkeys.Write(t, r.K.Config.ClearancePath, r.B)
+			}
+			admit(t, r)
+			svc := testServices(t, r)
+			svc.actor = func(_ context.Context, req runnerRequest) ([]byte, error) {
+				if req.Role != "formalizer" || req.Family != family || req.Model != model {
+					return nil, errors.New("wrong proof route")
+				}
+				return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(solution), 0600)
+			}
+			m, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
+			must(t, err)
+			if m.Status != proved || !slices.Equal(m.ContributingFamilies, []string{family}) || m.Stage4Mode != fastPass {
+				t.Fatal(m)
+			}
+			p, err := proof.VerifyProvenance(r.Dir, r.K.P)
+			must(t, err)
+			if p.SchemaVersion != proof.ProofProvenanceSchema || len(proof.AvailablePCFamilies(r.K.P, m.ContributingFamilies)) != 3 {
+				t.Fatal(p)
+			}
+			assertAbsent(t, r.Path(proofDir+"/critic_reviews"), r.Path(proofDir+"/colab_egress.jsonl"), r.Path(proofDir+"/leaf_audits"))
+			runCheck(t, r, 5, 0, "")
+		})
+	}
+}
+
+func TestReplayLedgerRejectsFastPassPortfolioEvents(t *testing.T) {
+	prefix := []proof.RunLedgerEntry{{Event: "contributor_enrolled", Family: "openai"}, {Event: "epoch_reserved", Epoch: 1, Role: fastPass}}
+	for _, event := range []string{"worker_launched", "critic_reviewed", "open_prover_attempt", "colab_session_settled"} {
+		e := proof.RunLedgerEntry{Event: event, Epoch: 1, ControllerTabID: "ar-leaf-run00001-call0001", Role: "leaf-prover", ArtifactSHA256: digest(nil)}
+		if event == "worker_launched" {
+			e.Family, e.Role, e.ArtifactSHA256 = "openai", "critic", ""
+		}
+		if event == "critic_reviewed" {
+			e.Family = "openai"
+			e.Role = proof.CriticReviewRecord{LineageID: "l01", BranchID: "b01", BlueprintSHA256: digest(nil), Verdict: "PASS"}.LedgerRole()
+		}
+		if _, err := replayLedger(append(prefix, e)); err == nil {
+			t.Fatal("fast pass event", event)
 		}
 	}
 }

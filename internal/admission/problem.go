@@ -41,10 +41,49 @@ type Problem struct {
 	PublicSearchTerms   []string           `json:"public_search_terms"`
 	ExplicitGitHubRepos []string           `json:"explicit_github_repos"`
 	PublicBenchmark     bool               `json:"public_benchmark"`
+	AllowColabProver    *bool              `json:"allow_colab_prover,omitzero"`
+	PrivateSource       *bool              `json:"private_source,omitzero"`
 	Comparators         []Comparator       `json:"comparators"`
 	TargetVenue         string             `json:"target_venue"`
 	BudgetCap           BudgetCap          `json:"budget_cap"`
 	StructuredCriteria  StructuredCriteria `json:"structured_criteria"`
+}
+
+var (
+	ErrColabExplicitlyDenied           = errors.New("intake explicitly denies Colab")
+	ErrColabPrivateRequiresIntakeOptIn = errors.New("private Colab use requires explicit intake opt-in")
+	errConflictingSource               = errors.New("private source cannot be a public benchmark")
+)
+
+type ColabAuthDecision struct {
+	Allowed bool
+	Source  string
+}
+
+func (p Problem) IsPrivateSource() bool { return p.PrivateSource != nil && *p.PrivateSource }
+
+// ResolveColabAuth keeps an omitted decision distinct from an explicit veto.
+func ResolveColabAuth(p Problem, cliAllow bool) (ColabAuthDecision, error) {
+	switch {
+	case p.IsPrivateSource() && p.PublicBenchmark:
+		return ColabAuthDecision{}, errConflictingSource
+	case p.AllowColabProver != nil && *p.AllowColabProver:
+		return ColabAuthDecision{true, "intake_opt_in"}, nil
+	case p.AllowColabProver != nil:
+		if cliAllow {
+			return ColabAuthDecision{}, ErrColabExplicitlyDenied
+		}
+		return ColabAuthDecision{false, "intake_denied"}, nil
+	case p.IsPrivateSource():
+		if cliAllow {
+			return ColabAuthDecision{}, ErrColabPrivateRequiresIntakeOptIn
+		}
+		return ColabAuthDecision{false, "private_default_denied"}, nil
+	case cliAllow:
+		return ColabAuthDecision{true, "cli_flag"}, nil
+	default:
+		return ColabAuthDecision{false, "default_denied"}, nil
+	}
 }
 
 type Comparator struct {
@@ -80,6 +119,10 @@ func (p Problem) WorkerTemplate() string {
 		return "pi-astra-persist"
 	case "google":
 		return "pi-neon-persist"
+	case "deepseek":
+		if p.Mode == Standard {
+			return "pi-deepseek-persist"
+		}
 	}
 	return ""
 }
@@ -123,18 +166,26 @@ func loadProblem(root *os.Root) (Problem, error) {
 	if err := decode(root, ProblemPath, maxInput, &p); err != nil {
 		return Problem{}, err
 	}
-	if p.SchemaVersion != ProblemSchema || p.ChallengeFile != ChallengePath || p.Mode != Standard && p.Mode != Moonshot {
-		return Problem{}, errors.New("invalid problem schema, challenge path or mode")
-	}
-	for _, s := range []string{p.RunID, p.Title, p.Statement, p.TargetVenue} {
-		if strings.TrimSpace(s) == "" {
-			return Problem{}, errors.New("missing problem metadata")
-		}
-	}
-	if _, err := p.ToCandidateManifest(); err != nil {
+	if err := p.Validate(); err != nil {
 		return Problem{}, err
 	}
 	return p, nil
+}
+
+func (p Problem) Validate() error {
+	if p.SchemaVersion != ProblemSchema || p.ChallengeFile != ChallengePath || p.Mode != Standard && p.Mode != Moonshot {
+		return errors.New("invalid problem schema, challenge path or mode")
+	}
+	if p.IsPrivateSource() && p.PublicBenchmark {
+		return errConflictingSource
+	}
+	for _, s := range []string{p.RunID, p.Title, p.Statement, p.TargetVenue} {
+		if strings.TrimSpace(s) == "" {
+			return errors.New("missing problem metadata")
+		}
+	}
+	_, err := p.ToCandidateManifest()
+	return err
 }
 
 // LoadProblem decodes the closed intake schema; it does not authorize work.

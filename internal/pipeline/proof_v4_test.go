@@ -1552,7 +1552,9 @@ func TestV4CriticalPruneReleasesReplacementBeforeLaunch(t *testing.T) {
 	assertAbsent(t, r.Path(branchDir("b01")))
 	assertEpochs(t, r, 1, 3)
 	runCheck(t, r, 5, 0, "")
-	assertPCBlocked(t, r)
+	if clean := proof.AvailablePCFamilies(r.K.P, m.ContributingFamilies); !slices.Equal(clean, []string{"anthropic", "deepseek"}) {
+		t.Fatal("live MOONSHOT consumed PC independence", clean)
+	}
 }
 
 func TestV4WallDuringRepairRetainsScannedProgress(t *testing.T) {
@@ -1621,6 +1623,110 @@ func TestV4ModeAndFreshnessPreflight(t *testing.T) {
 		t.Fatal("stale falsification authorized launch")
 	}
 	assertAbsent(t, r.Path(proofDir))
+}
+
+func reservedPortfolio(t *testing.T, r *runfixture.Run) *proofEngine {
+	t.Helper()
+	root, err := openDir(r.Dir)
+	must(t, err)
+	t.Cleanup(func() { must(t, root.Close()) })
+	run := &run{root: root, policyPath: r.K.Config.PolicyPath}
+	must(t, run.liveAdmission(t.Context()))
+	run.lease, err = proof.AcquireRunMutationExclusive(r.Dir)
+	must(t, err)
+	t.Cleanup(func() { must(t, run.lease.Close()) })
+	e, err := run.newProofEngine(proofOptions(r, ""), testServices(t, r), time.Minute)
+	must(t, err)
+	e.pin, err = proof.PinDir(r.Dir)
+	must(t, err)
+	t.Cleanup(func() { must(t, e.pin.Close()) })
+	e.leaseInfo, err = inspect(root, proofDir+"/.run_mutation.lock")
+	must(t, err)
+	must(t, e.bootstrap())
+	must(t, e.reserveEpoch())
+	return e
+}
+
+func TestCriticRunnerOutcomeRequiresRetirement(t *testing.T) {
+	r := sample(t)
+	moonshot(t, r)
+	e := reservedPortfolio(t, r)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	request := runnerRequest{Family: "openai", Role: "critic"}
+	e.tools.actor = func(_ context.Context, req runnerRequest) ([]byte, error) {
+		if req.Model != "gpt-6.3-astra" || req.ToolSocket != "" || req.RWDir != "" {
+			t.Fatal(req)
+		}
+		return nil, context.DeadlineExceeded
+	}
+	out, err := e.callRunnerWithOutcome(ctx, request)
+	if !errors.Is(err, context.DeadlineExceeded) || !out.Launched || !out.Retired || out.TabID == "" {
+		t.Fatal("retired timeout", out, err)
+	}
+	entries := engineLedger(t, r)
+	if last := entries[len(entries)-1]; last.Event != "worker_retired" || last.ControllerTabID != out.TabID {
+		t.Fatal("lost runner identity", last)
+	}
+	request.ToolSocket = "ar-tools.sock"
+	out, err = e.callRunnerWithOutcome(ctx, request)
+	if err == nil || out.Launched || out.Retired {
+		t.Fatal("critic was granted tools", out)
+	}
+	request.ToolSocket = ""
+	e.tools.actor = nil
+	e.tools.retire = func(string) error { return errors.New("unconfirmed") }
+	out, err = e.callRunnerWithOutcome(ctx, request)
+	if err == nil || !out.Launched || out.Retired || out.TabID == "" {
+		t.Fatal("unconfirmed retirement hidden", out, err)
+	}
+	state, err := replayLedger(engineLedger(t, r))
+	must(t, err)
+	if state.pending[out.TabID].Role != "critic" {
+		t.Fatal("lost pending critic")
+	}
+}
+
+func TestPipelineCheckColabAuthorization(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name           string
+		private, allow *bool
+		source         string
+		want           int
+	}{
+		{"explicit-deny", nil, &no, "cli_flag", 4}, {"private-cli", &yes, nil, "cli_flag", 4},
+		{"private-opt-in", &yes, &yes, "intake_opt_in", 0}, {"false-source", nil, nil, "intake_opt_in", 4},
+		{"opt-in-mislabeled", nil, &yes, "cli_flag", 4}, {"ordinary-cli", nil, nil, "cli_flag", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := sample(t)
+			r.P.PrivateSource, r.P.AllowColabProver = tc.private, tc.allow
+			moonshot(t, r)
+			t.Run("seal", func(t *testing.T) {
+				e := reservedPortfolio(t, r)
+				rec := proof.ColabEgressRecord{SchemaVersion: proof.ColabEgressSchema, Phase: "session_settled", RunID: r.P.RunID, Epoch: 1, SessionName: "ar-leaf-run00001-call0001",
+					AllowColabProver: true, AuthorizationSource: tc.source, ModelRepo: "Goedel-LM/Goedel-Prover-V2-8B", ModelRevisionSHA: "dfd02e6271a58375dfbf3ece0175277cf6b6a89a",
+					GPU: "L4", EffectiveDtype: "uninitialized", SessionStartedUTC: "2026-12-01T00:00:00Z", SessionStoppedUTC: "2026-12-01T00:00:01Z",
+					ElapsedSec: 1, ConservativeRateMCUPerHr: 3000, SessionCUMilli: 1, TimestampUTC: timestamp()}
+				rec.EgressEventSHA256 = rec.EventDigest()
+				r.Put(t, proofDir+"/colab_egress.jsonl", append(v3Bytes(t, rec), '\n'))
+				must(t, e.appendEvent(proof.RunLedgerEntry{Event: "colab_session_settled", Epoch: 1, ControllerTabID: rec.SessionName, Role: "leaf-prover", ArtifactSHA256: rec.EgressEventSHA256}))
+				must(t, e.appendEvent(proof.RunLedgerEntry{Event: "recovery_interrupted", Epoch: 1}))
+				e.guard.Status, e.graph.Nodes[0].Status = interrupted, interrupted
+				must(t, e.checkpoint(interrupted))
+				m := e.metaFor(interrupted, 0)
+				must(t, e.writeJSON(guardPath, e.guard))
+				must(t, e.writeJSON(metaPath, m))
+				p := e.provenance(m)
+				p.OpenProverModels = []proof.OpenProverAttribution{{ModelID: rec.ModelRepo, ModelRevisionSHA: rec.ModelRevisionSHA, GPU: rec.GPU, EffectiveDtype: rec.EffectiveDtype, CumulativeCUMilli: 1, CumulativeCU: 0.001}}
+				must(t, e.lease.SealStoppedRun(e.auth, p))
+			})
+			_, err := proof.VerifyProvenance(r.Dir, r.K.P)
+			must(t, err)
+			runCheck(t, r, 4, tc.want, "")
+		})
+	}
 }
 
 func signedEvent(t testing.TB, r *runfixture.Run, entry proof.RunLedgerEntry) {
