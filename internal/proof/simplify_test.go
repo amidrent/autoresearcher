@@ -476,8 +476,36 @@ func TestSimplifyGates(t *testing.T) {
 	if triggerTier2(paper.SolutionMetrics{SolutionLOC: 300, CaseSplitCount: 11}) {
 		t.Fatal("spurious Tier 2")
 	}
-	if !secondPass(true, 400, 360, 6*time.Minute) || secondPass(false, 400, 360, 7*time.Minute) || secondPass(true, 400, 361, 7*time.Minute) || secondPass(true, 400, 300, 7*time.Minute) || secondPass(true, 400, 360, 6*time.Minute-time.Nanosecond) {
-		t.Fatal("pass 2 boundary")
+	cases := []struct {
+		name                 string
+		promoted             bool
+		entry, before, after int
+		remaining            time.Duration
+		want                 bool
+	}{
+		{"not promoted", false, 400, 400, 360, verifyReserve, false},
+		{"below reserve", true, 400, 400, 360, verifyReserve - time.Nanosecond, false},
+		{"no reduction", true, 400, 400, 400, verifyReserve, false},
+		{"increase", true, 400, 400, 401, verifyReserve, false},
+		{"legacy ten percent at reserve", true, 400, 400, 360, verifyReserve, true},
+		{"legacy after 300 veto", true, 400, 400, 300, verifyReserve, false},
+		{"post-tier1 500 from pre-tier1 550", true, 500, 500, 485, verifyReserve, false},
+		{"entry 500 to 451 below ten percent", true, 500, 500, 451, verifyReserve, false},
+		{"entry 500 to 450 at ten percent", true, 500, 500, 450, verifyReserve, true},
+		{"entry 501 to 490 above two percent", true, 501, 501, 490, verifyReserve, true},
+		{"entry 501 to 491 below two percent", true, 501, 501, 491, verifyReserve, false},
+		{"entry 600 to 300 at reserve no veto", true, 600, 600, 300, verifyReserve, true},
+		{"entry 600 to 300 below reserve", true, 600, 600, 300, verifyReserve - time.Nanosecond, false},
+		{"entry 600 to 590 below two percent", true, 600, 600, 590, verifyReserve, false},
+		{"entry 1937 to 1922 gain fifteen", true, 1937, 1937, 1922, verifyReserve, true},
+		{"entry 1937 to 1923 gain fourteen", true, 1937, 1937, 1923, verifyReserve, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := secondPass(tc.promoted, tc.entry, tc.before, tc.after, tc.remaining); got != tc.want {
+				t.Fatalf("secondPass(%v, %d, %d, %d, %v) = %v, want %v", tc.promoted, tc.entry, tc.before, tc.after, tc.remaining, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -505,7 +533,7 @@ func TestSimplifyAntiGolf(t *testing.T) {
 		{"packed", strings.Replace(base, "exact support", "skip; exact support", 1), strings.Replace(good, "exact support", "skip; skip; exact support", 1), false},
 		{"more chained lines", strings.Replace(base, "exact support", "skip; skip; exact support", 1), strings.Replace(good, "exact support", "skip; skip\n  skip; exact support", 1), false},
 		{"unmask combinator", strings.Replace(base, "exact support", "skip <;> exact support", 1), strings.Replace(good, "exact support", "skip; exact support", 1), false},
-		{"string separators", base, good + "def text := \"; ; <;>\"\n", true},
+		{"string separators", base, strings.Replace(good, "end Solution", "private def text := \"; ; <;>\"\nend Solution", 1), true},
 		{"combinator", base, strings.Replace(good, "exact support", "skip <;> exact support", 1), false},
 		{"only commented chains", base, good + "-- skip; rfl <;> trivial", true},
 		{"rename public", base, strings.ReplaceAll(good, "support", "newName"), false},
@@ -752,5 +780,154 @@ func TestSimplifyCrashRecoveryNeverRepeats(t *testing.T) {
 				t.Fatal("ledger truncated or recovery repeated")
 			}
 		})
+	}
+}
+
+func TestSimplifyPass1RetainedOnPass2Failures(t *testing.T) {
+	const baseline, pass1, pass2 = 600, 500, 400
+	for _, mode := range []string{"kernel rejection", "anti-golf rejection", "deadline exceeded", "empty findings"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPolish(t, baseline, true)
+			candidate2 := polishSource(pass2)
+			if mode == "anti-golf rejection" {
+				candidate2 = bytes.Replace(candidate2, []byte("theorem support"), []byte("theorem renamedSupport"), 1)
+			}
+			f.editor(t, polishSource(pass1), candidate2)
+			if mode == "empty findings" {
+				runner := f.opts.Runner
+				f.opts.Runner = func(ctx context.Context, turn SimplifyTurn) ([]byte, error) {
+					if turn.Role == "simplify-finder" && turn.Pass == 2 {
+						return canonical(t, SimplifyFindings{SchemaVersion: SimplifyFindingsSchema, Findings: []SimplifyFinding{}}), nil
+					}
+					return runner(ctx, turn)
+				}
+			}
+			verify := f.tools.verify
+			f.tools.verify = func(ctx context.Context, o verifier.Options) (verifier.Receipt, error) {
+				audit, err := verify(ctx, o)
+				if f.verifies != 3 {
+					return audit, err
+				}
+				switch mode {
+				case "kernel rejection":
+					return verifier.Receipt{}, errors.New("kernel rejected helper")
+				case "deadline exceeded":
+					return verifier.Receipt{}, context.DeadlineExceeded
+				}
+				return audit, err
+			}
+			r, err := f.run(t)
+			must(t, err)
+			if r.Outcome != "promoted" || !r.AntiGolfPass || !slices.Equal(r.FindingsApplied, []string{"p1-f1"}) || r.Tier2Passes != 2 || r.Tier2LOCAfter != pass1+6 || r.Tier1LOCBefore != baseline+6 || r.Tier2LOCBefore != baseline+6 {
+				t.Fatal("lost pass 1 retention", r)
+			}
+			wantVerifies := 3
+			if mode == "empty findings" || mode == "anti-golf rejection" {
+				wantVerifies = 2
+			}
+			if f.verifies != wantVerifies {
+				t.Fatal("unexpected verification count", f.verifies, r)
+			}
+			f.assertGeneration(t, polishSource(pass1), r)
+			entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
+			must(t, err)
+			hasRollback := entries[len(entries)-1].Event == "simplify_rollback"
+			if mode == "empty findings" {
+				if hasRollback {
+					t.Fatal("empty findings must not append rollback")
+				}
+			} else if !hasRollback {
+				t.Fatal("missing signed rollback", entries[len(entries)-1])
+			}
+		})
+	}
+}
+
+func TestSimplifyPass2DeclarationOnlyGain(t *testing.T) {
+	f := newPolish(t, 600, true)
+	pass1 := bytes.Replace(polishSource(10), []byte("end Solution"), []byte("private theorem unused : True := trivial\nend Solution"), 1)
+	pass2 := polishSource(11)
+	if len(sourceLines(pass1)) != len(sourceLines(pass2)) {
+		t.Fatal("fixture LOC mismatch")
+	}
+	f.editor(t, pass1, pass2)
+	r, err := f.run(t)
+	must(t, err)
+	beforeMetrics := paper.AnalyzeSolutionBytes([]byte(simplifyChallenge), map[string][]byte{simplifyFile: pass1})
+	afterMetrics := paper.AnalyzeSolutionBytes([]byte(simplifyChallenge), map[string][]byte{simplifyFile: pass2})
+	if beforeMetrics.SolutionLOC != afterMetrics.SolutionLOC || beforeMetrics.SolutionDeclCount <= afterMetrics.SolutionDeclCount {
+		t.Fatal("not a declaration-only fixture", beforeMetrics, afterMetrics)
+	}
+	if r.Outcome != "promoted" || r.Tier2Passes != 2 || r.Tier2LOCAfter != len(sourceLines(pass2)) || r.Tier2LOCAfter != len(sourceLines(pass1)) || r.DeclsAfter != r.DeclsBefore || !slices.Equal(r.FindingsApplied, []string{"p1-f1", "p2-f1"}) {
+		t.Fatal("declaration-only pass 2 gain lost", r)
+	}
+	if f.verifies != 3 {
+		t.Fatal("expected tier1, pass 1 and pass 2 verification", f.verifies)
+	}
+	f.assertGeneration(t, pass2, r)
+}
+
+func TestSimplifyProtectedPublicDecls(t *testing.T) {
+	base := `import Challenge
+namespace Solution
+theorem square : Example.square := fun _ => rfl
+def helper := (1 : Nat)
+structure Pair where
+  x : Nat
+  y : Nat
+protected theorem guard : True := trivial
+end Solution
+`
+	module := func(body string) map[string][]byte { return map[string][]byte{simplifyFile: []byte(body)} }
+	for _, tc := range []struct {
+		name, after string
+		valid       bool
+	}{
+		{"inferred def body mutation", strings.Replace(base, "def helper := (1 : Nat)", "def helper := true", 1), false},
+		{"structure field mutation", strings.Replace(base, "  y : Nat", "  y : Int", 1), false},
+		{"public def deletion", strings.Replace(base, "def helper := (1 : Nat)\n", "", 1), false},
+		{"public helper extraction", strings.Replace(base, "theorem square : Example.square := fun _ => rfl", "def extracted : Nat := helper\ntheorem square : Example.square := fun _ => rfl", 1), false},
+		{"signature mutation", strings.Replace(base, "theorem square : Example.square := fun _ => rfl", "theorem square : ∀ x : Nat, x = x := fun _ => rfl", 1), false},
+		{"protected visibility mutation", strings.Replace(base, "protected theorem guard : True := trivial", "theorem guard : True := trivial", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := antiGolf(module(base), module(tc.after), simplifyTarget, []string{"f"}, nil)
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%v err=%v", tc.valid, err)
+			}
+		})
+	}
+	left, err := protectedPublicDecls(module(base))
+	must(t, err)
+	right, err := protectedPublicDecls(module(strings.Replace(base, "def helper := (1 : Nat)", "def helper  :=  /- keep -/ (1 : Nat)", 1)))
+	must(t, err)
+	if !maps.Equal(left, right) {
+		t.Fatal("comment or whitespace inside public declaration changed its fingerprint")
+	}
+	before := `import Challenge
+namespace Solution
+private lemma via : Example.square := fun _ => rfl
+private lemma aux : Example.square := via
+theorem square : Example.square := aux
+end Solution
+`
+	after := `import Challenge
+namespace Solution
+private lemma aux : Example.square := fun _ => rfl
+theorem square : Example.square := aux
+end Solution
+`
+	if err := antiGolf(module(before), module(after), simplifyTarget, []string{"f"}, nil); err != nil {
+		t.Fatalf("private folding rejected: %v", err)
+	}
+	factored := `import Challenge
+namespace Solution
+private lemma shared : Example.square := fun _ => rfl
+private lemma aux : Example.square := shared
+theorem square : Example.square := aux
+end Solution
+`
+	if err := antiGolf(module(before), module(factored), simplifyTarget, []string{"f"}, nil); err != nil {
+		t.Fatalf("private factoring rejected: %v", err)
 	}
 }

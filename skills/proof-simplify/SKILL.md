@@ -53,11 +53,29 @@ snapshot has drifted, stop. Apply only justified findings in the writable Soluti
 Do not claim a kernel result. The controller freezes your edits and independently runs the comparator and
 leanchecker in the offline sandbox. Failure retains the last verified generation.
 
+## 3. Tier-2 private-only structural folding (unconditional)
+
+For every Tier-2 proof (including entry `SolutionLOC > 300`, `CaseSplitCount >= 12` or
+`RepetitionGroupCount > 0`) both roles must actively look for private-only structural folding, not just
+cosmetic edits:
+
+- Inline trivial single-use `private` helpers at their call sites.
+- Factor repeated algebraic or inequality proof blocks into shared `private lemma`s.
+- Upgrade verbose arithmetic tactic chains to `grind`, `nlinarith`, `positivity` or an existing Mathlib lemma
+  when it preserves the statement and does not increase tactic-chain or combinator counts.
+- Private declarations may be added, inlined, folded, factored or removed freely. All non-private
+  declarations are mechanically protected: the controller fingerprints every non-private declaration and
+  rejects any drift.
+
 ## Unconditional anti-golf rules (both roles, every file)
 
 - Every added or modified line must be **at most 120 characters**, even if the file already has longer lines.
 - Never compress tactics with `<;>` or single-line `;` chains. Neither count may increase.
-- Do not rename, privatize or inline `TargetDecl` or public theorems/lemmas it references. Preserve their uses.
+- Never add, delete, rename, move, privatize or mutate any non-private declaration. This covers EVERY
+  declaration kind (`theorem`, `lemma`, `def`, `abbrev`, `structure`, `class`, `inductive`, `instance`,
+  `opaque`), including inferred-type bodies, signatures and structure/class members. Public theorem/lemma
+  signatures and public declaration bodies must remain unchanged after comment and whitespace normalization.
+  Do not add new public helpers; preserve all public references including `TargetDecl`.
 - A promotion requires at least one applied finding with a real non-comment change. Blank-line, comment-only
   and formatting-only changes do not qualify. Do not shorten names or delete explanations to meet a metric.
 - Improve Solution LOC strictly, or reduce declaration count without increasing LOC. Challenge lines never count.

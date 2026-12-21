@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"autoresearcher/internal/admission"
@@ -397,8 +398,15 @@ func triggerTier2(m paper.SolutionMetrics) bool {
 	return m.SolutionLOC > 300 || m.CaseSplitCount >= 12 || m.RepetitionGroupCount > 0
 }
 
-func secondPass(promoted bool, before, after int, remaining time.Duration) bool {
-	return promoted && (before-after)*10 >= before && after > 300 && remaining >= verifyReserve
+func secondPass(promoted bool, entryLOC, before, after int, remaining time.Duration) bool {
+	if !promoted || remaining < verifyReserve || after >= before {
+		return false
+	}
+	gain := before - after
+	if entryLOC > 500 {
+		return gain*50 >= before || gain >= 15
+	}
+	return after > 300 && gain*10 >= before
 }
 
 func (s *simplifier) polish(ctx context.Context) error {
@@ -527,6 +535,7 @@ func (s *simplifier) tier2(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(parent, Tier2Reserve)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
+	entryLOC := s.receipt.Tier2LOCBefore
 	for pass := 1; pass <= 2; pass++ {
 		if err := ctx.Err(); err != nil {
 			return s.recordResult(false, err, "")
@@ -537,7 +546,7 @@ func (s *simplifier) tier2(parent context.Context) error {
 		if err = s.recordResult(gain, err, "promoted"); err != nil {
 			return err
 		}
-		if !secondPass(gain, before, s.best.metrics.SolutionLOC, time.Until(deadline)) {
+		if !secondPass(gain, entryLOC, before, s.best.metrics.SolutionLOC, time.Until(deadline)) {
 			break
 		}
 	}
@@ -959,6 +968,218 @@ func (s *simplifier) refreshGraph(graph *ProofGraph) error {
 	return graph.Validate()
 }
 
+// protectedPublicDecls records every non-private declaration identity and
+// its public interface. Simplification may fold, inline or factor private
+// helpers, but it must not delete, rename, move, privatize, add or mutate a
+// public declaration.
+type publicDeclRecord struct {
+	Kind                 string
+	Visibility           string
+	InterfaceFingerprint string
+}
+
+func protectedPublicDecls(files map[string][]byte) (map[string]publicDeclRecord, error) {
+	decls, err := paper.SolutionDeclarations(files)
+	if err != nil {
+		return nil, err
+	}
+	protected := make(map[string]publicDeclRecord)
+	for _, d := range decls {
+		if d.Visibility == "private" {
+			continue
+		}
+		key := d.File + "\x00" + d.Name
+		if _, duplicate := protected[key]; duplicate {
+			return nil, fmt.Errorf("%w: duplicate protected declaration %s", ErrInvalid, key)
+		}
+		var fingerprint string
+		if oneOf(d.Kind, "theorem", "lemma") {
+			fingerprint = canonicalSig(d.Signature)
+		} else {
+			raw, ok := files[d.File]
+			if !ok {
+				return nil, fmt.Errorf("%w: missing protected declaration file %s", ErrInvalid, d.File)
+			}
+			fingerprint, err = canonicalFullDecl(raw, d.LineStart, d.LineEnd)
+			if err != nil {
+				return nil, err
+			}
+		}
+		protected[key] = publicDeclRecord{Kind: d.Kind, Visibility: d.Visibility, InterfaceFingerprint: fingerprint}
+	}
+	return protected, nil
+}
+
+func canonicalSig(signature string) string {
+	return normalizeLeanSource(signature)
+}
+
+func canonicalFullDecl(raw []byte, start, end int) (string, error) {
+	if start < 1 || end < start {
+		return "", fmt.Errorf("%w: invalid declaration span %d..%d", ErrInvalid, start, end)
+	}
+	lines := strings.Split(string(raw), "\n")
+	if end > len(lines) {
+		return "", fmt.Errorf("%w: declaration span %d..%d past end of file", ErrInvalid, start, end)
+	}
+	return normalizeLeanSource(strings.Join(lines[start-1:end], "\n")), nil
+}
+
+// normalizeLeanSource drops comments while preserving literal contents and
+// collapses runs of whitespace outside literals. It is used only to compare
+// declaration identity across a simplification pass.
+func normalizeLeanSource(src string) string {
+	var out strings.Builder
+	out.Grow(len(src))
+	pending := false
+	emit := func(part string) {
+		if part == "" {
+			return
+		}
+		if pending && out.Len() > 0 {
+			out.WriteByte(' ')
+		}
+		pending = false
+		out.WriteString(part)
+	}
+	for i := 0; i < len(src); {
+		if i+1 < len(src) && src[i] == '-' && src[i+1] == '-' {
+			i += 2
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			pending = true
+			continue
+		}
+		if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
+			i += 2
+			for depth := 1; i < len(src) && depth > 0; {
+				if i+1 < len(src) && src[i] == '/' && src[i+1] == '-' {
+					depth++
+					i += 2
+				} else if i+1 < len(src) && src[i] == '-' && src[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			pending = true
+			continue
+		}
+		if src[i] == 'r' && (i == 0 || !leanIdentRuneBefore(src, i)) {
+			if end := leanRawStringEnd(src, i); end > i {
+				emit(src[i:end])
+				i = end
+				continue
+			}
+		}
+		if src[i] == '"' {
+			end := leanQuotedEnd(src, i, '"')
+			emit(src[i:end])
+			i = end
+			continue
+		}
+		if src[i] == '\'' && leanCharStart(src, i) {
+			end := leanQuotedEnd(src, i, '\'')
+			emit(src[i:end])
+			i = end
+			continue
+		}
+		if src[i] == '«' {
+			end := i + 1
+			for end < len(src) && src[end] != '\n' {
+				if src[end] == '»' {
+					end++
+					break
+				}
+				end++
+			}
+			emit(src[i:end])
+			i = end
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(src[i:])
+		if size <= 0 {
+			size = 1
+		}
+		if unicode.IsSpace(r) {
+			pending = true
+			i += size
+			continue
+		}
+		emit(src[i : i+size])
+		i += size
+	}
+	return out.String()
+}
+
+func leanIdentRuneBefore(src string, i int) bool {
+	if i <= 0 {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(src[:i])
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '\'' || r == '!' || r == '?' || r == '»'
+}
+
+func leanRawStringEnd(src string, i int) int {
+	j := i + 1
+	hashes := 0
+	for j < len(src) && src[j] == '#' {
+		hashes++
+		j++
+	}
+	if j >= len(src) || src[j] != '"' {
+		return 0
+	}
+	j++
+	for j < len(src) {
+		if src[j] == '"' {
+			k, matched := j+1, 0
+			for k < len(src) && src[k] == '#' && matched < hashes {
+				k++
+				matched++
+			}
+			if matched == hashes {
+				return k
+			}
+		}
+		j++
+	}
+	return len(src)
+}
+
+func leanCharStart(src string, i int) bool {
+	if leanIdentRuneBefore(src, i) || i+1 >= len(src) {
+		return false
+	}
+	if src[i+1] == '\\' {
+		for j := i + 2; j < len(src) && j <= i+12; j++ {
+			if src[j] == '\'' {
+				return true
+			}
+			if src[j] == '\n' {
+				return false
+			}
+		}
+		return false
+	}
+	return i+2 < len(src) && src[i+1] != '\n' && src[i+2] == '\''
+}
+
+func leanQuotedEnd(src string, i int, quote byte) int {
+	for j := i + 1; j < len(src); j++ {
+		if src[j] == '\\' {
+			j++
+			continue
+		}
+		if src[j] == quote {
+			return j + 1
+		}
+	}
+	return len(src)
+}
+
 // Public declarations must remain reachable, not just survive as unused
 // declarations beside an inlined target. Follow private bridges as well.
 func publicSurface(files map[string][]byte, target string) (map[string]string, error) {
@@ -1040,6 +1261,17 @@ func antiGolf(before, after map[string][]byte, target string, ids []string, find
 		if kept[name] != visibility {
 			return fmt.Errorf("%w: missing or inlined public reference %s", ErrInvalid, name)
 		}
+	}
+	beforeProtected, err := protectedPublicDecls(before)
+	if err != nil {
+		return err
+	}
+	afterProtected, err := protectedPublicDecls(after)
+	if err != nil {
+		return err
+	}
+	if !maps.Equal(beforeProtected, afterProtected) {
+		return fmt.Errorf("%w: non-private declaration drift", ErrInvalid)
 	}
 	return nil
 }
