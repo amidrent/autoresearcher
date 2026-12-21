@@ -53,6 +53,7 @@ func UsageText() string {
 
 Subcommands:
   version        Print release version and VCS revision
+  research-intake Discover papers, extract physical pages and scaffold 01_intake/ drafts
   novelty-check  Screen a candidate claim against DND and literature registries
   novelty-doctor Validate registry credentials and probe literature sources
   falsify-run    Replay trusted controls and sign a live exact falsification run
@@ -117,6 +118,7 @@ type commandHandler func(context.Context, []string, runConfig) (int, error)
 
 var subcommands = map[string]commandHandler{
 	"version":             func(_ context.Context, args []string, cfg runConfig) (int, error) { return cmdVersion(args, cfg) },
+	"research-intake":     cmdResearchIntake,
 	"novelty-check":       cmdNoveltyCheck,
 	"novelty-doctor":      cmdNoveltyDoctor,
 	"falsify-run":         cmdFalsifyRun,
