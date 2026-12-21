@@ -47,6 +47,46 @@ func AcquireRunMutationShared(runRoot string) (*RunMutation, error) {
 	return acquireMutation(runRoot, false)
 }
 
+// AcquireRunMutationReadOnly is the export lease. Unlike an ordinary first
+// reader it must never create a lock, even in a writable sealed archive.
+// A provenance file only permits the lockless path; the caller still has to
+// authenticate the generation and the complete downstream evidence.
+func AcquireRunMutationReadOnly(runRoot string) (*RunMutation, error) {
+	root, err := PinDir(runRoot)
+	if err != nil {
+		return nil, err
+	}
+	stage, err := root.subdir(proofDir, false)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	m := &RunMutation{root: root, stage: stage}
+	m.lock, err = lockFile(stage, mutationLock, os.O_RDONLY, syscall.LOCK_SH)
+	if errors.Is(err, fs.ErrNotExist) {
+		seal, sealErr := stage.root.Lstat(provenanceName)
+		dir, statErr := stage.dir.Stat()
+		// Immutable mounts can retain writable mode bits. Probe W_OK on
+		// the held descriptor, never by attempting to create a file.
+		const writeOK = 2
+		readOnly := statErr == nil && (dir.Mode().Perm()&0222 == 0 ||
+			errors.Is(syscall.Faccessat(int(stage.dir.Fd()), ".", writeOK, 0), syscall.EROFS))
+		if sealErr == nil && regular(seal) || errors.Is(sealErr, fs.ErrNotExist) && readOnly {
+			err = nil
+		} else {
+			err = fmt.Errorf("unsealed lockless proof: %w", ErrUnsafePath)
+		}
+	}
+	if err == nil {
+		err = m.check(false)
+	}
+	if err != nil {
+		m.Close()
+		return nil, err
+	}
+	return m, nil
+}
+
 func acquireMutation(runRoot string, exclusive bool) (*RunMutation, error) {
 	root, err := PinDir(runRoot)
 	if err != nil {

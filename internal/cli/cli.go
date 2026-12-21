@@ -70,6 +70,7 @@ Subcommands:
   proof-profile  Inspect the verified Lean declaration and tactic inventory
   bib-verify     Check manuscript citations and bibliography against live registries
   pdf-lint       Compile and inspect manuscript layout in an isolated workspace
+  export-docx    Export an approved sealed manuscript to an external Word document
   pipeline-check Check research handoffs through stage 1..7 (live or read-only archival)
   verify         Zero-drift Mathlib 4 Lean verifier (Challenge.lean + Solution/ + leanchecker)
   repair         APOLLO cheap-first tactic repair cascade
@@ -133,6 +134,7 @@ var subcommands = map[string]commandHandler{
 	"proof-profile":       paperDiagnostic("proof-profile"),
 	"bib-verify":          paperDiagnostic("bib-verify"),
 	"pdf-lint":            paperDiagnostic("pdf-lint"),
+	"export-docx":         cmdExportDocx,
 	"pipeline-check":      cmdPipelineCheck,
 	"verify":              cmdVerify,
 	"repair":              cmdRepair,

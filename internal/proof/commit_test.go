@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -166,6 +167,97 @@ func TestFirstCommitRollbackPreservesCheckpoint(t *testing.T) {
 	entries, err := VerifyRunLedger(root, auth.Policy, "run")
 	if err != nil || len(entries) != 1 {
 		t.Fatal("invented polish history")
+	}
+}
+
+func TestRunLockReaderFirst(t *testing.T) {
+	root := t.TempDir()
+	must(t, os.Mkdir(filepath.Join(root, proofDir), 0700))
+	reader, err := AcquireRunMutationShared(root)
+	must(t, err)
+	// A first ordinary reader must create a permanent lock in a writable
+	// stage. The export reader must then join that same shared lock.
+	export, err := AcquireRunMutationReadOnly(root)
+	must(t, err)
+	path := filepath.Join(root, proofDir, mutationLock)
+	probe, err := os.OpenFile(path, os.O_RDWR, 0)
+	must(t, err)
+	defer probe.Close()
+	blocked := func() {
+		t.Helper()
+		if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Fatalf("exclusive probe not blocked: %v", err)
+		}
+	}
+	blocked()
+	must(t, export.Close())
+	blocked()
+	started, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		close(started)
+		writer, err := AcquireRunMutationExclusive(root)
+		if err == nil {
+			err = writer.Close()
+		}
+		done <- err
+	}()
+	<-started
+	select {
+	case err := <-done:
+		t.Fatalf("writer passed first reader: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	must(t, reader.Close())
+	select {
+	case err := <-done:
+		must(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not wake")
+	}
+	export, err = AcquireRunMutationReadOnly(root)
+	must(t, err)
+	defer export.Close()
+	blocked()
+}
+
+func TestReadOnlyRunMutationNeverCreatesLock(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, proofDir)
+	must(t, os.Mkdir(dir, 0700))
+	lock := filepath.Join(dir, mutationLock)
+	if _, err := AcquireRunMutationReadOnly(root); err == nil {
+		t.Fatal("unsealed writable generation accepted")
+	}
+	check := func() {
+		t.Helper()
+		before, err := os.Stat(dir)
+		must(t, err)
+		m, err := AcquireRunMutationReadOnly(root)
+		must(t, err)
+		if m.lock != nil || !errors.Is(m.check(true), os.ErrPermission) {
+			t.Fatal("lockless lease granted mutation rights")
+		}
+		must(t, m.Close())
+		after, err := os.Stat(dir)
+		must(t, err)
+		if _, err := os.Lstat(lock); !os.IsNotExist(err) || before.Sys().(*syscall.Stat_t).Ctim != after.Sys().(*syscall.Stat_t).Ctim {
+			t.Fatal("export lease mutated proof directory")
+		}
+	}
+	must(t, os.Chmod(dir, 0555))
+	defer os.Chmod(dir, 0700)
+	check()
+	must(t, os.Chmod(dir, 0700))
+	writeTest(t, filepath.Join(dir, provenanceName), []byte("seal"))
+	check()
+	must(t, os.Symlink(provenanceName, lock))
+	if _, err := AcquireRunMutationReadOnly(root); err == nil {
+		t.Fatal("ignored malformed lock")
+	}
+	must(t, os.Remove(lock))
+	writeTest(t, filepath.Join(dir, journalName), []byte("pending"))
+	if _, err := AcquireRunMutationReadOnly(root); !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("pending journal accepted: %v", err)
 	}
 }
 
