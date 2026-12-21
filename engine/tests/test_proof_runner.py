@@ -314,6 +314,16 @@ def test_stage_writes_multiline_private_input_json(tmp_path, role):
     assert src.stat().st_mode & 0o777 == 0o600
 
 
+def test_stage_refuses_existing_input_json(tmp_path):
+    args = config(tmp_path)
+    req = RUN["request"](json.dumps(wire(tmp_path, args)).encode(), args)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(mode=0o700)
+    (evidence / "input.json").write_bytes(b"{}")
+    with pytest.raises(FileExistsError):
+        RUN["stage"](req, evidence)
+
+
 def test_pc_citation_trace_requires_exact_binding():
     pc = RUN["PC"]
     files = {pc["TRACE"]: b"trace"}

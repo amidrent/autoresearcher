@@ -404,11 +404,7 @@ def test_stage_writes_multiline_readable_private_json(tmp_path):
                "evidence": {name: base64.b64encode(b"theorem").decode()}}
     raw = json.dumps(request, separators=(",", ":")).encode()
     assert len(raw) > (64 << 10) and b"\n" not in raw
-    old = os.umask(0o077)
-    try:
-        assert PC["stage"](raw, "drafter", evidence) == bindings
-    finally:
-        os.umask(old)
+    assert PC["stage"](raw, "drafter", evidence) == bindings
     src = evidence / "input.json"
     text = src.read_text(encoding="utf-8")
     assert json.loads(text) == {"task": "Write the proof", "bindings": bindings}
@@ -416,6 +412,16 @@ def test_stage_writes_multiline_readable_private_json(tmp_path):
     assert len(lines) > 10 and text.endswith("\n")
     assert max(len(line.encode("utf-8")) for line in lines) < 8192
     assert src.stat().st_mode & 0o777 == 0o600
+
+
+def test_stage_refuses_existing_input_json(tmp_path):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir(mode=0o700)
+    (evidence / "input.json").write_bytes(b"{}")
+    raw = json.dumps({"task": "Write the proof", "bindings": {},
+                      "evidence": {"04_proof/Solution/Main.lean": base64.b64encode(b"theorem").decode()}}).encode()
+    with pytest.raises(FileExistsError):
+        PC["stage"](raw, "drafter", evidence)
 
 
 @pytest.mark.parametrize("raw", [b"{", b'{"task":"a","task":"b","bindings":{},"evidence":{}}',

@@ -370,11 +370,7 @@ def test_stage_writes_multiline_readable_private_json(tmp_path, monkeypatch):
     raw = json.dumps(request, separators=(",", ":")).encode()
     assert len(raw) > (64 << 10) and b"\n" not in raw
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw)))
-    old = os.umask(0o077)
-    try:
-        TRANSPORT["stage"](str(work))
-    finally:
-        os.umask(old)
+    TRANSPORT["stage"](str(work))
     src = work / "input.json"
     text = src.read_text(encoding="utf-8")
     assert json.loads(text) == request
@@ -382,6 +378,22 @@ def test_stage_writes_multiline_readable_private_json(tmp_path, monkeypatch):
     assert len(lines) > 10 and text.endswith("\n")
     assert max(len(line.encode("utf-8")) for line in lines) < 8192
     assert src.stat().st_mode & 0o777 == 0o600
+
+
+def test_stage_refuses_existing_input_json(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    (work / "input.json").write_bytes(b"{}")
+    request = {"public_search_terms": [], "evidence": [], "statement": "claim", "challenge_lean": ""}
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(request).encode())))
+    with pytest.raises(FileExistsError):
+        TRANSPORT["stage"](str(work))
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_pretty_json_rejects_non_finite(value):
+    with pytest.raises(ValueError):
+        TRANSPORT["pretty_json"]({"value": value})
 
 
 @pytest.mark.parametrize("raw", [b"{", b'{"evidence":[],"evidence":[]}', b'{"x":NaN}'])
