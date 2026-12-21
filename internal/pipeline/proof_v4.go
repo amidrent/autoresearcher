@@ -35,6 +35,7 @@ type engineServices struct {
 	repair    func(context.Context, proof.BranchRepairOptions) (proof.BranchRepairResult, error)
 	harvest   func(context.Context, string, *proof.Budget, proof.VaultCandidate) (proof.VaultEntry, bool, error)
 	goal      func(context.Context, proof.HelperScreenOptions, *splitRequest) error
+	leaf      func(context.Context, proof.ColabOptions, proof.ToolRuntime, string) (waveLeafProver, error)
 	transport http.RoundTripper
 	published func(string) error
 }
@@ -120,7 +121,8 @@ func (e *proofEngine) metaFor(status string, elapsed time.Duration) RunMeta {
 // snapshots on the v1 wire rather than certify an unreviewed branch as v2.
 // v1 sealing independently rejects any critic/Colab ledger or disk evidence.
 func (e *proofEngine) publicationSchema() string {
-	if e.mode != portfolio || !present(e.root, blueprintPath) || present(e.root, proofDir+"/candidate_blueprint.json") {
+	if !e.options.Recover || e.mode != portfolio || !present(e.root, blueprintPath) ||
+		present(e.root, candidateBlueprintPath) || present(e.root, criticReviewDir) || present(e.root, colabEgressPath) {
 		return proof.ProofProvenanceSchema
 	}
 	var plan proof.BlueprintPlan
@@ -136,8 +138,37 @@ func (e *proofEngine) publicationSchema() string {
 	return proof.ProofProvenanceSchemaV1
 }
 
+const colabEgressPath = proofDir + "/colab_egress.jsonl"
+
+func (e *proofEngine) colabOptions(epoch int) proof.ColabOptions {
+	return proof.ColabOptions{RunRoot: e.root.Name(), RepoRoot: e.options.RepoRoot, Stage4Mode: e.mode,
+		Problem: e.problem, Authority: e.auth, AllowColabProver: e.options.AllowColabProver, Epoch: epoch}
+}
+
+func (e *proofEngine) checkEgress() error {
+	if !present(e.root, colabEgressPath) {
+		return nil
+	}
+	rows, err := readEvidenceLog[proof.ColabEgressRecord](e.root, colabEgressPath, "")
+	if err != nil {
+		return err
+	}
+	return checkColabAuthorization(e.problem, rows)
+}
+
+func (e *proofEngine) openModels() ([]proof.OpenProverAttribution, error) {
+	if err := e.checkEgress(); err != nil {
+		return nil, err
+	}
+	return proof.ColabAttributions(e.root.Name(), e.auth, e.problem.RunID)
+}
+
 func (e *proofEngine) provenance(m RunMeta) proof.ProofProvenance {
-	return proof.ProofProvenance{SchemaVersion: e.publicationSchema(), EngineVersion: version.BaseVersion(), RunID: e.problem.RunID, ChallengeSHA256: e.problem.ChallengeSHA256,
+	return e.provenanceWithOpenProver(m, nil)
+}
+
+func (e *proofEngine) provenanceWithOpenProver(m RunMeta, models []proof.OpenProverAttribution) proof.ProofProvenance {
+	return proof.ProofProvenance{SchemaVersion: e.publicationSchema(), OpenProverModels: models, EngineVersion: version.BaseVersion(), RunID: e.problem.RunID, ChallengeSHA256: e.problem.ChallengeSHA256,
 		ProverFamily: m.ProverFamily, ContributingFamilies: m.ContributingFamilies, StrategistFamily: m.StrategistFamily, Stage4Mode: m.Stage4Mode, Status: m.Status, Authoritative: e.options.WorkerCmd == ""}
 }
 
@@ -208,7 +239,7 @@ func (e *proofEngine) executeEpoch(ctx context.Context) (*winner, error) {
 	}
 	// Count the reserved epoch even if a later branch hit the hard wall.
 	// Preserve every previous branch's progress and every durable Vault entry.
-	if err != nil && !(ctx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded)) {
+	if err != nil && (errors.Is(err, errLeafTeardown) || ctx.Err() != context.DeadlineExceeded || !errors.Is(err, context.DeadlineExceeded)) {
 		return nil, err
 	}
 	if err := e.finishEpoch(ctx, results); err != nil {
@@ -301,6 +332,20 @@ func (e *proofEngine) portfolioEpoch(ctx context.Context, results epochResults) 
 	if win != nil || err != nil {
 		return win, err
 	}
+	// The batch owns the paid session. It must have joined teardown before
+	// we can verify a winner, request cloud work, or advance the epoch.
+	changed, err := e.proveLeaves(ctx, branches, results)
+	if err != nil {
+		return nil, err
+	}
+	if len(changed) != 0 {
+		if err := e.collectBranches(ctx, changed, results); err != nil {
+			return nil, err
+		}
+		if win, err = e.pickWinner(ctx, changed, results); win != nil || err != nil {
+			return win, err
+		}
+	}
 	if err := e.decompose(ctx, branches, results); err != nil {
 		return nil, err
 	}
@@ -313,6 +358,10 @@ func (e *proofEngine) collectBranches(ctx context.Context, branches []*branch, r
 			return nil
 		}
 		result, err := e.batch(ctx, b, false)
+		if prior := results[b]; prior != nil {
+			result.newCredit += prior.newCredit
+			result.messages = append(prior.messages, result.messages...)
+		}
 		results[b] = &result
 		if err != nil {
 			return err
@@ -465,6 +514,10 @@ func (e *proofEngine) exhausted(elapsed time.Duration) (RunMeta, error) {
 }
 
 func (e *proofEngine) sealStop(status string, elapsed time.Duration) (RunMeta, error) {
+	models, err := e.openModels()
+	if err != nil {
+		return RunMeta{}, err
+	}
 	if err := syncHintsAtBoundary(e.root, e.guard.WavesCompleted); err != nil {
 		return RunMeta{}, err
 	}
@@ -484,7 +537,7 @@ func (e *proofEngine) sealStop(status string, elapsed time.Duration) (RunMeta, e
 	if err := e.writeJSON(metaPath, m); err != nil {
 		return RunMeta{}, err
 	}
-	return m, e.lease.SealStoppedRun(e.auth, e.provenance(m))
+	return m, e.lease.SealStoppedRun(e.auth, e.provenanceWithOpenProver(m, models))
 }
 
 type winner struct {
@@ -523,7 +576,11 @@ func (e *proofEngine) publishWin(ctx context.Context, w *winner) (RunMeta, error
 	if err != nil {
 		return RunMeta{}, err
 	}
-	gen, err := generationFor(m, e.guard, graph, w.files, audit, e.problem.RunID, e.problem.ChallengeSHA256)
+	models, err := e.openModels()
+	if err != nil {
+		return RunMeta{}, err
+	}
+	gen, err := generationForWithOpenProver(m, e.guard, graph, w.files, audit, e.problem.RunID, e.problem.ChallengeSHA256, models, nil)
 	if err != nil {
 		return RunMeta{}, err
 	}
@@ -576,7 +633,27 @@ func (e *proofEngine) polishFailure() error {
 	return nil
 }
 
-func (e *proofEngine) recoverRun() (RunMeta, error) {
+// Recovery never starts a paid session. The host lease is the settlement
+// journal; an inflight reservation without that journal cannot be guessed away.
+func (e *proofEngine) reconcileColab(ctx context.Context, epochs int) error {
+	ctrl, err := proof.NewColabCUController(e.colabOptions(max(1, epochs)))
+	if err != nil {
+		return err
+	}
+	if err := ctrl.ReconcileOrphans(ctx); err != nil {
+		return err
+	}
+	const path = proofDir + "/.colab_cu_state.json"
+	if present(e.root, path) {
+		state, _, err := readJSON[proof.ColabCUState](e.root, path)
+		if err != nil || state.Validate() != nil || state.InflightSession != nil {
+			return errors.Join(proof.ErrOrphanSessionUnconfirmed, err)
+		}
+	}
+	return e.pinned()
+}
+
+func (e *proofEngine) recoverRun(ctx context.Context) (RunMeta, error) {
 	if present(e.root, "06_paper") || present(e.root, "07_referee") {
 		return RunMeta{}, errors.New("cannot recover a proof after manuscript handoff")
 	}
@@ -591,8 +668,13 @@ func (e *proofEngine) recoverRun() (RunMeta, error) {
 	if err = e.lease.RecoverCommit(e.auth); err != nil {
 		return RunMeta{}, err
 	}
+	if state.mode != "" {
+		e.mode = state.mode
+	} else if state.epochs > 1 {
+		e.mode = portfolio
+	}
 	if present(e.root, provenancePath) {
-		return e.recoverSealed(state)
+		return e.recoverSealed(ctx, state)
 	}
 	if state.imported || state.polish || state.lastRecovery == "recovery_preserved_proved" || present(e.root, solutionDir) || present(e.root, auditPath) {
 		return RunMeta{}, errors.New("missing committed proof generation")
@@ -607,12 +689,10 @@ func (e *proofEngine) recoverRun() (RunMeta, error) {
 			}
 		}
 	}
-	if state.mode != "" {
-		e.mode = state.mode
-	} else if state.epochs > 1 {
-		e.mode = portfolio
-	}
 	if err := e.metaFor(interrupted, 0).checkFamilies(e.problem, e.policy); err != nil {
+		return RunMeta{}, err
+	}
+	if err := e.reconcileColab(ctx, state.epochs); err != nil {
 		return RunMeta{}, err
 	}
 	if err := e.retirePending(state, false); err != nil {
@@ -621,7 +701,21 @@ func (e *proofEngine) recoverRun() (RunMeta, error) {
 	if err := e.clearOrphanToken(); err != nil {
 		return RunMeta{}, err
 	}
+	if err := e.reconcileOrphanCriticReviews(); err != nil {
+		return RunMeta{}, err
+	}
+	if err := e.checkEgress(); err != nil {
+		return RunMeta{}, err
+	}
+	if e.mode == portfolio || present(e.root, colabEgressPath) || present(e.root, proofDir+"/leaf_audits") {
+		if err := proof.ReconcileEgressRecords(e.root.Name(), e.auth, e.problem.RunID); err != nil {
+			return RunMeta{}, err
+		}
+	}
 	if err := e.restoreCheckpoint(state.epochs); err != nil {
+		return RunMeta{}, err
+	}
+	if err := e.recheck(ctx); err != nil {
 		return RunMeta{}, err
 	}
 	if state.lastRecovery == "" {
@@ -633,7 +727,10 @@ func (e *proofEngine) recoverRun() (RunMeta, error) {
 	return e.sealStop(interrupted, max(0, time.Since(start)))
 }
 
-func (e *proofEngine) recoverSealed(state ledgerState) (RunMeta, error) {
+func (e *proofEngine) recoverSealed(ctx context.Context, state ledgerState) (RunMeta, error) {
+	if err := e.reconcileColab(ctx, state.epochs); err != nil {
+		return RunMeta{}, err
+	}
 	if err := e.proof(); err != nil {
 		return RunMeta{}, err
 	}

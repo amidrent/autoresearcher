@@ -24,7 +24,8 @@ type ProofOptions struct {
 	RunDir, PolicyPath, TelemetryDB, LeanRoot, WorkerCmd string
 	RepoRoot, StrategistFamily, CredentialsEnv           string
 	FastPassMinutes, MaxMidproofQueries                  int
-	Recover                                              bool
+	Recover, AllowColabProver                            bool
+	PrivateHygieneHashesPath                             string
 	PollInterval                                         time.Duration
 	MaxWavesOverride, MaxWallMinutesOverride             int
 }
@@ -55,8 +56,8 @@ type controller struct {
 	checking  <-chan verification
 }
 
-// ProofRun consumes a fresh, live admission. Wave limits stop model compute;
-// the kernel may check the frozen last attempt until the wall deadline.
+// ProofRun requires fresh, live admission for compute. Recovery can only
+// tear down and seal an existing authenticated history, even after expiry.
 func ProofRun(ctx context.Context, opts ProofOptions) (RunMeta, error) {
 	verify := verifier.Verify
 	if opts.WorkerCmd != "" {
@@ -96,15 +97,34 @@ func runEngine(ctx context.Context, opts ProofOptions, services engineServices, 
 	}
 	defer root.Close()
 	r := &run{root: root, policyPath: opts.PolicyPath}
-	if err := r.liveAdmission(ctx); err != nil {
+	if err := r.proofInputs(ctx, opts.Recover); err != nil {
 		return RunMeta{}, err
 	}
 	e, err := r.newProofEngine(opts, services, minute)
 	if err != nil {
 		return RunMeta{}, err
 	}
-	if opts.Recover && (!present(root, ledgerPath) || !present(root, proofDir+"/.run_mutation.lock")) {
-		return RunMeta{}, errors.New("recovery requires an existing v4 run")
+	var priorLock os.FileInfo
+	if opts.Recover {
+		// Exclusive acquisition can create a lock. Never mistake that new
+		// inode for the permanent lock of an existing generation.
+		priorLock, err = inspect(root, proofDir+"/.run_mutation.lock")
+		ledger, ledgerErr := inspect(root, ledgerPath)
+		if err != nil || ledgerErr != nil || ledger.Size() == 0 {
+			return RunMeta{}, errors.New("recovery requires an existing v4 run")
+		}
+	} else {
+		decision, err := admission.ResolveColabAuth(r.problem, opts.AllowColabProver)
+		if err != nil {
+			return RunMeta{}, err
+		}
+		if decision.Allowed {
+			// Fail before launching even the first worker. NewLeafProver will
+			// reopen and validate the denylist at the actual egress boundary.
+			if _, err := proof.LoadPrivateHygieneHashes(opts.PrivateHygieneHashesPath); err != nil {
+				return RunMeta{}, err
+			}
+		}
 	}
 	e.lease, err = proof.AcquireRunMutationExclusive(root.Name())
 	if err != nil {
@@ -125,7 +145,10 @@ func runEngine(ctx context.Context, opts ProofOptions, services engineServices, 
 		return RunMeta{}, err
 	}
 	if opts.Recover {
-		return e.recoverRun()
+		if !os.SameFile(priorLock, e.leaseInfo) {
+			return RunMeta{}, errRotated
+		}
+		return e.recoverRun(ctx)
 	}
 	if err := e.freshStart(); err != nil {
 		return RunMeta{}, err
@@ -248,12 +271,19 @@ func (e *proofEngine) pinned() error {
 	return nil
 }
 
+func (r *run) proofInputs(ctx context.Context, recovery bool) error {
+	if recovery {
+		return r.intake()
+	}
+	return r.liveAdmission(ctx)
+}
+
 func (e *proofEngine) recheck(ctx context.Context) error {
 	if err := e.pinned(); err != nil {
 		return err
 	}
 	r := &run{root: e.root, policyPath: e.policyPath}
-	if err := r.liveAdmission(ctx); err != nil {
+	if err := r.proofInputs(ctx, e.options.Recover); err != nil {
 		return err
 	}
 	// Comparing only tightened caps would hide a change in the signed intake.

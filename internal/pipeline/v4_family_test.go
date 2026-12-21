@@ -119,8 +119,11 @@ func TestLiveProofMatrixAndArchivalSeparation(t *testing.T) {
 		if (err == nil) != (tc.want != nil) || !slices.Equal(got, tc.want) {
 			t.Fatal(tc, got, err)
 		}
-		if err == nil && len(proof.AvailablePCFamilies(policy, got)) != 4-len(got) {
-			t.Fatal("lost independent PC", got)
+		if err == nil {
+			pc := proof.AvailablePCFamilies(policy, got)
+			if len(pc) != 4-len(got) || tc.mode == admission.Moonshot && !slices.Equal(pc, []string{"anthropic", "deepseek"}) {
+				t.Fatal("lost independent PC", got, pc)
+			}
 		}
 	}
 	p := admission.Problem{Mode: admission.Moonshot, ProverFamily: "openai"}
@@ -163,7 +166,12 @@ func TestLiveStandardFourFamilyFastPass(t *testing.T) {
 				}
 				return []byte(`{}`), os.WriteFile(filepath.Join(req.RWDir, "Main.lean"), []byte(solution), 0600)
 			}
-			m, err := runEngine(t.Context(), proofOptions(r, ""), svc, time.Minute)
+			svc.leaf = func(context.Context, proof.ColabOptions, proof.ToolRuntime, string) (waveLeafProver, error) {
+				return nil, errors.New("Fast Pass initialized a Colab prover")
+			}
+			opts := proofOptions(r, "")
+			opts.AllowColabProver = true // opt-in must not change Fast Pass
+			m, err := runEngine(t.Context(), opts, svc, time.Minute)
 			must(t, err)
 			if m.Status != proved || !slices.Equal(m.ContributingFamilies, []string{family}) || m.Stage4Mode != fastPass {
 				t.Fatal(m)
@@ -173,7 +181,11 @@ func TestLiveStandardFourFamilyFastPass(t *testing.T) {
 			if p.SchemaVersion != proof.ProofProvenanceSchema || len(proof.AvailablePCFamilies(r.K.P, m.ContributingFamilies)) != 3 {
 				t.Fatal(p)
 			}
-			assertAbsent(t, r.Path(proofDir+"/critic_reviews"), r.Path(proofDir+"/colab_egress.jsonl"), r.Path(proofDir+"/leaf_audits"))
+			assertAbsent(t, r.Path(criticReviewDir), r.Path(candidateBlueprintPath), r.Path(colabEgressPath),
+				r.Path(proofDir+"/leaf_audits"), r.Path(proofDir+"/.colab_cu_state.json"), r.Path(proofDir+"/.colab_recovery.lock"))
+			if len(p.OpenProverModels) != 0 || p.CriticReviewsSHA256 != "" || p.ColabEgressSHA256 != "" {
+				t.Fatal("unexpected portfolio attribution in Fast Pass")
+			}
 			runCheck(t, r, 5, 0, "")
 		})
 	}
