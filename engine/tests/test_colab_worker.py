@@ -23,11 +23,13 @@ class TestColabWorker(unittest.TestCase):
         def install(cmd, check):
             self.assertEqual(cmd[:3], ["uv", "pip", "install"])
             self.assertIn("vllm==0.35.0", cmd)
+            self.assertIn("-q", cmd)
+            self.assertEqual(worker.os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS"), "1")
             self.assertTrue(check)
             events.append("install")
             raise RuntimeError("offline")
 
-        with (patch.dict(worker.os.environ, {}), patch.object(worker.subprocess, "run", install),
+        with (patch.dict(worker.os.environ, {"HF_HUB_DISABLE_PROGRESS_BARS": "0"}), patch.object(worker.subprocess, "run", install),
               patch.object(worker.threading, "Thread") as thread):
             thread.return_value.start.side_effect = lambda: events.append("watch")
             with self.assertRaises(RuntimeError):

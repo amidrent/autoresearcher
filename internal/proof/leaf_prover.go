@@ -319,12 +319,15 @@ func candidateBody(text string, m SanitizeMap) (string, string, error) {
 		}
 		break
 	}
-	clean = strings.TrimSpace(clean)
-	if rest, ok := strings.CutPrefix(clean, "by\n"); ok {
-		clean = strings.TrimSpace(rest)
-	} else if rest, ok := strings.CutPrefix(clean, "by "); ok {
-		clean = strings.TrimSpace(rest)
+	if trimmed := strings.TrimSpace(clean); strings.HasPrefix(trimmed, "by\n") || strings.HasPrefix(trimmed, "by ") {
+		clean = trimmed[len("by"):]
 	}
+	// Remove the model's block margin from every line before the host
+	// re-indents the tactic. Trimming only the first line breaks sibling steps.
+	first := strings.TrimLeft(clean, " \t\r\n")
+	prefix := clean[:len(clean)-len(first)]
+	margin := prefix[strings.LastIndexByte(prefix, '\n')+1:]
+	clean = strings.TrimSpace(strings.ReplaceAll(first, "\n"+margin, "\n"))
 	if !validLeafTactic(clean) {
 		return "", "", ErrInvalid
 	}
@@ -345,18 +348,26 @@ func candidateBody(text string, m SanitizeMap) (string, string, error) {
 	return body, clean, nil
 }
 
+// Use the same command vocabulary as the source/context scanner. A tactic
+// cannot introduce a command even after whitespace, or an attribute on the
+// next host declaration. Bare @ (explicit arguments) is still a term token.
+func leafCommand(tokens []leanScanToken, i int) bool {
+	word := tokens[i].text
+	return topLevelCommandStarts[word] || blockedLean[word] || oneOf(word, "#", "declare_syntax_cat", "deriving", "meta") ||
+		word == "@" && i+1 < len(tokens) && tokens[i+1].text == "["
+}
+
 func validLeafTactic(body string) bool {
-	if !nonempty(body) || len(body) > 64<<10 || !utf8.ValidString(body) || strings.ContainsAny(body, "#`\x00«»\"") {
+	if !nonempty(body) || len(body) > 64<<10 || !utf8.ValidString(body) || strings.ContainsAny(body, "#`\x00\r«»\"") ||
+		strings.Contains(body, "--") || strings.Contains(body, "/-") || strings.Contains(body, "-/") {
 		return false
 	}
 	if count, bad := verifier.ScanStaticForbidden(body); count != 0 || len(bad) != 0 {
 		return false
 	}
-	for _, tok := range scanLeanTokens(body) {
-		if tok.kind == leanTokenLiteral || blockedLean[tok.text] || oneOf(tok.text,
-			"theorem", "lemma", "def", "abbrev", "example", "opaque", "instance", "structure", "class", "inductive",
-			"import", "end", "namespace", "section", "open", "export", "variable", "universe", "module", "deriving",
-			"noncomputable", "scoped", "local", "where", "set_option", "run_tac", "exact?", "suggest_tactics") {
+	tokens := scanLeanTokens(body)
+	for i, tok := range tokens {
+		if tok.kind == leanTokenLiteral || leafCommand(tokens, i) || oneOf(tok.text, "where", "run_tac", "exact?", "suggest_tactics") {
 			return false
 		}
 	}
@@ -448,40 +459,46 @@ func (p *LeafProver) Prove(ctx context.Context, o LeafVerifyOptions) (LeafVerify
 }
 
 func (p *LeafProver) attempt(ctx context.Context, s *colabSession, o LeafVerifyOptions, raw []byte, names SanitizeMap) (LeafVerifyResult, string, string, error) {
+	s.attemptMu.Lock()
+	defer s.attemptMu.Unlock()
 	var winner LeafVerifyResult
+	if err := s.attemptReady(ctx); err != nil {
+		return winner, "", "", err
+	}
 	ob := o.Obligation
 	start := time.Now()
 	r := s.identity
 	r.Phase, r.TimestampUTC, r.CallID, r.Round = "intent", utcStamp(start), o.CallID, o.Round
 	r.BranchID, r.NodeID, r.NodeRevision, r.LeafDecl, r.GoalSHA256 = ob.BranchID, ob.NodeID, ob.NodeRevision, ob.LeafDecl, ob.GoalSHA256
 	r.SanitizedOK, r.PromptSHA256, r.WorkerScriptSHA256 = true, digest(raw), ColabWorkerScriptSHA256
-	if err := s.publication(ctx, func(d *PinnedDir) error { return appendColabEgress(d, r) }); err != nil {
+	if err := appendColabEgress(s.stage, r); err != nil {
 		return winner, "", "", err
 	}
-	candidates, err := s.generate(ctx, raw)
-	if err != nil {
-		return winner, "", "", err
-	}
+	// Every path after the durable intent converges on one signed completion.
+	// Cancellation revokes compute and winner publication, not accounting.
 	var proof, diagnostic string
-	rejected, compiled := 0, 0
+	candidates, attemptErr := s.generate(ctx, raw)
+	r.CandidatesReturned = len(candidates)
 	for i, candidate := range candidates {
-		if err := ctx.Err(); err != nil {
-			return winner, "", "", err
+		if attemptErr != nil || ctx.Err() != nil {
+			break
 		}
 		body, echo, err := candidateBody(candidate, names)
 		if err != nil {
-			rejected++
+			r.CandidatesStaticallyRejected++
 			continue
 		}
 		o.CandidateIndex, o.CandidateTactic = i, body
 		result, err := p.verify(ctx, o)
-		if err != nil && !errors.Is(err, ErrLeafRejected) {
-			return winner, "", "", err
-		}
 		if result.AttemptedCompile {
-			compiled++
-		} else {
-			rejected++
+			r.CandidatesAttemptedCompile++
+		}
+		if err != nil && !errors.Is(err, ErrLeafRejected) {
+			attemptErr = err
+			break
+		}
+		if !result.AttemptedCompile {
+			r.CandidatesStaticallyRejected++
 		}
 		if err == nil && result.Receipt.AssembledPassed {
 			winner = result
@@ -496,47 +513,52 @@ func (p *LeafProver) attempt(ctx context.Context, s *colabSession, o LeafVerifyO
 			}
 		}
 	}
-	err = s.publication(ctx, func(d *PinnedDir) error {
+	attemptErr = errors.Join(attemptErr, s.attemptReady(ctx))
+	if attemptErr == nil && winner.Receipt.AssembledPassed {
 		var hash string
-		if winner.Receipt.AssembledPassed {
-			prior, err := ob.pinnedInput(d)
-			if err != nil {
-				return err
-			}
-			if winner.InputSHA256 != ob.SourceSHA256 || digest(winner.AssembledSource) != winner.Receipt.AssembledFileSHA256 ||
-				winner.Receipt.CandidateSHA256 != digest([]byte(o.CandidateTactic)) || winner.Receipt.CandidateIndex != o.CandidateIndex ||
-				winner.Receipt.AssembledFile != ob.SourceFile || !bytes.Equal(spliceLeaf(prior, ob, o.CandidateTactic), winner.AssembledSource) {
-				return ErrInvalid
-			}
-			hash, err = publishLeafAudit(d, winner.Receipt)
-			if err != nil {
-				return err
-			}
-		}
-		// Construct and hash the completion only after the immutable receipt.
-		r.Phase, r.TimestampUTC, r.ElapsedMS = "complete", utcStamp(time.Now()), time.Since(start).Milliseconds()
-		r.CandidatesReturned, r.CandidatesStaticallyRejected, r.CandidatesAttemptedCompile = len(candidates), rejected, compiled
-		if hash != "" {
+		hash, attemptErr = s.publishWinner(ctx, o, winner)
+		if attemptErr == nil {
 			r.CandidatesVerified, r.SelectedCandidateIndex, r.LocalAuditReceiptSHA256 = 1, &winner.Receipt.CandidateIndex, hash
 		}
-		r.EgressEventSHA256 = r.EventDigest()
-		if err := commitColabEvent(d, p.controller.opts.Authority, r); err != nil {
-			return err
+	}
+	// Once a receipt is durable it must be referenced even if shutdown starts
+	// during the write. Never retry an ambiguous disk/ledger append here.
+	r.Phase, r.TimestampUTC, r.ElapsedMS = "complete", utcStamp(time.Now()), time.Since(start).Milliseconds()
+	r.EgressEventSHA256 = r.EventDigest()
+	if err := commitColabEvent(s.stage, p.controller.opts.Authority, r); err != nil || attemptErr != nil {
+		return LeafVerifyResult{}, "", "", errors.Join(attemptErr, err)
+	}
+	if r.CandidatesVerified != 0 {
+		// Only the controller may mutate the branch, after signed commitment.
+		if _, err := ob.pinnedInput(s.stage); err != nil {
+			return LeafVerifyResult{}, "", "", err
 		}
-		if hash == "" {
-			return nil
+		if err := s.attemptReady(ctx); err != nil {
+			return LeafVerifyResult{}, "", "", err
 		}
-		// Only the controller may mutate the branch, with the run lock held.
-		if _, err := ob.pinnedInput(d); err != nil {
-			return err
+		if err := s.stage.WriteAtomic(ob.branchPath(), winner.AssembledSource); err != nil {
+			return LeafVerifyResult{}, "", "", err
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return d.WriteAtomic(ob.branchPath(), winner.AssembledSource)
-	})
-	if err != nil {
-		return LeafVerifyResult{}, "", "", err
 	}
 	return winner, proof, diagnostic, nil
+}
+
+func (s *colabSession) publishWinner(ctx context.Context, o LeafVerifyOptions, winner LeafVerifyResult) (string, error) {
+	ob, a := o.Obligation, winner.Receipt
+	prior, err := ob.pinnedInput(s.stage)
+	if err != nil {
+		return "", err
+	}
+	if !winner.AttemptedCompile || a.RunID != o.RunID || a.CallID != o.CallID || a.Round != o.Round ||
+		a.BranchID != ob.BranchID || a.NodeID != ob.NodeID || a.NodeRevision != ob.NodeRevision || a.LeafDecl != ob.LeafDecl ||
+		a.GoalSHA256 != ob.GoalSHA256 || a.ModelRepo != o.ModelRepo || a.ModelRevisionSHA != o.ModelRevisionSHA ||
+		a.GPU != o.GPU || a.EffectiveDtype != o.EffectiveDtype || winner.InputSHA256 != ob.SourceSHA256 ||
+		digest(winner.AssembledSource) != a.AssembledFileSHA256 || a.CandidateSHA256 != digest([]byte(o.CandidateTactic)) ||
+		a.CandidateIndex != o.CandidateIndex || a.AssembledFile != ob.SourceFile || !bytes.Equal(spliceLeaf(prior, ob, o.CandidateTactic), winner.AssembledSource) {
+		return "", ErrInvalid
+	}
+	if err := s.attemptReady(ctx); err != nil {
+		return "", err
+	}
+	return publishLeafAudit(s.stage, a)
 }

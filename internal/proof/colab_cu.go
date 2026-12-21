@@ -686,6 +686,7 @@ type colabSession struct {
 	cancel        context.CancelCauseFunc
 	newDone, done chan struct{}
 	mu            sync.Mutex
+	attemptMu     sync.Mutex // Owns the kernel I/O and intent through signed completion, never GPU stop.
 	lease         colabLease
 	state         ColabCUState
 	lastTick      time.Time
@@ -905,16 +906,16 @@ func (s *colabSession) provision(worker []byte) error {
 	return s.account.saveLease(s.lease)
 }
 
-func (s *colabSession) publication(ctx context.Context, fn func(*PinnedDir) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := errors.Join(ctx.Err(), s.ctx.Err()); err != nil {
+// Called under attemptMu. After cancellation no new attempt may touch the
+// stage or account, even if it was queued before shutdown began.
+func (s *colabSession) attemptReady(ctx context.Context) error {
+	if err := context.Cause(s.ctx); err != nil {
 		return err
 	}
-	if err := s.account.verify(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return fn(s.stage)
+	return s.account.verify()
 }
 
 func (s *colabSession) tick() error {
@@ -986,6 +987,18 @@ func (s *colabSession) watch() {
 }
 
 func (s *colabSession) finish() error {
+	// Stop and freeze the bill at confirmed absence, even if a local compiler
+	// is still unwinding. Only publication and descriptor close must wait.
+	err := s.stopAndFreeze()
+	s.attemptMu.Lock()
+	defer s.attemptMu.Unlock()
+	if err != nil || s.refused {
+		return err
+	}
+	return s.c.postSettlement(s.account, s.stage, s.lease)
+}
+
+func (s *colabSession) stopAndFreeze() error {
 	l := &s.lease
 	l.State = "stopping"
 	journalErr := s.account.saveLease(*l)
@@ -1004,10 +1017,7 @@ func (s *colabSession) finish() error {
 			return discardRefusal(s.account, s.stage, s.state, *l)
 		}
 	}
-	if err := s.c.freezeSettlement(s.account, s.stage, s.state, l); err != nil {
-		return err
-	}
-	return s.c.postSettlement(s.account, s.stage, *l)
+	return s.c.freezeSettlement(s.account, s.stage, s.state, l)
 }
 
 func (c *ColabCUController) Close() error {

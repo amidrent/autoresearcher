@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/v6/verifier"
@@ -574,25 +575,50 @@ func parseLeanDiagnostics(raw []byte) ([]LeanDiagnostic, error) {
 type holeSpan struct{ start, end int }
 
 func originalHoles(src []byte) ([]holeSpan, error) {
+	spans, _, err := leafLayout(src)
+	return spans, err
+}
+
+// Compare the assembled command inventory, not just the isolated candidate.
+// Include every column-zero head, even for syntax unknown to this scanner.
+func leafLayout(src []byte) ([]holeSpan, []string, error) {
 	count, bad := verifier.ScanStaticForbidden(string(src))
 	if len(bad) != 0 {
-		return nil, ErrLeafRejected
+		return nil, nil, ErrLeafRejected
 	}
 	var spans []holeSpan
-	for _, t := range scanLeanTokens(string(src)) {
+	var commands []string
+	tokens := scanLeanTokens(string(src))
+	for i, t := range tokens {
 		if t.kind == leanTokenIdent && t.text == "sorry" {
 			spans = append(spans, holeSpan{t.start, t.end})
+		}
+		if t.start == 0 || src[t.start-1] == '\n' || leafCommand(tokens, i) {
+			commands = append(commands, t.text)
 		}
 	}
 	// Reject admits and ambiguous/interpolated forms instead of inferring
 	// their identity from a count or compiler warning alone.
 	if len(spans) != count {
-		return nil, ErrLeafRejected
+		return nil, nil, ErrLeafRejected
 	}
-	return spans, nil
+	return spans, commands, nil
+}
+
+func indentLeaf(tactic string, column int) string {
+	return strings.ReplaceAll(tactic, "\n", "\n"+strings.Repeat(" ", column))
 }
 
 func spliceLeaf(src []byte, o LeafObligation, tactic string) []byte {
+	if lines := strings.Count(tactic, "\n"); lines > 0 {
+		start := bytes.LastIndexByte(src[:o.HoleStart], '\n') + 1
+		column := utf8.RuneCount(src[start:o.HoleStart])
+		// Bound layout expansion before allocation, using the snapshot limit.
+		if column == 0 || column > (8<<20-len(src)-len(tactic))/lines {
+			return nil
+		}
+		tactic = indentLeaf(tactic, column)
+	}
 	b := make([]byte, 0, len(src)-(o.HoleEnd-o.HoleStart)+len(tactic))
 	b = append(b, src[:o.HoleStart]...)
 	b = append(b, tactic...)
@@ -603,7 +629,10 @@ func checkedSplice(src []byte, o LeafObligation, tactic string) ([]byte, []holeS
 	if digest(src) != o.SourceSHA256 || o.HoleEnd > len(src) || o.HoleStart < 0 || o.HoleEnd <= o.HoleStart {
 		return nil, nil, ErrUnsafePath
 	}
-	before, err := originalHoles(src)
+	if !validLeafTactic(tactic) {
+		return nil, nil, ErrLeafRejected
+	}
+	before, commands, err := leafLayout(src)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -612,9 +641,18 @@ func checkedSplice(src []byte, o LeafObligation, tactic string) ([]byte, []holeS
 		return nil, nil, ErrInvalid
 	}
 	assembled := spliceLeaf(src, o, tactic)
-	delta := len(tactic) - (o.HoleEnd - o.HoleStart)
-	after, err := originalHoles(assembled)
-	if err != nil || len(after) != len(before)-1 || !bytes.Equal(assembled[:o.HoleStart], src[:o.HoleStart]) || !bytes.Equal(assembled[o.HoleEnd+delta:], src[o.HoleEnd:]) {
+	if assembled == nil {
+		return nil, nil, ErrLeafRejected
+	}
+	delta := len(assembled) - len(src)
+	for _, edge := range []int{o.HoleStart, o.HoleEnd + delta} {
+		if edge > 0 && edge < len(assembled) && oneOf(string(assembled[edge-1:edge+1]), "--", "/-", "-/") {
+			return nil, nil, ErrLeafRejected
+		}
+	}
+	after, nextCommands, err := leafLayout(assembled)
+	if err != nil || !slices.Equal(commands, nextCommands) || len(after) != len(before)-1 ||
+		!bytes.Equal(assembled[:o.HoleStart], src[:o.HoleStart]) || !bytes.Equal(assembled[o.HoleEnd+delta:], src[o.HoleEnd:]) {
 		return nil, nil, ErrLeafRejected
 	}
 	for j, h := range before {
@@ -720,7 +758,7 @@ func isolatedLeaf(o LeafVerifyOptions) (leafCheck, error) {
 	telescope := header[t[kind+1].end:t[colon].start]
 	goal := header[t[colon].end:t[len(t)-2].start]
 	check.expected = []byte(imports + "def V6Expected " + telescope + " : Prop := (" + goal + ")\n")
-	isolated := strings.TrimSpace(header) + "\n  " + o.CandidateTactic + "\n"
+	isolated := strings.TrimSpace(header) + "\n  " + indentLeaf(o.CandidateTactic, 2) + "\n"
 	for _, source := range []string{isolated, string(check.expected)} {
 		if n, bad := verifier.ScanStaticForbidden(source); n != 0 || len(bad) != 0 {
 			return check, ErrLeafRejected
@@ -812,6 +850,17 @@ func verifyBranchLeaf(ctx context.Context, o LeafVerifyOptions, g leafScreen, co
 	}
 	files := maps.Clone(snapshot.Files)
 	files[ob.SourceFile] = assembled
+	// The declaration parser returns stable SolutionKey order. Only proof
+	// contents and source positions may change, never declaration identities.
+	next, err := solutionDeclarations(files)
+	if err != nil || len(next) != len(decls) {
+		return out, ErrLeafRejected
+	}
+	for i, d := range decls {
+		if d.File != next[i].File || d.Name != next[i].Name || d.Kind != next[i].Kind || d.Visibility != next[i].Visibility {
+			return out, ErrLeafRejected
+		}
+	}
 	screened, err := g.assembled(ctx, g.opts, files)
 	if err != nil {
 		return out, err
@@ -826,6 +875,9 @@ func verifyBranchLeaf(ctx context.Context, o LeafVerifyOptions, g leafScreen, co
 		return out, ErrLeafRejected
 	}
 	axioms = append(slices.Clone(axioms), more...)
+	if len(axioms) == 0 {
+		axioms = []string{}
+	}
 	slices.Sort(axioms)
 	out.Receipt = LeafAuditReceipt{
 		SchemaVersion: LeafAuditReceiptSchema, RunID: o.RunID, CallID: o.CallID, Round: o.Round,

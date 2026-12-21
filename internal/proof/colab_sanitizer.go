@@ -72,8 +72,8 @@ func loadPrivateHashes(path string, defaultPath bool) (PrivateHashes, error) {
 	if err != nil || !valid(opened) || !os.SameFile(before, opened) {
 		return nil, errDenylist
 	}
-	raw, err := io.ReadAll(f)
-	if err != nil || !utf8.Valid(raw) {
+	raw, err := io.ReadAll(io.LimitReader(f, toolLimit+1))
+	if err != nil || len(raw) > toolLimit || !utf8.Valid(raw) {
 		return nil, errDenylist
 	}
 	// TextIOWrapper defaults to universal newlines. Only blank lines are
@@ -96,16 +96,20 @@ func loadPrivateHashes(path string, defaultPath bool) (PrivateHashes, error) {
 }
 
 func privateNormalize(text string) (string, error) {
+	if len(text) > toolLimit || !utf8.ValidString(text) {
+		return "", ErrColabPrivacy
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "python3", "-I", "-S", "-c", `import sys, unicodedata; sys.stdout.write(unicodedata.normalize("NFKC", sys.stdin.read()).casefold())`)
 	cmd.Env = []string{"LC_ALL=C.UTF-8"}
 	cmd.Stdin = strings.NewReader(text)
-	out, err := cmd.Output()
-	if err != nil || !utf8.Valid(out) || len(out) == 0 && text != "" {
+	out := &toolOutput{remaining: toolLimit, cancel: cancel}
+	cmd.Stdout, cmd.Stderr = outputStream{out, true}, outputStream{out, false}
+	if err := cmd.Run(); err != nil || out.overflow || !utf8.Valid(out.stdout.Bytes()) || out.stdout.Len() == 0 && text != "" {
 		return "", ErrColabPrivacy
 	}
-	return string(out), nil
+	return out.stdout.String(), nil
 }
 
 func (hashes PrivateHashes) check(text string) error {
@@ -466,18 +470,20 @@ func (s *leanSanitizer) binders(start, end int) error {
 			i = t.mate + 1
 			continue
 		}
-		colon := s.find(i, end, ":", "∈")
-		if i == colon {
+		// Domains and bounds, like types, refer to the enclosing scope. In
+		// particular neither `in` nor the set in `∑ i in s` is a binder.
+		sep := s.find(i, end, ":", "in", "∈", "∉", "<", ">", "≤", "≥", "≠", "=", "⊆", "⊂", "⊇", "⊃", "∣")
+		if i == sep {
 			return ErrColabPrivacy
 		}
 		hyp := false
-		if colon < end {
-			if err := s.expr(colon+1, end); err != nil {
+		if sep < end {
+			if err := s.expr(sep+1, end); err != nil {
 				return err
 			}
-			hyp = s.find(colon+1, end, "=", "<", ">", "≤", "≥", "≠", "↔", "∧", "∨", "¬", "True", "False") < end
+			hyp = s.tokens[sep].text == ":" && s.find(sep+1, end, "=", "<", ">", "≤", "≥", "≠", "↔", "∧", "∨", "¬", "True", "False") < end
 		}
-		for j := i; j < colon; j++ {
+		for j := i; j < sep; j++ {
 			if err := s.bind(j, hyp); err != nil {
 				return err
 			}

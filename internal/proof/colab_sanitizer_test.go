@@ -79,6 +79,25 @@ func TestColabPrivateHashFiles(t *testing.T) {
 	}
 }
 
+func TestColabPrivateInputAndNormalizationLimits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "denylist")
+	prefix := digest([]byte("sensitive")) + "\n#"
+	data := prefix + strings.Repeat("x", toolLimit-len(prefix))
+	writeTest(t, path, []byte(data))
+	_, err := LoadPrivateHygieneHashes(path)
+	must(t, err)
+	writeTest(t, path, []byte(data+"x"))
+	if _, err := LoadPrivateHygieneHashes(path); !errors.Is(err, errDenylist) {
+		t.Fatal("oversize denylist accepted", err)
+	}
+	// NFKC contracts fullwidth letters; casefold expands dotted capital I.
+	for _, text := range []string{strings.Repeat("Ａ", toolLimit/3+1), strings.Repeat("İ", toolLimit/2)} {
+		if out, err := privateNormalize(text); !errors.Is(err, ErrColabPrivacy) || out != "" {
+			t.Fatalf("normalizer quota: input=%d output=%d err=%v", len(text), len(out), err)
+		}
+	}
+}
+
 func TestColabDenylistPythonParity(t *testing.T) {
 	text := "ﬁeld ＡＢＣ Straße İSTANBUL АБВ КИР_са Е\u0308ЖИК foo-xy-z_ЯЯ ﬁ_AB-Straße" // mixed alphabets and lengths
 	normalized, err := privateNormalize(text)
@@ -152,6 +171,10 @@ func TestColabLeanScopeAndClosedLanguage(t *testing.T) {
 		{"import Mathlib.Analysis.Real.Sqrt\nopen Real\ntheorem root (x : ℝ) : Real.sqrt x = Real.sqrt x := by", "import Mathlib.Analysis.Real.Sqrt\nopen Real\ntheorem ar_goal_0 (v0 : ℝ) : Real.sqrt v0 = Real.sqrt v0 := by"},
 		{"open scoped BigOperators\ntheorem n (m : ℕ) (z : Fin m → ℝ) : (∑ i : Fin m, z i) ≤ 0 := by", "open scoped BigOperators\ntheorem ar_goal_0 (v0 : ℕ) (v1 : Fin v0 → ℝ) : (∑ v2 : Fin v0, v1 v2) ≤ 0 := by"},
 		{"theorem foo (privateX : Nat) (v0 : Nat) : privateX = v0 := by", "theorem ar_goal_0 (v0 : Nat) (v1 : Nat) : v0 = v1 := by"},
+		{"theorem n (s : Finset ℕ) : (∑ i in s, i) ≥ 0 := by", "theorem ar_goal_0 (v0 : Finset ℕ) : (∑ v1 in v0, v1) ≥ 0 := by"},
+		{"theorem n (s : Finset ℕ) : (∏ s ∈ s, s) ≥ 0 := by", "theorem ar_goal_0 (v0 : Finset ℕ) : (∏ v1 ∈ v0, v1) ≥ 0 := by"},
+		{"theorem n : ∀ ε > 0, ∃ δ ≤ ε, δ < ε := by", "theorem ar_goal_0 : ∀ v0 > 0, ∃ v1 ≤ v0, v1 < v0 := by"},
+		{"theorem n (x : ℝ) : ∀ x ≥ x, x ≥ 0 := by", "theorem ar_goal_0 (v0 : ℝ) : ∀ v1 ≥ v0, v1 ≥ 0 := by"},
 	}
 	for _, tc := range positive {
 		got, m, err := SanitizeLean(tc.in, a)
@@ -168,6 +191,11 @@ func TestColabLeanScopeAndClosedLanguage(t *testing.T) {
 	for _, bad := range []string{"v0", "h99", "ar_goal_0", "(∀ privateX : Nat, privateX = privateX) ∧ privateX = 0", "Real.not_a_symbol", "privateRoot.sqrt", "\"raw\"", "'a'", "s!\"{True}\"", "r#\"hidden\"#", "«hidden»", "#eval True", "#check Nat", "#print Nat", "run_cmd", "elab", "macro", "syntax", "initialize", "@[extern]", "implemented_by", "unsafe", "partial", "axiom", "file:///tmp/private", "../private", "/tmp/private", "/- truncated", "\u202e", "₀private", "notAllowed", "/-- comment -/ forbidden"} {
 		if _, _, err := SanitizeLean("theorem n : "+bad+" := by", a); err == nil {
 			t.Fatal("leak", bad)
+		}
+	}
+	for _, bad := range []string{"(∑ i in privateSet, i) = 0", "∀ ε > hiddenBound, ε > 0", "∀ ε > ε, True", "(∑ i in i, i) = 0", "∀ ε >, True"} {
+		if _, _, err := SanitizeLean("theorem n : "+bad+" := by", a); err == nil {
+			t.Fatal("invalid or unbound domain", bad)
 		}
 	}
 	for _, prefix := range []string{"open Secret", "import Private", "import Mathlib.Secret", "open Real.Secret", "import Challenge", "open Mathlib.Forged"} {

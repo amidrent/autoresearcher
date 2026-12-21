@@ -129,6 +129,65 @@ func TestLeafStructuredDiagnosticsAndSpanIdentity(t *testing.T) {
 	}
 }
 
+func TestLeafRejectsCommentsAndCommandsBeforeCompilation(t *testing.T) {
+	src := "import Challenge\ntheorem answer : True := by sorry; exact False\n"
+	o := leafOptions(t, t.TempDir(), src, leafHeader, 0)
+	bad := []string{"trivial -- ", "trivial /- ", "trivial -/", "trivial /- note -/", "trivial\n#exit", "trivial\n@[simp]",
+		"trivial\n@ [simp]", "trivial\nend", "trivial\ntheorem bogus : True := trivial"}
+	for _, keyword := range strings.Fields(`#check #print #eval #reduce #guard #lint private protected public nonrec
+		lemma def abbrev example instance structure class inductive axiom opaque namespace section open variable universe
+		import export attribute set_option local scoped macro syntax elab notation infix prefix postfix declare_syntax_cat
+		run_cmd initialize deriving`) {
+		bad = append(bad, "trivial\n  "+keyword)
+	}
+	for _, tactic := range bad {
+		o.CandidateTactic = tactic
+		out, err := VerifyBranchLeaf(t.Context(), o)
+		if !errors.Is(err, ErrLeafRejected) || out.AttemptedCompile || out.AssembledSource != nil {
+			t.Errorf("accepted or attempted %q: %v", tactic, err)
+		}
+	}
+	if string(readTest(t, leafPath(o.Screen.RunRoot))) != src {
+		t.Fatal("rejected tactic mutated the branch")
+	}
+}
+
+func TestLeafRejectsTokensFormedAcrossSplice(t *testing.T) {
+	for _, tc := range []struct{ tactic, suffix string }{{"trivial -", "- exact False"}, {"trivial @", "[simp]"}} {
+		src := []byte(leafHeader + " sorry" + tc.suffix + "\n")
+		start := bytes.Index(src, []byte("sorry"))
+		ob := LeafObligation{HoleStart: start, HoleEnd: start + len("sorry"), SourceSHA256: digest(src)}
+		if _, _, err := checkedSplice(src, ob, tc.tactic); !errors.Is(err, ErrLeafRejected) {
+			t.Errorf("accepted joined token %q: %v", tc.tactic+tc.suffix, err)
+		}
+	}
+}
+
+func TestLeafMultilineLayoutAndEmptyAxioms(t *testing.T) {
+	o := leafOptions(t, t.TempDir(), sharedLeaf, leafHeader, 0)
+	model := "```lean4\ntheorem ar_goal_0 : True := by\n  have h : True := by\n    trivial\n  exact h\n```"
+	body, _, err := candidateBody(model, SanitizeMap{})
+	must(t, err)
+	if body != "have h : True := by\n  trivial\nexact h" {
+		t.Fatalf("model block margin: %q", body)
+	}
+	o.CandidateTactic = body
+	want := strings.Replace(sharedLeaf, "sorry", "have h : True := by\n      trivial\n    exact h", 1)
+	out, err := verifyBranchLeaf(t.Context(), o, fixtureLeafGate(t, o), func(_ context.Context, _ LeafVerifyOptions, _ []byte, q leafCheck) ([]LeanDiagnostic, []string, error) {
+		if q.expected != nil && !bytes.Contains(q.files["Solution/ARLeaf.lean"], []byte("\n  have h : True := by\n    trivial\n  exact h\n")) {
+			t.Fatal("incorrect isolated indentation")
+		}
+		return nil, nil, nil
+	})
+	must(t, err)
+	if string(out.AssembledSource) != want || out.Receipt.SorryAfter != 1 || out.Receipt.CandidateSHA256 != digest([]byte(o.CandidateTactic)) {
+		t.Fatalf("wrong multiline splice: %q", out.AssembledSource)
+	}
+	if out.Receipt.Axioms == nil || !bytes.Contains(canonical(t, out.Receipt), []byte(`"axioms":[]`)) {
+		t.Fatal("empty axiom set must be an array")
+	}
+}
+
 func TestLeafBothChecksAndPartialBranches(t *testing.T) {
 	separate := "import Challenge\ntheorem answer : True := by sorry\ntheorem later (x : ℝ) : x = x := by sorry\n"
 	letHeader := "theorem answer {α : Type} [Inhabited α] (x : α) : (let y := x; y) = x := by"
@@ -233,6 +292,8 @@ func TestLeafRealDomainB(t *testing.T) {
 		{"single", oneLeaf, leafHeader, "trivial"},
 		{"diagnostic", oneLeaf, leafHeader, "exact False"},
 		{"same", sharedLeaf, leafHeader, "trivial"},
+		{"multiline", sharedLeaf, leafHeader, "have h : True := by\n  trivial\nexact h"},
+		{"inline-multiline", oneLeaf, leafHeader, "have h : True := by\n  trivial\nexact h"},
 		{"separate", oneLeaf + "theorem later : True := by sorry\n", leafHeader, "trivial"},
 		{"post-splice", "import Challenge\ntheorem answer : False := by sorry\n", leafHeader, "trivial"},
 		{"instance", letHeader + " sorry\n", letHeader, "rfl"},
@@ -329,6 +390,118 @@ func TestLeafProverDeterministicRepairReuseAndPublication(t *testing.T) {
 	}
 }
 
+func TestLeafWatchdogStopsBeforeCompletionAndAllowsProvedFallback(t *testing.T) {
+	f := newPortfolioFixture(t)
+	r := colabRigForRun(t, "", "run", f.root, f.auth)
+	r.c.matrix.CUPolicy.PollIntervalSec = 1
+	r.batches = [][]string{{"sorry", "trivial"}}
+	stopped := make(chan struct{})
+	r.c.invoke = func(ctx context.Context, op string, args ...string) ([]byte, error) {
+		raw, err := r.invoke(ctx, op, args...)
+		if op == "stop" {
+			close(stopped)
+		}
+		return raw, err
+	}
+	o := leafOptions(t, f.root, oneLeaf, leafHeader, 0)
+	limit, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	p := &LeafProver{controller: r.c, allow: colabTestAllowlist(), hashes: PrivateHashes{}}
+	p.verify = func(ctx context.Context, _ LeafVerifyOptions) (LeafVerifyResult, error) {
+		// Force the next real watchdog tick over the cap, then hold the local
+		// compiler open until GPU teardown has started, not merely cancellation.
+		r.mu.Lock()
+		r.now = r.now.Add(180 * time.Second)
+		r.balance -= 29700
+		r.mu.Unlock()
+		select {
+		case <-stopped:
+		case <-limit.Done():
+			t.Fatal("GPU stop blocked behind verification")
+		}
+		rows, err := r.events()
+		must(t, err)
+		if len(rows) != 1 || rows[0].Phase != "intent" {
+			t.Fatal("premature settlement", rows)
+		}
+		<-ctx.Done()
+		return LeafVerifyResult{AttemptedCompile: true}, ctx.Err()
+	}
+	if _, err := p.Prove(limit, o); !errors.Is(err, ErrColabBudget) || limit.Err() != nil {
+		t.Fatal("missing watchdog cause", err)
+	}
+	if err := p.Close(); !errors.Is(err, ErrColabBudget) {
+		t.Fatal(err)
+	}
+	rows, err := r.events()
+	must(t, err)
+	if len(rows) != 3 || rows[0].Phase != "intent" || rows[1].Phase != "complete" || rows[2].Phase != "session_settled" ||
+		rows[1].CallID != o.CallID || rows[1].CandidatesReturned != 16 || rows[1].CandidatesStaticallyRejected != 1 ||
+		rows[1].CandidatesAttemptedCompile != 1 || rows[1].CandidatesVerified != 0 || rows[1].SessionCUMilli != 0 ||
+		rows[2].SessionCUMilli != 29700 || string(readTest(t, leafPath(f.root))) != oneLeaf {
+		t.Fatal("watchdog trace", rows)
+	}
+	entries, err := VerifyRunLedger(f.root, f.auth.Policy, "run")
+	must(t, err)
+	if len(entries) != 4 || entries[2].Event != "open_prover_attempt" || entries[2].ArtifactSHA256 != rows[1].EventDigest() ||
+		entries[3].Event != "colab_session_settled" || entries[3].ArtifactSHA256 != rows[2].EventDigest() {
+		t.Fatal("incorrect signed commitments", entries)
+	}
+	models, err := ColabAttributions(f.root, f.auth, "run")
+	must(t, err)
+	if len(models) != 1 || models[0].Calls != 1 || models[0].VerifiedLeaves != 0 || models[0].CumulativeCUMilli != 29700 {
+		t.Fatal(models)
+	}
+	f.g.Provenance.OpenProverModels = models
+	must(t, CommitGeneration(f.root, f.auth, f.g))
+	sealed, err := VerifyProvenance(f.root, f.auth.Policy)
+	must(t, err)
+	if sealed.Status != "proved" || !reflect.DeepEqual(sealed.OpenProverModels, models) {
+		t.Fatal("lost failed attempt on cloud fallback")
+	}
+}
+
+func TestLeafAttemptClosesOnGenerationAndVerifierErrors(t *testing.T) {
+	for _, failure := range []string{"generate", "verify"} {
+		t.Run(failure, func(t *testing.T) {
+			r := newColabRig(t, "", "run-failure")
+			o := leafOptions(t, r.c.opts.RunRoot, oneLeaf, leafHeader, 0)
+			r.batches = [][]string{{"trivial"}}
+			want, returned, compiled := errColabCLI, 0, 0
+			if failure == "generate" {
+				r.c.invoke = func(ctx context.Context, op string, args ...string) ([]byte, error) {
+					if op == "download" {
+						return nil, errColabCLI
+					}
+					return r.invoke(ctx, op, args...)
+				}
+			} else {
+				want, returned, compiled = ErrUnsafePath, 16, 1
+			}
+			p := &LeafProver{controller: r.c, allow: colabTestAllowlist(), hashes: PrivateHashes{}}
+			p.verify = func(context.Context, LeafVerifyOptions) (LeafVerifyResult, error) {
+				return LeafVerifyResult{AttemptedCompile: true}, ErrUnsafePath
+			}
+			if _, err := p.Prove(t.Context(), o); !errors.Is(err, want) {
+				t.Fatal(err)
+			}
+			r.advance(time.Second)
+			must(t, p.Close())
+			rows, err := r.events()
+			must(t, err)
+			if len(rows) != 3 || rows[1].Phase != "complete" || rows[1].CandidatesVerified != 0 || rows[1].CandidatesReturned != returned ||
+				rows[1].CandidatesAttemptedCompile != compiled || rows[1].CandidatesStaticallyRejected != 0 || rows[1].SessionCUMilli != 0 {
+				t.Fatal(rows)
+			}
+			_, err = ColabAttributions(r.c.opts.RunRoot, r.c.opts.Authority, r.c.opts.Problem.RunID)
+			must(t, err)
+			must(t, r.c.Start(t.Context(), "nextcall1"))
+			r.advance(time.Second)
+			must(t, r.c.Close())
+		})
+	}
+}
+
 func TestLeafProverCheck2FailureRepairBoundAndInputRace(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		r := newColabRig(t, "", "run-bounded")
@@ -369,7 +542,11 @@ func TestLeafProverCheck2FailureRepairBoundAndInputRace(t *testing.T) {
 		r.advance(time.Minute)
 		must(t, p.Close())
 		if changed {
-			must(t, ReconcileEgressRecords(c.opts.RunRoot, c.opts.Authority, c.opts.Problem.RunID))
+			rows, err := r.events()
+			must(t, err)
+			if len(rows) != 3 || rows[1].Phase != "complete" || rows[1].CandidatesVerified != 0 || rows[1].CandidatesAttemptedCompile != 1 {
+				t.Fatal("failed publication must not need recovery", rows)
+			}
 		}
 		models, err := ColabAttributions(c.opts.RunRoot, c.opts.Authority, c.opts.Problem.RunID)
 		must(t, err)

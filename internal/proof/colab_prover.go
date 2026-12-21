@@ -172,11 +172,18 @@ func (c *ColabCUController) runCLI(ctx context.Context, op string, args ...strin
 	if !os.SameFile(st, c.binary) || st.Sys().(*syscall.Stat_t).Ctim != c.binary.Sys().(*syscall.Stat_t).Ctim {
 		return nil, ErrUnsafePath
 	}
+	home := os.Getenv("HOME")
+	if home == "" {
+		home, err = ownerHomeDir(strconv.Itoa(os.Geteuid()))
+		if err != nil {
+			return nil, err
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/proc/self/fd/3", append([]string{op}, args...)...)
 	cmd.ExtraFiles = []*os.File{f}
-	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "PYTHONNOUSERSITE=1", "HOME=" + os.Getenv("HOME")}
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "PYTHONNOUSERSITE=1", "HOME=" + home}
 	for key, v := range c.matrix.Transport.AssignEnv {
 		cmd.Env = append(cmd.Env, key+"="+v)
 	}

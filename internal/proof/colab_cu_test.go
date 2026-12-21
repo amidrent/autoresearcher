@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -38,14 +39,19 @@ type colabRig struct {
 func newColabRig(t *testing.T, host, id string) *colabRig {
 	t.Helper()
 	root := t.TempDir()
-	if host == "" {
-		host = t.TempDir()
-	}
 	auth := testAuthority(t)
 	must(t, InitProofLogs(root))
 	for _, event := range []RunLedgerEntry{{RunID: id, Event: "contributor_enrolled", Family: "openai", Role: "formalizer"}, {RunID: id, Event: "epoch_reserved", Epoch: 1, Role: "blueprint_portfolio"}} {
 		_, err := AppendRunLedger(root, auth, event)
 		must(t, err)
+	}
+	return colabRigForRun(t, host, id, root, auth)
+}
+
+func colabRigForRun(t *testing.T, host, id, root string, auth Authority) *colabRig {
+	t.Helper()
+	if host == "" {
+		host = t.TempDir()
 	}
 	repo, err := filepath.Abs("../..")
 	must(t, err)
@@ -280,6 +286,20 @@ func TestColabCLIClosedParsingAndPins(t *testing.T) {
 	c.opts.ColabBinary = "colab"
 	if _, err := c.command(t.Context(), "usage"); err == nil {
 		t.Fatal("PATH CLI")
+	}
+}
+
+func TestColabCLIResolvesMissingHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	home, err := ownerHomeDir(strconv.Itoa(os.Geteuid()))
+	must(t, err)
+	path := filepath.Join(t.TempDir(), "colab")
+	must(t, os.WriteFile(path, []byte("#!/bin/sh\nprintf '%s' \"$HOME\"\n"), 0700))
+	c := &ColabCUController{matrix: pinnedMatrix, opts: ColabOptions{ColabBinary: path}}
+	raw, err := c.command(t.Context(), "usage")
+	must(t, err)
+	if string(raw) != home {
+		t.Fatal("CLI did not inherit the account home")
 	}
 }
 
@@ -525,6 +545,20 @@ func TestColabWatchdogControlsProvisioning(t *testing.T) {
 	rows, err := r.events()
 	must(t, err)
 	if len(rows) != 1 || rows[0].EffectiveDtype != "uninitialized" || rows[0].SessionCUMilli <= 0 {
+		t.Fatal(rows)
+	}
+}
+
+func TestColabUninitializedZeroElapsedSettlement(t *testing.T) {
+	r := newColabRig(t, "", "run-zero-elapsed")
+	r.initErr = true
+	if err := r.c.Start(t.Context(), "call0001"); !errors.Is(err, errColabCLI) {
+		t.Fatal(err)
+	}
+	rows, err := r.events()
+	must(t, err)
+	if len(rows) != 1 || rows[0].Phase != "session_settled" || rows[0].EffectiveDtype != "uninitialized" ||
+		rows[0].ElapsedSec != 0 || rows[0].SessionCUMilli != 1 || rows[0].Validate() != nil || r.state(t).CompletedSessionsMCU != 1 {
 		t.Fatal(rows)
 	}
 }

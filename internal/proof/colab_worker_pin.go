@@ -2,7 +2,7 @@ package proof
 
 import "fmt"
 
-const ColabWorkerScriptSHA256 = "87eb7c4c28b4450afafe1b590c56ebf96c04db9b95945fef3e776d45279c7020"
+const ColabWorkerScriptSHA256 = "befd2f6d576134672adcd8332c8fb8c9f856a384109dab23f211d5bc77c7e28d"
 
 func init() { colabWorkerScriptSHA256 = ColabWorkerScriptSHA256 }
 

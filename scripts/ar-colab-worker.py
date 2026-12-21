@@ -55,7 +55,8 @@ def initialize(config):
     os.environ["VLLM_NO_USAGE_STATS"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
-    subprocess.run(["uv", "pip", "install", "--python", sys.executable, "vllm==0.35.0"], check=True)
+    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    subprocess.run(["uv", "pip", "install", "-q", "--python", sys.executable, "vllm==0.35.0"], check=True)
     import torch
     from vllm import LLM, SamplingParams
 
