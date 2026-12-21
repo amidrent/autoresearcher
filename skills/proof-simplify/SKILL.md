@@ -53,11 +53,55 @@ snapshot has drifted, stop. Apply only justified findings in the writable Soluti
 Do not claim a kernel result. The controller freezes your edits and independently runs the comparator and
 leanchecker in the offline sandbox. Failure retains the last verified generation.
 
+## 3. Tier-2 private-only structural folding (unconditional)
+
+For every Tier-2 proof (including entry `SolutionLOC > 300`, `CaseSplitCount >= 12` or
+`RepetitionGroupCount > 0`) both roles must actively look for private-only structural folding, not just
+cosmetic edits:
+
+- Inline trivial single-use `private` helpers at their call sites.
+- Factor repeated algebraic or inequality proof blocks into shared `private lemma`s.
+- Upgrade verbose arithmetic tactic chains to `grind`, `nlinarith`, `positivity` or an existing Mathlib lemma
+  when it preserves the statement and does not increase tactic-chain or combinator counts.
+- Private declarations may be added, inlined, folded, factored or removed freely. All non-private
+  declarations are mechanically protected: the controller fingerprints every non-private declaration
+  and its effective public type, including every transitively referenced `private` data declaration
+  (`def`, `abbrev`, `structure`, `class`, `inductive`, `instance`, `opaque`), private declarations
+  referenced by its active context, and the type header (never the proof body) of any
+  `private theorem`/`private lemma` referenced by that effective public interface, and rejects any
+  drift. Escaped Lean identifiers are compared by canonical components (`«pair».fst` references
+  `pair`, while `«a.b».c` does not reference `a`), and a leading `_root_` qualification is ignored
+  (`_root_.Solution.Input` references `Solution.Input`). Identifiers inside Lean interpolated strings
+  (`s!"{tag}"`, `m!"..."`, `f!"..."`) are part of the dependency closure; ordinary string literals
+  are not treated as code. A theorem/lemma type header is closed-world: when
+  no top-level `:=` exists or any unparenthesized binding, branch, lambda or tactic introducer
+  (`let`, `letI`, `have`, `suffices`, `match`, `fun`, `λ`, `do`, `by`, `where`, `|`) appears before
+  the first top-level `:=`, the entire normalized declaration span is frozen. Parenthesized or
+  bracketed type expressions remain eligible for proof-body simplification. Private proof helpers
+  (`private theorem`/`private lemma`) used only inside proof bodies remain freely foldable.
+- Scoped context outside declaration bodies (`variable`, `variables`, `universe`, `universes`,
+  `open`, `namespace`, `end`, `section`, `attribute`, `local`, `scoped`, `set_option`, `notation`,
+  `macro`, `syntax`, `infix`, `infixl`, `infixr`, `prefix`, `postfix`, `include`, `omit`) is frozen
+  as an active context stack per protected declaration and checked at that declaration's start line.
+  Changing, adding or removing context is rejected even when declaration text is unchanged. Within
+  one open scope, repeated identical persistent `open` directives are normalized as a deduplicated
+  ordered set, so pruning a duplicate persistent `open` in the same scope is allowed; removing a
+  unique `open`, reordering distinct opens or moving a declaration across an `open` boundary is
+  rejected. A top-level directive ending in `in` is command-local: it applies only to the immediate
+  next declaration or command, is never pushed into the persistent stack, is consumed by that
+  command (including an intervening non-`in` context command such as `open Nat`), and shifting it
+  onto another declaration is rejected. An `open` governed by a pending command-local directive is
+  never deduplicated against an earlier `open` in the same scope.
+
 ## Unconditional anti-golf rules (both roles, every file)
 
 - Every added or modified line must be **at most 120 characters**, even if the file already has longer lines.
 - Never compress tactics with `<;>` or single-line `;` chains. Neither count may increase.
-- Do not rename, privatize or inline `TargetDecl` or public theorems/lemmas it references. Preserve their uses.
+- Never add, delete, rename, move, privatize or mutate any non-private declaration. This covers EVERY
+  declaration kind (`theorem`, `lemma`, `def`, `abbrev`, `structure`, `class`, `inductive`, `instance`,
+  `opaque`), including inferred-type bodies, signatures and structure/class members. Public theorem/lemma
+  signatures and public declaration bodies must remain unchanged after comment and whitespace normalization.
+  Do not add new public helpers; preserve all public references including `TargetDecl`.
 - A promotion requires at least one applied finding with a real non-comment change. Blank-line, comment-only
   and formatting-only changes do not qualify. Do not shorten names or delete explanations to meet a metric.
 - Improve Solution LOC strictly, or reduce declaration count without increasing LOC. Challenge lines never count.
