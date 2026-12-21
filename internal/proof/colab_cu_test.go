@@ -107,7 +107,7 @@ func (r *colabRig) invoke(ctx context.Context, op string, args ...string) ([]byt
 		if err != nil || Decode(raw, &lease) != nil || lease.State != "creating" || !lease.matches(r.preNew) {
 			return fail("new preceded creating lease")
 		}
-		if other, err := r.c.acquire(); !errors.Is(err, ErrColabBusy) {
+		if other, err := r.c.acquire(true); !errors.Is(err, ErrColabBusy) {
 			if other != nil {
 				other.close()
 			}
@@ -600,7 +600,7 @@ func TestColabStopIndependentOfCancellationAndSessionFailure(t *testing.T) {
 // new, before the first watchdog poll (and before any inference intent).
 func (r *colabRig) crashAfterNew(t *testing.T) colabLease {
 	t.Helper()
-	a, err := r.c.acquire()
+	a, err := r.c.acquire(true)
 	must(t, err)
 	s, err := r.c.reserve(t.Context(), a, "cli_flag", "crash001", 0)
 	must(t, err)
@@ -618,6 +618,41 @@ func (r *colabRig) crashAfterNew(t *testing.T) colabLease {
 	must(t, s.stage.Close())
 	must(t, a.close())
 	return s.lease
+}
+
+func TestColabIdleRecoveryMissingStateDir(t *testing.T) {
+	parent := t.TempDir()
+	must(t, os.Chmod(parent, 0500))
+	r := newColabRig(t, filepath.Join(parent, "state"), "run-idle")
+	check := func(want error) {
+		t.Helper()
+		if err := r.c.ReconcileOrphans(t.Context()); !errors.Is(err, want) {
+			t.Errorf("ReconcileOrphans: got %v, want %v", err, want)
+		}
+		if err := r.c.Close(); !errors.Is(err, want) {
+			t.Errorf("idle Close: got %v, want %v", err, want)
+		}
+		if len(r.calls) != 0 {
+			t.Fatalf("unexpected Colab calls: %v", r.calls)
+		}
+	}
+	check(nil)
+	entries, err := os.ReadDir(parent)
+	must(t, err)
+	if len(entries) != 0 {
+		t.Fatalf("idle recovery wrote to the read-only parent: %v", entries)
+	}
+
+	must(t, os.Chmod(parent, 0700))
+	must(t, os.Symlink(t.TempDir(), r.c.stateDir))
+	check(ErrUnsafePath)
+
+	// Even before the first lease exists, respect a concurrent provisioner.
+	r.c.stateDir = filepath.Join(parent, "account")
+	a, err := r.c.acquire(true)
+	must(t, err)
+	defer a.close()
+	check(ErrColabBusy)
 }
 
 func TestColabFirstPollCrashTeardownOnlyOnce(t *testing.T) {
@@ -659,7 +694,7 @@ func TestColabSettlementCrashJournal(t *testing.T) {
 			r := newColabRig(t, "", "run-journal")
 			l := r.crashAfterNew(t)
 			r.advance(120 * time.Second)
-			a, err := r.c.acquire()
+			a, err := r.c.acquire(true)
 			must(t, err)
 			d, err := openStage(r.c.opts.RunRoot, false)
 			must(t, err)

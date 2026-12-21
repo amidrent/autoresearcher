@@ -437,8 +437,17 @@ func NewColabCUController(o ColabOptions) (*ColabCUController, error) {
 	return &ColabCUController{opts: o, matrix: pinnedMatrix, stateDir: filepath.Join(home, ".local/state/autoresearcher"), now: time.Now}, nil
 }
 
-func (c *ColabCUController) acquire() (*accountLock, error) {
-	d, err := pinDir(c.stateDir, true, false)
+func (c *ColabCUController) acquire(create bool) (*accountLock, error) {
+	d, err := pinDir(c.stateDir, create, false)
+	if !create && errors.Is(err, fs.ErrNotExist) {
+		// No account directory means no leases. Otherwise lock even an
+		// empty directory to serialize with the first reservation.
+		return nil, nil
+	}
+	if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+		// O_NOFOLLOW with O_DIRECTORY rejects symlinks as ENOTDIR on Linux.
+		return nil, ErrUnsafePath
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -472,8 +481,12 @@ func (c *ColabCUController) ReconcileOrphans(_ context.Context) error {
 			return ErrColabBusy
 		}
 	}
-	a, err := c.acquire()
-	if err != nil {
+	return c.reconcileExisting()
+}
+
+func (c *ColabCUController) reconcileExisting() error {
+	a, err := c.acquire(false)
+	if err != nil || a == nil {
 		return err
 	}
 	return errors.Join(c.reconcileLocked(a), a.close())
@@ -711,7 +724,7 @@ func (c *ColabCUController) start(ctx context.Context, callID string) (*colabSes
 		return c.active, nil
 	}
 	o := c.opts
-	a, err := c.acquire()
+	a, err := c.acquire(true)
 	if err != nil {
 		return nil, err
 	}
@@ -744,7 +757,7 @@ func (c *ColabCUController) start(ctx context.Context, callID string) (*colabSes
 	// failure. Every new attempt repeats the assignment and budget guards.
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
-			a, err = c.acquire()
+			a, err = c.acquire(true)
 			if err != nil {
 				return nil, err
 			}
@@ -1034,9 +1047,5 @@ func (c *ColabCUController) Close() error {
 		c.active = nil
 		return result
 	}
-	a, err := c.acquire()
-	if err != nil {
-		return err
-	}
-	return errors.Join(c.reconcileLocked(a), a.close())
+	return c.reconcileExisting()
 }
