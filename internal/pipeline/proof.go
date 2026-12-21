@@ -153,7 +153,7 @@ func (r *run) proof() error {
 	if r.meta.Stage4Mode == "" && !r.archival {
 		return errors.New("missing proof provenance")
 	}
-	if err := r.meta.checkFamilies(r.problem, r.policy); err != nil {
+	if err := r.meta.checkFamilies(r.problem, r.evidencePolicy()); err != nil {
 		return err
 	}
 	if err := r.proofArtifacts(); err != nil {
@@ -172,10 +172,11 @@ func (r *run) proof() error {
 func (r *run) signedProof(guard GuardState, metaHash, guardHash string) error {
 	var p proof.ProofProvenance
 	var err error
+	policy := r.evidencePolicy()
 	if r.lease != nil {
-		p, err = r.lease.VerifyProvenance(r.policy)
+		p, err = r.lease.VerifyProvenance(policy)
 	} else {
-		p, err = proof.VerifyProvenance(r.root.Name(), r.policy)
+		p, err = proof.VerifyProvenance(r.root.Name(), policy)
 	}
 	if err != nil {
 		return fmt.Errorf("proof provenance: %w", err)

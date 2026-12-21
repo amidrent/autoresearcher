@@ -393,7 +393,7 @@ func (d *PinnedDir) bindPortfolio(p *ProofProvenance, policy novelty.Policy, wav
 			}
 		}
 		if p.SchemaVersion == ProofProvenanceSchema {
-			return d.checkCommittedPlan(nil, waves, false)
+			return d.checkCommittedPlan(nil, nil, waves, false, p.Status == "proved")
 		}
 		return d.Verify()
 	}
@@ -436,9 +436,11 @@ func (d *PinnedDir) bindReviews(p *ProofProvenance, policy novelty.Policy, waves
 	if err != nil {
 		return err
 	}
+	maxEpoch := map[string]int{}
 	p.CriticReviewsSHA256 = ""
 	if len(manifest) != 0 {
 		for _, r := range reviews {
+			maxEpoch[r.LineageID] = max(maxEpoch[r.LineageID], r.WaveEpoch)
 			if r.Revision == 1 && manifest[fmt.Sprintf("%s/%s/%d_%s_r0.json", proofDir, criticDir, r.WaveEpoch, r.LineageID)] == "" {
 				return fmt.Errorf("%w: missing initial critic revision", ErrInvalid)
 			}
@@ -447,10 +449,11 @@ func (d *PinnedDir) bindReviews(p *ProofProvenance, policy novelty.Policy, waves
 	}
 	// A crash can occur between review publication and commitPlan. A
 	// completed reviewed run, however, cannot shed its entire snapshot.
-	return d.checkCommittedPlan(reviews, waves, len(reviews) > 0 && p.Status != "interrupted")
+	required := len(reviews) > 0 && p.Status != "interrupted"
+	return d.checkCommittedPlan(reviews, maxEpoch, waves, required, p.Status == "proved")
 }
 
-func (d *PinnedDir) checkCommittedPlan(reviews map[string]CriticReviewRecord, waves int, required bool) error {
+func (d *PinnedDir) checkCommittedPlan(reviews map[string]CriticReviewRecord, maxEpoch map[string]int, waves int, required, proved bool) error {
 	raw, err := d.ReadFile(planName, maxArtifact)
 	if !required && errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -468,7 +471,7 @@ func (d *PinnedDir) checkCommittedPlan(reviews map[string]CriticReviewRecord, wa
 			continue
 		}
 		r, ok := reviews[b.reviewDigest()]
-		if !ok || seen[b.LineageID] || r.LineageID != b.LineageID || !b.matchesReview(r, waves) {
+		if !ok || seen[b.LineageID] || r.LineageID != b.LineageID || !b.matchesReview(r, maxEpoch, waves, proved) {
 			return fmt.Errorf("%w: unbound blueprint branch %s", ErrInvalid, b.BranchID)
 		}
 		seen[b.LineageID] = true
@@ -479,16 +482,20 @@ func (d *PinnedDir) checkCommittedPlan(reviews map[string]CriticReviewRecord, wa
 	return nil
 }
 
-func (b BlueprintBranch) matchesReview(r CriticReviewRecord, waves int) bool {
+func (b BlueprintBranch) matchesReview(r CriticReviewRecord, maxEpoch map[string]int, waves int, proved bool) bool {
+	initialOK := oneOf(r.Verdict, "PASS", "INCONCLUSIVE_FALLBACK")
+	// A stopped run may have reserved another wave without reviewing this
+	// lineage yet. A proved run must derive replacements in its final wave.
+	current := r.WaveEpoch == maxEpoch[b.LineageID] && (!proved || r.WaveEpoch == waves)
 	switch {
 	case b.CriticReviewSHA256 != "":
-		return r.BranchID == b.BranchID && r.BlueprintSHA256 == b.CanonicalDigest()
+		return r.BranchID == b.BranchID && r.BlueprintSHA256 == b.CanonicalDigest() && (r.Revision == 1 || initialOK)
 	case b.ExhaustedPriorCriticSHA256 != "":
-		return r.WaveEpoch == waves && r.Revision == 1
+		return current && r.Revision == 1
 	case b.SplitParentCriticSHA256 != "":
 		// The parent may itself be an exhausted replacement, so its last
 		// reviewed branch ID need not equal the derived child's branch ID.
-		return r.WaveEpoch == waves && (r.BranchID == b.BranchID || r.Revision == 1)
+		return current && (r.Revision == 1 || (r.BranchID == b.BranchID && initialOK))
 	}
 	return false
 }
@@ -521,6 +528,9 @@ func (d *PinnedDir) bindEgress(p *ProofProvenance, waves int, ledger artifactLed
 	}
 	f, err := lockFile(d, egressName, os.O_RDONLY, syscall.LOCK_SH)
 	if errors.Is(err, fs.ErrNotExist) {
+		if _, err := d.root.Lstat(leafAuditDir); !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %s without %s", ErrInvalid, leafAuditDir, egressName)
+		}
 		p.ColabEgressSHA256 = ""
 		return state.checkTotals(p.OpenProverModels)
 	}

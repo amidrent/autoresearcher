@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -614,13 +615,26 @@ func TestResignedEgressTamper(t *testing.T) {
 	}
 }
 
-func (f *portfolioFixture) stop(t *testing.T, models []OpenProverAttribution) error {
+func TestLeafAuditDirectoryRequiresEgressLog(t *testing.T) {
+	f := newPortfolioFixture(t)
+	must(t, CommitGeneration(f.root, f.auth, f.g))
+	must(t, os.Mkdir(filepath.Join(f.root, proofDir, leafAuditDir), 0700))
+	if _, err := VerifyProvenance(f.root, f.auth.Policy); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty leaf audit directory without egress log: %v", err)
+	}
+}
+
+func (f *portfolioFixture) stop(t *testing.T, status string, waves int, models []OpenProverAttribution) error {
 	t.Helper()
-	f.event(t, RunLedgerEntry{Event: "recovery_interrupted", Epoch: 1})
+	if status == "interrupted" {
+		f.event(t, RunLedgerEntry{Event: "recovery_interrupted", Epoch: waves})
+	} else {
+		must(t, f.pin.WriteAtomic(proofDir+"/BARRIER_REPORT.md", []byte("# Barrier\nNo winner.\n")))
+	}
 	p := f.g.Provenance
-	p.Status, p.OpenProverModels = "interrupted", models
-	meta := generationMeta{ProverFamily: p.ProverFamily, ContributingFamilies: p.ContributingFamilies, Stage4Mode: p.Stage4Mode, Status: p.Status, WavesUsed: 1}
-	for name, data := range map[string][]byte{metaName: canonical(t, meta), guardName: canonical(t, generationGuard{Status: p.Status, WavesCompleted: 1}), graphName: f.g.ProofGraph} {
+	p.Status, p.OpenProverModels = status, models
+	meta := generationMeta{ProverFamily: p.ProverFamily, ContributingFamilies: p.ContributingFamilies, Stage4Mode: p.Stage4Mode, Status: p.Status, WavesUsed: waves}
+	for name, data := range map[string][]byte{metaName: canonical(t, meta), guardName: canonical(t, generationGuard{Status: p.Status, WavesCompleted: waves}), graphName: f.g.ProofGraph} {
 		must(t, f.pin.WriteAtomic(proofDir+"/"+name, data))
 	}
 	lock, err := AcquireRunMutationExclusive(f.root)
@@ -674,7 +688,7 @@ func TestPaidBeforeFirstIntentAndOrphanReceipts(t *testing.T) {
 				}
 				return
 			}
-			err := f.stop(t, models)
+			err := f.stop(t, "interrupted", 1, models)
 			if !oneOf(kind, "pre-inference", "orphan", "interrupted") {
 				if err == nil {
 					t.Fatal("invalid interruption sealed")
@@ -703,7 +717,7 @@ func TestRecoveryCanBindExistingCompleteAfterSettling(t *testing.T) {
 	settled := vectorSettlement(i)
 	f.record(t, settled)
 	f.event(t, RunLedgerEntry{Event: "open_prover_attempt", Role: "leaf-prover", Epoch: 1, ControllerTabID: i.SessionName, ArtifactSHA256: complete.EventDigest()})
-	must(t, f.stop(t, []OpenProverAttribution{vectorAttribution(settled, 1)}))
+	must(t, f.stop(t, "interrupted", 1, []OpenProverAttribution{vectorAttribution(settled, 1)}))
 	_, err := VerifyProvenance(f.root, f.auth.Policy)
 	must(t, err)
 }
@@ -735,48 +749,90 @@ func TestReusedSessionAndRepairRoundAccounting(t *testing.T) {
 	}
 }
 
-func (f *portfolioFixture) review(t *testing.T, b BlueprintBranch, revision int) string {
+func (f *portfolioFixture) review(t *testing.T, b BlueprintBranch, epoch, revision int, verdict string) string {
 	t.Helper()
-	id := fmt.Sprintf("ar-proof-critic-%d", revision)
-	launch := RunLedgerEntry{Event: "worker_launched", Epoch: 1, Role: "critic", Family: "openai", ControllerTabID: id}
+	id := fmt.Sprintf("ar-proof-critic-%d-%s-%d", epoch, b.LineageID, revision)
+	launch := RunLedgerEntry{Event: "worker_launched", Epoch: epoch, Role: "critic", Family: "openai", ControllerTabID: id}
 	f.event(t, launch)
 	launch.Event = "worker_retired"
 	f.event(t, launch)
-	r := CriticReviewRecord{SchemaVersion: CriticReviewSchema, RunID: "run", WaveEpoch: 1, LineageID: b.LineageID, BranchID: b.BranchID, Revision: revision,
-		BlueprintSHA256: b.CanonicalDigest(), CriticFamily: "openai", CriticModel: "served", ControllerTabID: id, Verdict: "PASS", Findings: []CriticFinding{}, TimestampUTC: testTime}
+	r := CriticReviewRecord{SchemaVersion: CriticReviewSchema, RunID: "run", WaveEpoch: epoch, LineageID: b.LineageID, BranchID: b.BranchID, Revision: revision,
+		BlueprintSHA256: b.CanonicalDigest(), CriticFamily: "openai", CriticModel: "served", ControllerTabID: id, Verdict: verdict, Findings: []CriticFinding{}, TimestampUTC: testTime}
+	if oneOf(verdict, "CONDITION_DEFECT", "REVISE_SKETCH") {
+		r.Findings = []CriticFinding{{Category: "condition_defect", Severity: "major", NodeID: "n", Detail: "Missing hypothesis."}}
+	}
 	sig, err := novelty.SignV3(f.auth.TrustDir, f.auth.Policy, novelty.V4CriticReview, r)
 	must(t, err)
 	r.Signature = sig
 	raw := canonical(t, r)
-	name := fmt.Sprintf("04_proof/critic_reviews/1_%s_r%d.json", b.LineageID, revision)
+	name := fmt.Sprintf("04_proof/critic_reviews/%d_%s_r%d.json", epoch, b.LineageID, revision)
 	must(t, f.pin.WriteImmutable(name, raw))
 	launch.Event, launch.Role, launch.ArtifactSHA256 = "critic_reviewed", r.LedgerRole(), digest(raw)
 	f.event(t, launch)
 	return launch.ArtifactSHA256
 }
 
-func TestCommittedCriticSnapshotStates(t *testing.T) {
-	f := newPortfolioFixture(t)
+func criticBranch() BlueprintBranch {
 	ref := StatementRef{"n", 1, digest([]byte("True"))}
-	b := BlueprintBranch{BranchID: "b01", LineageID: "l01", StrategySummary: "first", Nodes: []BlueprintNode{{NodeID: "n", NodeRevision: 1, LeanStatement: "True",
+	return BlueprintBranch{BranchID: "b01", LineageID: "l01", StrategySummary: "first", Nodes: []BlueprintNode{{NodeID: "n", NodeRevision: 1, LeanStatement: "True",
 		FalsifySpec: SubLemmaCheckSpec{SchemaVersion: SubLemmaCheckSchema, StatementRef: ref, LeanStatement: "True", Kind: "auto"}}}}
-	publish := func(branch BlueprintBranch) {
-		plan := BlueprintPlan{SchemaVersion: BlueprintPlanSchema, Mode: "blueprint", Branches: []BlueprintBranch{branch}}
-		must(t, f.pin.WriteAtomic(proofDir+"/"+planName, canonical(t, plan)))
+}
+
+func (f *portfolioFixture) publishPlan(t *testing.T, branch BlueprintBranch) {
+	t.Helper()
+	plan := BlueprintPlan{SchemaVersion: BlueprintPlanSchema, Mode: "blueprint", Branches: []BlueprintBranch{branch}}
+	must(t, f.pin.WriteAtomic(proofDir+"/"+planName, canonical(t, plan)))
+}
+
+func requireUnboundBranch(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "unbound blueprint branch") {
+		t.Fatalf("expected unbound blueprint branch, got %v", err)
 	}
-	publish(b)
+}
+
+func TestCommittedCriticSnapshotStates(t *testing.T) {
+	for _, verdict := range []string{"PASS", "INCONCLUSIVE_FALLBACK", "CONDITION_DEFECT", "REVISE_SKETCH"} {
+		for _, binding := range []string{"direct", "split"} {
+			t.Run(verdict+"/"+binding, func(t *testing.T) {
+				f := newPortfolioFixture(t)
+				commit := func(revision int) error {
+					b := criticBranch()
+					hash := f.review(t, b, 1, revision, verdict)
+					if binding == "direct" {
+						b.CriticReviewSHA256 = hash
+					} else {
+						b.SplitParentCriticSHA256 = hash
+					}
+					f.publishPlan(t, b)
+					return CommitGeneration(f.root, f.auth, f.g)
+				}
+				err := commit(0)
+				if oneOf(verdict, "CONDITION_DEFECT", "REVISE_SKETCH") {
+					requireUnboundBranch(t, err)
+					err = commit(1)
+				}
+				must(t, err)
+				_, err = VerifyProvenance(f.root, f.auth.Policy)
+				must(t, err)
+			})
+		}
+	}
+	f := newPortfolioFixture(t)
+	b := criticBranch()
+	f.publishPlan(t, b)
 	if CommitGeneration(f.root, f.auth, f.g) == nil {
 		t.Fatal("unreviewed v2 portfolio accepted without any critic directory")
 	}
-	r0 := f.review(t, b, 0)
+	r0 := f.review(t, b, 1, 0, "PASS")
 	b.StrategySummary = "revision"
 	before := b.CanonicalDigest()
-	r1 := f.review(t, b, 1)
+	r1 := f.review(t, b, 1, 1, "PASS")
 	b.CriticReviewSHA256 = r1
 	if b.CanonicalDigest() != before {
 		t.Fatal("cyclic review projection")
 	}
-	publish(b)
+	f.publishPlan(t, b)
 	must(t, CommitGeneration(f.root, f.auth, f.g))
 	p, err := VerifyProvenance(f.root, f.auth.Policy)
 	must(t, err)
@@ -791,7 +847,7 @@ func TestCommittedCriticSnapshotStates(t *testing.T) {
 	split.Nodes = append([]BlueprintNode(nil), b.Nodes...)
 	split.Nodes[0].TacticFamily = "derived"
 	for _, valid := range []BlueprintBranch{b, exhausted, split} {
-		publish(valid)
+		f.publishPlan(t, valid)
 		_, err := VerifyProvenance(f.root, f.auth.Policy)
 		must(t, err)
 	}
@@ -813,7 +869,7 @@ func TestCommittedCriticSnapshotStates(t *testing.T) {
 	} {
 		bad := tc.start
 		tc.change(&bad)
-		publish(bad)
+		f.publishPlan(t, bad)
 		if _, err := VerifyProvenance(f.root, f.auth.Policy); err == nil {
 			t.Fatal("invalid review snapshot", bad)
 		}
@@ -822,16 +878,69 @@ func TestCommittedCriticSnapshotStates(t *testing.T) {
 	if _, err := VerifyProvenance(f.root, f.auth.Policy); err == nil {
 		t.Fatal("removed entire reviewed plan")
 	}
-	publish(BlueprintBranch{BranchID: "fast_pass", Nodes: b.Nodes})
+	f.publishPlan(t, BlueprintBranch{BranchID: "fast_pass", Nodes: b.Nodes})
 	if _, err := VerifyProvenance(f.root, f.auth.Policy); err == nil {
 		t.Fatal("replaced reviewed plan with fast pass")
 	}
-	publish(b)
+	f.publishPlan(t, b)
 	must(t, os.Remove(filepath.Join(f.root, proofDir, criticDir, "1_l01_r0.json")))
 	_, err = VerifyRunLedger(f.root, f.auth.Policy, "run")
 	must(t, err)
 	if _, err := VerifyProvenance(f.root, f.auth.Policy); err == nil {
 		t.Fatal("missing review replayed")
+	}
+}
+
+func TestCommittedCriticSnapshotEpochs(t *testing.T) {
+	for _, binding := range []string{"exhausted", "split"} {
+		for _, tc := range []struct {
+			name, status, nextLineage string
+			valid                     bool
+		}{
+			{"interrupted", "interrupted", "", true},
+			{"stopped", "budget_exhausted", "", true},
+			{"other-lineage", "interrupted", "l02", true},
+			{"superseded", "interrupted", "l01", false},
+			{"proved", "proved", "", false},
+		} {
+			t.Run(binding+"/"+tc.name, func(t *testing.T) {
+				f := newPortfolioFixture(t)
+				b := criticBranch()
+				f.review(t, b, 1, 0, "REVISE_SKETCH")
+				r1 := f.review(t, b, 1, 1, "CONDITION_DEFECT")
+				b.BranchID = "b02"
+				if binding == "exhausted" {
+					b.LineageExhausted, b.ExhaustedPriorCriticSHA256 = true, r1
+				} else {
+					b.SplitParentCriticSHA256 = r1
+				}
+				f.publishPlan(t, b)
+				f.event(t, RunLedgerEntry{Event: "epoch_reserved", Epoch: 2, Role: "blueprint_portfolio"})
+				if tc.nextLineage != "" {
+					next := criticBranch()
+					next.LineageID = tc.nextLineage
+					f.review(t, next, 2, 0, "PASS")
+				}
+				var err error
+				if tc.status == "proved" {
+					var meta generationMeta
+					must(t, novelty.Decode(f.g.RunMeta, &meta))
+					meta.WavesUsed = 2
+					f.g.RunMeta = canonical(t, meta)
+					f.g.GuardState = canonical(t, generationGuard{WavesCompleted: 2, Status: "proved"})
+					err = CommitGeneration(f.root, f.auth, f.g)
+				} else {
+					err = f.stop(t, tc.status, 2, nil)
+				}
+				if !tc.valid {
+					requireUnboundBranch(t, err)
+					return
+				}
+				must(t, err)
+				_, err = VerifyProvenance(f.root, f.auth.Policy)
+				must(t, err)
+			})
+		}
 	}
 }
 
