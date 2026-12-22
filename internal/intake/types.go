@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"autoresearcher/internal/intake/evidence"
 	"autoresearcher/internal/v6/tracks"
 )
 
@@ -22,15 +23,15 @@ const (
 	DossierSchemaVersion = "ar.stage0_intake_dossier.v1"
 
 	DefaultMaxPDFs        = 5
-	MaxPDFsLimit          = 20
+	MaxPDFsLimit          = evidence.MaxSources
 	DefaultMaxPagesPerPDF = 6
-	MaxPagesPerPDFLimit   = 20
+	MaxPagesPerPDFLimit   = evidence.MaxPages
 
 	MaxRemotePDFBytes       = 32 << 20 // 32 MiB
 	MaxLocalPDFBytes        = 64 << 20 // 64 MiB
 	MaxRegistryBodyBytes    = 4 << 20  // 4 MiB
 	MaxToolOutputBytes      = 32 << 20 // 32 MiB
-	MaxScanPages            = 200
+	MaxScanPages            = evidence.ScanLimit
 	MaxExcerptChars         = 2400
 	MaxRegistryHitsPerQuery = 20
 	MaxRedirects            = 3
@@ -107,13 +108,14 @@ type KeyStatement struct {
 
 // Candidate represents a deduplicated discovery record from public academic registries.
 type Candidate struct {
-	SourceID             string `json:"source_id"`
-	HasPublicCanonicalID bool   `json:"has_public_canonical_id"`
-	Title                string `json:"title"`
-	Year                 int    `json:"year,omitempty"`
-	Registry             string `json:"registry"`
-	PDFURL               string `json:"pdf_url,omitempty"`
-	LandingURL           string `json:"landing_url,omitempty"`
+	SourceID             string   `json:"source_id"`
+	HasPublicCanonicalID bool     `json:"has_public_canonical_id"`
+	Title                string   `json:"title"`
+	Authors              []string `json:"authors,omitempty"`
+	Year                 int      `json:"year,omitempty"`
+	Registry             string   `json:"registry"`
+	PDFURL               string   `json:"pdf_url,omitempty"`
+	LandingURL           string   `json:"landing_url,omitempty"`
 }
 
 // IngestedSource records one verified PDF source (remote OA or local PDF) in intake_dossier.json.

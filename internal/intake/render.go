@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"autoresearcher/internal/admission"
+	"autoresearcher/internal/intake/evidence"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
 	"autoresearcher/internal/v6/tracks"
@@ -435,6 +436,9 @@ func checkRunDirImmutable(root *os.Root, writeStarter bool) error {
 		return inputErrorf("%s must be a real directory (symlink rejected)", intakeDirName)
 	}
 
+	if _, err := root.Lstat(evidence.Path); !errors.Is(err, fs.ErrNotExist) {
+		return ErrImmutableRunDir
+	}
 	if _, err := root.Lstat(problemStarterRel); err == nil {
 		return fmt.Errorf("%w: %s already exists", ErrImmutableRunDir, problemStarterRel)
 	} else if !errors.Is(err, fs.ErrNotExist) {

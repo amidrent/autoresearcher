@@ -54,7 +54,7 @@ func UsageText() string {
 
 Subcommands:
   version        Print release version and VCS revision
-  research-intake Discover papers, extract physical pages and scaffold 01_intake/ drafts
+  research-intake Bind PDF research to 01_intake/problem.json or scaffold drafts with --topic
   novelty-check  Screen a candidate claim against DND and literature registries
   novelty-doctor Validate registry credentials and probe literature sources
   falsify-run    Replay trusted controls and sign a live exact falsification run
