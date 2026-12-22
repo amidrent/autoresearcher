@@ -24,6 +24,7 @@ ev = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ev)
 REV = 'c' * 40
 NOW = '2026-12-21T12:00:00Z'
+KIMINA = ('AI-MO/Kimina-Prover-RL-1.7B', '1dfd2228afcc35b16eb008a81dfc2b2707750f78')
 TINY = ('Goedel-LM/Goedel-Prover-V2-8B', 'dfd02e6271a58375dfbf3ece0175277cf6b6a89a')
 LARGE = ('Goedel-LM/Goedel-Prover-V2-32B', '851bf85d329b0f819e1a44db30e05d16e07d15c0')
 SOURCE = b'theorem parent : True := by trivial\n'
@@ -342,10 +343,13 @@ class TestRelease(unittest.TestCase):
             small = repo == TINY[0]
             call = f'call{i:04}'
             name = 'ar-leaf-' + digest(run.encode())[:8] + '-' + call
-            model = dict(model_repo=repo, model_revision_sha=revision, gpu='L4' if small else 'H100',
-                         effective_dtype='fp8_per_tensor')
+            t4 = repo == KIMINA[0]
+            model = dict(model_repo=repo, model_revision_sha=revision, gpu='T4' if t4 else 'L4' if small else 'H100',
+                         effective_dtype='float16' if t4 else 'fp8_per_tensor')
             session = dict(schema_version='ar.colab_egress.v1', run_id=run, epoch=1, session_name=name,
                            allow_colab_prover=True, authorization_source='cli_flag', **model)
+            if t4:
+                session['gpu_cascade_reason'] = 'tier_8b_capacity_503'
             leaf = dict(call_id=call, branch_id='b01', node_id='b01:Solution/Main.lean#Solution.Main.lemma1',
                         node_revision=1, leaf_decl='Solution.Main.lemma1',
                         goal_sha256=spec['lean_statement_sha256'])
@@ -361,9 +365,9 @@ class TestRelease(unittest.TestCase):
                          axioms=['Classical.choice'], verified_utc=NOW, **leaf, **files, **model)
                 g['leaf_audits'][sha(a) + '.json'] = a
                 complete.update(candidates_verified=1, selected_candidate_index=0, local_audit_receipt_sha256=sha(a))
-            mcu = 50 if small else 250
+            mcu = 25 if t4 else 50 if small else 250
             settle = dict(phase='session_settled', timestamp_utc='2026-12-21T12:00:01Z', session_started_utc='2026-12-21T11:59:00Z',
-                          session_stopped_utc=NOW, elapsed_sec=60, conservative_rate_mcu_per_hr=3000 if small else 15000,
+                          session_stopped_utc=NOW, elapsed_sec=60, conservative_rate_mcu_per_hr=1500 if t4 else 3000 if small else 15000,
                           start_balance_mcu=1500000, stop_balance_mcu=1500000-mcu, session_cu_milli=mcu, **session)
             for event, record in [('open_prover_attempt', complete), ('colab_session_settled', settle)]:
                 record['egress_event_sha256'] = sha(record)
@@ -407,7 +411,7 @@ class TestRelease(unittest.TestCase):
         session = 'ar-leaf-' + digest(run.encode())[:8] + '-session1'
         # The controller can be terminated during provisioning, before the
         # first intent. Such a session has a cost, not a verified leaf.
-        (repo, revision), rate, charge = (TINY, 3000, 50) if gpu == 'L4' else (LARGE, 15000, 250)
+        (repo, revision), rate, charge = {'T4': (KIMINA, 1500, 25), 'L4': (TINY, 3000, 50), 'H100': (LARGE, 15000, 250)}[gpu]
         model = dict(model_id=repo, model_revision_sha=revision, gpu=gpu, effective_dtype='uninitialized',
                      calls=0, verified_leaves=0, verified_leaf_bindings=[], cumulative_cu_milli=charge, cumulative_cu=charge/1000)
         settlement = dict(schema_version='ar.colab_egress.v1', run_id=run, epoch=1, session_name=session,
@@ -756,7 +760,7 @@ class TestRelease(unittest.TestCase):
         self.assertEqual(prev, 'fba68e320748ae84e9763d51763f21e5ab8f62a47ed2692f532ddc47477d0e56')
 
     def test_only_32b_winning_leaf_counts(self):
-        for attempts in [((TINY, True),), ((LARGE, False), (TINY, True)), ((LARGE, False),)]:
+        for attempts in [((KIMINA, True),), ((TINY, True),), ((LARGE, False), (TINY, True)), ((LARGE, False),)]:
             with self.subTest(attempts=attempts):
                 m = deepcopy(self.manifest)
                 m['gates']['case2b'] = self.leaf(attempts)
@@ -764,8 +768,42 @@ class TestRelease(unittest.TestCase):
                     ev.evaluate(m['gates'], REV, self.policy)
                 self.reject(m)
         m = deepcopy(self.manifest)
-        m['gates']['case2b'] = self.leaf(((LARGE, True), (TINY, False)))
-        self.assertEqual(self.replay(m), 0)
+        for other in (TINY, KIMINA):
+            m['gates']['case2b'] = self.leaf(((LARGE, True), (other, False)))
+            self.assertEqual(self.replay(m), 0)
+
+    def test_worker_pin_pairs_and_settlement_wire(self):
+        for kind in ('legacy', 'mixed', 'settlement', 't4_legacy', 't4_reason'):
+            with self.subTest(kind=kind):
+                m = deepcopy(self.manifest)
+                g = self.leaf(((LARGE, True), (KIMINA, False)))
+                m['gates']['case2b'] = g
+                i = 3 if kind.startswith('t4_') else 0
+                intent, complete, settled = g['colab_egress'][i:i+3]
+                if kind == 'settlement':
+                    settled['worker_script_sha256'] = ev.w2.WORKER_SHA
+                elif kind == 't4_reason':
+                    for row in (intent, complete, settled):
+                        row.pop('gpu_cascade_reason')
+                else:
+                    intent['worker_script_sha256'] = ev.w2.LEGACY_W2_WORKER_SHA
+                    if kind != 'mixed':
+                        complete['worker_script_sha256'] = ev.w2.LEGACY_W2_WORKER_SHA
+                for row in (complete, settled):
+                    old = row['egress_event_sha256']
+                    row['egress_event_sha256'] = ev.w2.event_digest(row)
+                    for entry in g['run_ledger']:
+                        if entry.get('artifact_sha256') == old:
+                            entry['artifact_sha256'] = row['egress_event_sha256']
+                    for model in g['proof_envelope']['provenance']['open_prover_models']:
+                        for binding in model['verified_leaf_bindings']:
+                            if binding['egress_event_sha256'] == old:
+                                binding['egress_event_sha256'] = row['egress_event_sha256']
+                self.seal(g)
+                if kind == 'legacy':
+                    self.assertEqual(self.replay(m), 0)
+                else:
+                    self.reject(m)
 
     def test_authenticated_leaf_joins_after_resigning(self):
         for case in ('no_bindings', 'empty_bindings', 'bad_binding', 'ledger_attempt', 'ledger_settlement', 'tab', 'epoch',
@@ -1053,12 +1091,29 @@ class TestRelease(unittest.TestCase):
 
     def test_recovery_gpu_cascade_reason(self):
         pub, observed = ev.trust(self.policy), ev.stamp(NOW)
-        for gpu, reason in [('L4', 'tier_32b_capacity_503'), ('L4', 'tier_32b_unverified_preflight'), ('H100', None)]:
+        for gpu, reason in [('T4', 'tier_8b_capacity_503'), ('L4', 'tier_32b_capacity_503'), ('L4', 'tier_32b_unverified_preflight'), ('H100', None)]:
             with self.subTest(gpu=gpu, reason=reason):
                 ev.recovery(self.interrupted('SIGKILL', gpu=gpu, cascade=reason), 'SIGKILL', pub, observed)
         for gpu, reason in [('L4', ''), ('L4', 'unknown'), ('H100', 'tier_32b_capacity_503')]:
             with self.subTest(gpu=gpu, reason=reason), self.assertRaisesRegex(ValueError, 'invalid GPU cascade'):
                 ev.recovery(self.interrupted('SIGKILL', gpu=gpu, cascade=reason), 'SIGKILL', pub, observed)
+
+        for reason in (None, '', 'tier_32b_capacity_503'):
+            with self.assertRaises(ValueError):
+                ev.recovery(self.interrupted('SIGTERM', gpu='T4', cascade=reason), 'SIGTERM', pub, observed)
+        for field, value in [('before', []), ('worker_script_sha256', ev.w2.WORKER_SHA)]:
+            g = self.interrupted('SIGTERM', gpu='T4', cascade='tier_8b_capacity_503')
+            if field == 'before':
+                g[field] = value
+            else:
+                row = g['settlement']
+                row[field] = value
+                row['egress_event_sha256'] = ev.w2.event_digest(row)
+                g['run_ledger'][-2]['artifact_sha256'] = row['egress_event_sha256']
+                g['proof_envelope']['provenance']['colab_egress_sha256'] = digest(lines([row]))
+                self.seal(g)
+            with self.assertRaises(ValueError):
+                ev.recovery(g, 'SIGTERM', pub, observed)
 
     def test_vault_kernel_replay_is_mandatory_even_with_all_green_claims(self):
         m = deepcopy(self.manifest)

@@ -824,14 +824,25 @@ func (r ColabEgressRecord) tuple() proverTuple {
 	return proverTuple{r.ModelRepo, r.ModelRevisionSHA, r.GPU, r.EffectiveDtype}
 }
 
+func validGPUCascadeReason(gpu, reason string) bool {
+	switch gpu {
+	case "H100", "A100":
+		return reason == ""
+	case "L4":
+		return oneOf(reason, "", "tier_32b_unverified_preflight", "tier_32b_capacity_503")
+	case "T4":
+		return reason == "tier_8b_capacity_503"
+	}
+	return false
+}
+
 func (r ColabEgressRecord) Validate() error {
 	if r.SchemaVersion != ColabEgressSchema || !nonempty(r.RunID) || r.Epoch < 1 || !sessionPattern.MatchString(r.SessionName) ||
 		!r.AllowColabProver || !oneOf(r.AuthorizationSource, "intake_opt_in", "cli_flag") || !validTime(r.TimestampUTC) || r.ElapsedMS < 0 {
 		return ErrInvalid
 	}
 	rate := colabRate(r.ModelRepo, r.ModelRevisionSHA, r.GPU, r.EffectiveDtype)
-	if rate == 0 || !oneOf(r.GPUCascadeReason, "", "tier_32b_unverified_preflight", "tier_32b_capacity_503") ||
-		r.GPUCascadeReason != "" && r.GPU != "L4" || !r.validCandidates() || !r.validEvent() {
+	if rate == 0 || !validGPUCascadeReason(r.GPU, r.GPUCascadeReason) || !r.validCandidates() || !r.validEvent() {
 		return ErrInvalid
 	}
 	if r.Phase == "session_settled" {
@@ -847,7 +858,7 @@ func (r ColabEgressRecord) Validate() error {
 func (r ColabEgressRecord) validInference() bool {
 	return validLeaf(r.CallID, r.BranchID, r.NodeID, r.LeafDecl, r.NodeRevision, r.Round) && r.SanitizedOK &&
 		r.EffectiveDtype != "uninitialized" && hashes(r.GoalSHA256, r.PromptSHA256, r.WorkerScriptSHA256) &&
-		r.WorkerScriptSHA256 == colabWorkerScriptSHA256
+		validWorkerScriptDigest(r.WorkerScriptSHA256, r.ModelRepo, r.GPU)
 }
 
 func (r ColabEgressRecord) validEvent() bool {

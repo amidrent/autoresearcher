@@ -350,6 +350,64 @@ func candidateBody(text string, m SanitizeMap) (string, string, error) {
 	return body, clean, nil
 }
 
+var kiminaBlock = regexp.MustCompile("(?ms)^```lean4?\\n(.*?)\\n```[ \\t]*$")
+
+func candidateBodyForFamily(family, text string, m SanitizeMap) (string, string, error) {
+	if family == "goedel_v2" {
+		return candidateBody(text, m)
+	}
+	if family != "kimina_v1" || len(text) > 128<<10 || !utf8.ValidString(text) {
+		return "", "", ErrInvalid
+	}
+	// Some tokenizers consume the opening think tag. A closing tag alone
+	// still disqualifies everything preceding it, including complete drafts.
+	if i := strings.LastIndex(text, "</think>"); i >= 0 {
+		text = text[i+len("</think>"):]
+	}
+	if strings.Contains(text, "<think>") {
+		return "", "", ErrInvalid
+	}
+	blocks := kiminaBlock.FindAllStringSubmatchIndex(text, -1)
+	if len(blocks) == 0 {
+		return "", "", ErrInvalid
+	}
+	last := blocks[len(blocks)-1]
+	if strings.Contains(text[last[1]:], "```") || strings.Contains(text[last[2]:last[3]], "```") {
+		return "", "", ErrInvalid
+	}
+	block, err := maskLeanComments(text[last[2]:last[3]])
+	if err != nil || !matchesKiminaHeader(block, m) {
+		return "", "", ErrInvalid
+	}
+	// The header is now exact. Reuse Goedel's margin normalization, tactic
+	// checks and alpha restoration, never any model-provided declaration.
+	return candidateBody(block, m)
+}
+
+func matchesKiminaHeader(block string, m SanitizeMap) bool {
+	block = strings.TrimSpace(block)
+	for strings.HasPrefix(block, "import") {
+		line, rest, ok := strings.Cut(block, "\n")
+		fields := strings.Fields(line)
+		if !ok || len(fields) != 2 || fields[0] != "import" || !leanIdentifier.MatchString(fields[1]) ||
+			(fields[1] != "Mathlib" && !strings.HasPrefix(fields[1], "Mathlib.")) {
+			return false
+		}
+		block = strings.TrimSpace(rest)
+	}
+	tokens := scanLeanTokens(block)
+	if len(tokens) < 7 || !oneOf(tokens[0].text, "theorem", "lemma") || tokens[1].text != "ar_goal_0" {
+		return false
+	}
+	for i := 2; i+1 < len(tokens); i++ {
+		if tokens[i].text == ":=" && tokens[i+1].text == "by" {
+			sig, err := leanTokens(block[tokens[1].end:tokens[i+1].end])
+			return err == nil && slices.EqualFunc(sig, m.signature, func(t leanToken, want string) bool { return t.text == want })
+		}
+	}
+	return false
+}
+
 // Use the same command vocabulary as the source/context scanner. A tactic
 // cannot introduce a command even after whitespace, or an attribute on the
 // next host declaration. Bare @ (explicit arguments) is still a term token.
@@ -376,13 +434,13 @@ func validLeafTactic(body string) bool {
 	return true
 }
 
-func (p *LeafProver) validatePrompt(prompt ColabPrompt) ([]byte, error) {
+func (p *LeafProver) validatePrompt(family string, prompt ColabPrompt) ([]byte, error) {
 	raw, err := novelty.Canonical(prompt)
 	if err != nil {
 		return nil, err
 	}
 	problem := p.controller.opts.Problem
-	return raw, ValidateOutboundPayload(prompt, raw, problem.RunID, problem.ProblemID, p.allow, p.hashes)
+	return raw, ValidateOutboundPayloadForFamily(family, prompt, raw, problem.RunID, problem.ProblemID, p.allow, p.hashes)
 }
 
 func (ob LeafObligation) branchPath() string { return ".branches/" + ob.BranchID + "/" + ob.SourceFile }
@@ -428,15 +486,20 @@ func (p *LeafProver) Prove(ctx context.Context, o LeafVerifyOptions) (LeafVerify
 	if err != nil {
 		return zero, err
 	}
-	prompt := initialPrompt(goal)
-	raw, err := p.validatePrompt(prompt)
-	if err != nil {
-		return zero, err
+	for _, family := range []string{"goedel_v2", "kimina_v1"} {
+		if _, err := p.validatePrompt(family, initialPromptForFamily(family, goal)); err != nil {
+			return zero, err
+		}
 	}
 	s, err := c.start(ctx, o.CallID)
 	if err != nil {
 		return zero, err
 	}
+	family, err := ColabPromptFamily(s.model.HFRepo)
+	if err != nil {
+		return zero, err
+	}
+	prompt := initialPromptForFamily(family, goal)
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(s.ctx, cancel)()
@@ -446,21 +509,26 @@ func (p *LeafProver) Prove(ctx context.Context, o LeafVerifyOptions) (LeafVerify
 		if err := work.Err(); err != nil {
 			return zero, err
 		}
-		o.Round = round
-		result, proof, diag, err := p.attempt(work, s, o, raw, names)
-		if err != nil || result.Receipt.AssembledPassed || round == maxRepairs {
-			return result, err
-		}
-		prompt.repair(feedback(proof, p.allow, names), feedback(diag, p.allow, names))
-		raw, err = p.validatePrompt(prompt)
+		raw, err := p.validatePrompt(family, prompt)
 		if err != nil {
 			return zero, err
 		}
+		o.Round = round
+		result, proof, diag, err := p.attempt(work, s, o, family, raw, names)
+		if err == errGenerationBound {
+			// A signed zero-candidate round is an unsolved leaf, not an
+			// infrastructure failure or permission to start another round.
+			return zero, nil
+		}
+		if err != nil || result.Receipt.AssembledPassed || round == maxRepairs {
+			return result, err
+		}
+		prompt.repair(feedbackCandidate(proof, p.allow, names), feedbackDiagnostic(diag, p.allow, names))
 	}
 	return zero, ErrInvalid
 }
 
-func (p *LeafProver) attempt(ctx context.Context, s *colabSession, o LeafVerifyOptions, raw []byte, names SanitizeMap) (LeafVerifyResult, string, string, error) {
+func (p *LeafProver) attempt(ctx context.Context, s *colabSession, o LeafVerifyOptions, family string, raw []byte, names SanitizeMap) (LeafVerifyResult, string, string, error) {
 	s.attemptMu.Lock()
 	defer s.attemptMu.Unlock()
 	var winner LeafVerifyResult
@@ -485,7 +553,7 @@ func (p *LeafProver) attempt(ctx context.Context, s *colabSession, o LeafVerifyO
 		if attemptErr != nil || ctx.Err() != nil {
 			break
 		}
-		body, echo, err := candidateBody(candidate, names)
+		body, echo, err := candidateBodyForFamily(family, candidate, names)
 		if err != nil {
 			r.CandidatesStaticallyRejected++
 			continue
@@ -515,7 +583,9 @@ func (p *LeafProver) attempt(ctx context.Context, s *colabSession, o LeafVerifyO
 			}
 		}
 	}
-	attemptErr = errors.Join(attemptErr, s.attemptReady(ctx))
+	if err := s.attemptReady(ctx); err != nil {
+		attemptErr = errors.Join(attemptErr, err)
+	}
 	if attemptErr == nil && winner.Receipt.AssembledPassed {
 		var hash string
 		hash, attemptErr = s.publishWinner(ctx, o, winner)
@@ -527,8 +597,11 @@ func (p *LeafProver) attempt(ctx context.Context, s *colabSession, o LeafVerifyO
 	// during the write. Never retry an ambiguous disk/ledger append here.
 	r.Phase, r.TimestampUTC, r.ElapsedMS = "complete", utcStamp(time.Now()), time.Since(start).Milliseconds()
 	r.EgressEventSHA256 = r.EventDigest()
-	if err := commitColabEvent(s.stage, p.controller.opts.Authority, r); err != nil || attemptErr != nil {
+	if err := commitColabEvent(s.stage, p.controller.opts.Authority, r); err != nil {
 		return LeafVerifyResult{}, "", "", errors.Join(attemptErr, err)
+	}
+	if attemptErr != nil {
+		return LeafVerifyResult{}, "", "", attemptErr
 	}
 	if r.CandidatesVerified != 0 {
 		// Only the controller may mutate the branch, after signed commitment.

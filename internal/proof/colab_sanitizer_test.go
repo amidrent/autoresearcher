@@ -240,7 +240,7 @@ func TestColabSegmentedPayloadRounds(t *testing.T) {
 			}
 			prompt.Messages[i].Content = old
 		}
-		prompt.repair(feedback("exact secretCanary v0", a, m), feedback("privateX : Nat ⊢ v0 = v0", a, m))
+		prompt.repair(feedbackCandidate("exact secretCanary v0", a, m), feedbackDiagnostic("privateX : Nat ⊢ v0 = v0", a, m))
 	}
 	if ValidateOutboundPayload(prompt, canonical(t, prompt), "test-run", "test-problem", a, deny) == nil {
 		t.Fatal("round 4")
@@ -261,6 +261,72 @@ func TestColabSegmentedPayloadRounds(t *testing.T) {
 	for _, secret := range []string{"bearer abc", "token%3Dabcdef", "dG9rZW49ZXhhbXBsZQ=="} {
 		if !leaksSecret([]byte(secret)) {
 			t.Fatal("encoded secret")
+		}
+	}
+}
+
+func TestSanitizeFeedbackCollisionAndProjection(t *testing.T) {
+	a := colabTestAllowlist()
+	a.add("add", "Mathlib.Tactic")
+	goal, m, err := SanitizeLean("theorem hidden (max : Nat × Nat) (add v0 : Nat) : max.fst = add := by", a)
+	must(t, err)
+	for in, want := range map[string]string{
+		"hidden max max.fst add v0": "ar_goal_0 v0 v0.fst v1 v2", "max.fst.snd": "v0.fst.snd",
+		"max.secretField": "<id>", "max.add": "<id>", "max.v1": "<id>", "unknown.fst": "<id>",
+	} {
+		if got := feedbackDiagnostic(in, a, m); got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+	if got := feedbackCandidate("v0.fst max v0.secretField", a, m); got != "v0.fst max <id>" {
+		t.Fatal(got)
+	}
+	_, shadow, err := SanitizeLean("theorem h (max : Nat) : ∀ max : Nat, max = max := by", a)
+	must(t, err)
+	if feedbackDiagnostic("max max.fst", a, shadow) != "<id> <id>" {
+		t.Fatal("ambiguous host binder")
+	}
+	for _, bad := range []string{strings.Repeat("x", 8193), "token=example", "/private/location", "\xff"} {
+		if feedbackCandidate(bad, a, m) != "<id>" || feedbackDiagnostic(bad, a, m) != "<id>" {
+			t.Fatal("unsafe feedback")
+		}
+	}
+	if _, err := ColabPromptFamily("other"); !errors.Is(err, ErrColabPrivacy) {
+		t.Fatal(err)
+	}
+	for _, family := range []string{"goedel_v2", "kimina_v1"} {
+		check := func(p ColabPrompt) error {
+			return ValidateOutboundPayloadForFamily(family, p, canonical(t, p), "run-private", "problem-private", a, PrivateHashes{})
+		}
+		p := initialPromptForFamily(family, goal)
+		must(t, check(p))
+		if family == "kimina_v1" {
+			if p.Messages[0].Content != kiminaSystem || p.Messages[1].Content != kiminaPrefix+goal+" sorry"+kiminaSuffix {
+				t.Fatal(p)
+			}
+			p.Messages[0].Content += "!"
+			if check(p) == nil {
+				t.Fatal("system substitution")
+			}
+			p.Messages[0].Content = kiminaSystem
+		}
+		for round := range 3 {
+			p.repair(feedbackCandidate("exact v0.fst", a, m), feedbackDiagnostic("max.fst", a, m))
+			if !strings.Contains(p.Messages[len(p.Messages)-1].Content, "Round "+string(rune('0'+round))) {
+				t.Fatal(p)
+			}
+			must(t, check(p))
+		}
+		p.repair("rfl", "True")
+		if check(p) == nil {
+			t.Fatal("extra round")
+		}
+		for _, bad := range []string{"v0.secretField", "v0.v1", "unknown.fst", "v99.fst", strings.Repeat("1", 8193)} {
+			p = initialPromptForFamily(family, goal)
+			p.repair("rfl", bad)
+			if check(p) == nil {
+				t.Fatal("projection accepted", bad)
+			}
 		}
 	}
 }

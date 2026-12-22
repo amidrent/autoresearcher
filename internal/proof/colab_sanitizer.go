@@ -379,7 +379,21 @@ func leanTokens(clean string) ([]leanToken, error) {
 
 // SanitizeMap is host-only. It has no exported fields and is never part of
 // the wire request. Each binding gets a globally fresh name, even on shadowing.
-type SanitizeMap struct{ original map[string]string }
+type SanitizeMap struct {
+	original, generated map[string]string
+	ambiguous           map[string]bool
+	signature           []string // sanitized declaration tokens after the name, through := by
+}
+
+func (m SanitizeMap) record(name, fresh string) {
+	m.original[fresh] = name
+	if prev := m.generated[name]; prev != "" && prev != fresh {
+		m.ambiguous[name] = true
+		delete(m.generated, name)
+	} else if !m.ambiguous[name] {
+		m.generated[name] = fresh
+	}
+}
 
 type alphaBinding struct{ name, fresh string }
 type leanSanitizer struct {
@@ -408,7 +422,7 @@ func (s *leanSanitizer) bind(i int, hypothesis bool) error {
 		s.v++
 	}
 	s.scope = append(s.scope, alphaBinding{name, fresh})
-	s.mapping.original[fresh] = name
+	s.mapping.record(name, fresh)
 	s.tokens[i].text = fresh
 	return nil
 }
@@ -576,7 +590,7 @@ func (s *leanSanitizer) header() error {
 	if i+5 >= end || !oneOf(t[i].text, "theorem", "lemma") || !leanIdentifier.MatchString(t[i+1].text) || t[end-2].text != ":=" || t[end-1].text != "by" {
 		return ErrColabPrivacy
 	}
-	s.mapping.original["ar_goal_0"] = t[i+1].text
+	s.mapping.record(t[i+1].text, "ar_goal_0")
 	t[i+1].text = "ar_goal_0"
 	colon := s.find(i+2, end-2, ":")
 	if colon > i+2 {
@@ -584,7 +598,13 @@ func (s *leanSanitizer) header() error {
 			return ErrColabPrivacy
 		}
 	}
-	return s.expr(colon+1, end-2)
+	if err := s.expr(colon+1, end-2); err != nil {
+		return err
+	}
+	for _, token := range t[i+2 : end] {
+		s.mapping.signature = append(s.mapping.signature, token.text)
+	}
+	return nil
 }
 
 func SanitizeLean(header string, allow *MathlibAllowlist) (string, SanitizeMap, error) {
@@ -599,7 +619,7 @@ func SanitizeLean(header string, allow *MathlibAllowlist) (string, SanitizeMap, 
 		return "", SanitizeMap{}, ErrColabPrivacy
 	}
 	tokens, err := leanTokens(clean)
-	s := leanSanitizer{source: clean, tokens: tokens, allow: allow, mapping: SanitizeMap{map[string]string{}}}
+	s := leanSanitizer{source: clean, tokens: tokens, allow: allow, mapping: SanitizeMap{original: map[string]string{}, generated: map[string]string{}, ambiguous: map[string]bool{}}}
 	if err != nil || s.header() != nil {
 		return "", SanitizeMap{}, ErrColabPrivacy
 	}
@@ -621,6 +641,9 @@ func SanitizeLean(header string, allow *MathlibAllowlist) (string, SanitizeMap, 
 // Frozen upstream Goedel-Prover-V2 chat strings. Only the Lean body and the
 // two feedback spans vary. The upstream CoT template has no system message.
 const (
+	kiminaSystem = "You are an expert in mathematics and proving theorems in Lean 4."
+	kiminaPrefix = "Think about and solve the following problem step by step in Lean 4.\n# Formal statement:\n```lean4\n"
+	kiminaSuffix = "\n```\n"
 	goedelPrefix = "Complete the following Lean 4 code:\n\n```lean4\n"
 	goedelSuffix = "```\n\nBefore producing the Lean 4 code to formally prove the given theorem, provide a detailed proof plan outlining the main proof steps and strategies.\nThe plan should highlight key ideas, intermediate lemmas, and proof structures that will guide the construction of the final formal proof."
 	repairPrefix = "The proof (Round %d) is not correct. Following is the compilation error message, where we use <error></error> to signal the position of the error.\n\n<error>"
@@ -640,14 +663,92 @@ func initialPrompt(goal string) ColabPrompt {
 	return ColabPrompt{[]ColabMessage{{"user", goedelPrefix + strings.TrimSuffix(goal, " sorry") + " sorry" + goedelSuffix}}}
 }
 
+func ColabPromptFamily(repo string) (string, error) {
+	switch repo {
+	case "Goedel-LM/Goedel-Prover-V2-32B", "Goedel-LM/Goedel-Prover-V2-8B":
+		return "goedel_v2", nil
+	case "AI-MO/Kimina-Prover-RL-1.7B":
+		return "kimina_v1", nil
+	}
+	return "", ErrColabPrivacy
+}
+
+func initialPromptForFamily(family, goal string) ColabPrompt {
+	switch family {
+	case "goedel_v2":
+		return initialPrompt(goal)
+	case "kimina_v1":
+		return ColabPrompt{[]ColabMessage{{"system", kiminaSystem}, {"user", kiminaPrefix + strings.TrimSuffix(goal, " sorry") + " sorry" + kiminaSuffix}}}
+	}
+	return ColabPrompt{}
+}
+
 func (p *ColabPrompt) repair(proof, diagnostic string) {
-	round := len(p.Messages) / 2
+	start := 0
+	if len(p.Messages) > 0 && p.Messages[0].Role == "system" {
+		start = 1
+	}
+	round := (len(p.Messages) - start) / 2
 	p.Messages = append(p.Messages, ColabMessage{"assistant", proof}, ColabMessage{"user", fmt.Sprintf(repairPrefix, round) + diagnostic + repairSuffix})
 }
 
-// Do not include file names, the unsanitized proof or the original diagnostic
-// prose. Retain only mathematical vocabulary and fixed redaction markers.
-func feedback(text string, a *MathlibAllowlist, m SanitizeMap) string {
+func validGeneratedProjection(id string, a *MathlibAllowlist, m SanitizeMap) bool {
+	base, rest, dotted := strings.Cut(id, ".")
+	if !dotted || m.original[base] == "" {
+		return false
+	}
+	for seg := range strings.SplitSeq(rest, ".") {
+		if seg == "" || generatedName.MatchString(seg) || !a.permitted(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func feedbackWord(id string, a *MathlibAllowlist, m SanitizeMap) bool {
+	return a.permitted(id) || m.original[id] != "" || validGeneratedProjection(id, a, m)
+}
+
+func feedbackCandidate(text string, a *MathlibAllowlist, m SanitizeMap) string {
+	return redactFeedback(text, func(id string) string {
+		if feedbackWord(id, a, m) {
+			return id
+		}
+		return "<id>"
+	})
+}
+
+// A compiler diagnostic uses host names, even if they coincide with a
+// public symbol or an already generated name in the candidate's vocabulary.
+func feedbackDiagnostic(text string, a *MathlibAllowlist, m SanitizeMap) string {
+	return redactFeedback(text, func(id string) string {
+		base, rest, dotted := strings.Cut(id, ".")
+		if m.ambiguous[base] {
+			return "<id>"
+		}
+		if gen := m.generated[base]; gen != "" {
+			if !dotted {
+				return gen
+			}
+			projection := gen + "." + rest
+			if !validGeneratedProjection(projection, a, m) {
+				return "<id>"
+			}
+			for seg := range strings.SplitSeq(rest, ".") {
+				if m.generated[seg] != "" || m.ambiguous[seg] {
+					return "<id>"
+				}
+			}
+			return projection
+		}
+		if feedbackWord(id, a, m) {
+			return id
+		}
+		return "<id>"
+	})
+}
+
+func redactFeedback(text string, replace func(string) string) string {
 	if len(text) > 8192 || !utf8.ValidString(text) || pathLeak.MatchString(text) || leaksSecret([]byte(text)) {
 		return "<id>"
 	}
@@ -656,16 +757,11 @@ func feedback(text string, a *MathlibAllowlist, m SanitizeMap) string {
 	for _, loc := range leanWord.FindAllStringIndex(text, -1) {
 		punct := text[last:loc[0]]
 		b.WriteString(feedbackPunctuation(punct))
-		word := text[loc[0]:loc[1]]
-		if a.permitted(word) || m.original[word] != "" {
-			b.WriteString(word)
-		} else {
-			b.WriteString("<id>")
-		}
+		b.WriteString(replace(text[loc[0]:loc[1]]))
 		last = loc[1]
 	}
 	b.WriteString(feedbackPunctuation(text[last:]))
-	if !nonempty(b.String()) {
+	if b.Len() > 8192 || !nonempty(b.String()) {
 		return "<id>"
 	}
 	return b.String()
@@ -681,12 +777,12 @@ func feedbackPunctuation(s string) string {
 }
 
 func validFeedback(text string, a *MathlibAllowlist, m SanitizeMap) bool {
-	if !nonempty(text) || len(text) > 32768 {
+	if !nonempty(text) || len(text) > 8192 {
 		return false
 	}
 	for _, span := range strings.Split(text, "<id>") {
 		for _, id := range leanWord.FindAllString(span, -1) {
-			if !a.permitted(id) && m.original[id] == "" {
+			if !feedbackWord(id, a, m) {
 				return false
 			}
 		}
@@ -739,18 +835,34 @@ func between(s, prefix, suffix string) (string, bool) {
 // ValidateOutboundPayload checks the actual upload bytes, not a lossy decoded
 // approximation. Also scan decoded strings so a JSON escape cannot hide a hit.
 func ValidateOutboundPayload(req ColabPrompt, serializedJSON []byte, runID, problemID string, allow *MathlibAllowlist, privateHashes PrivateHashes) error {
+	return ValidateOutboundPayloadForFamily("goedel_v2", req, serializedJSON, runID, problemID, allow, privateHashes)
+}
+
+func ValidateOutboundPayloadForFamily(family string, req ColabPrompt, serializedJSON []byte, runID, problemID string, allow *MathlibAllowlist, privateHashes PrivateHashes) error {
 	raw, err := novelty.Canonical(req)
-	n := len(req.Messages)
-	if err != nil || !bytes.Equal(raw, serializedJSON) || len(raw) > toolLimit || !nonempty(runID) || !nonempty(problemID) || n > 7 || n%2 == 0 || req.Messages[0].Role != "user" {
+	msgs := req.Messages
+	prefix, suffix := goedelPrefix, goedelSuffix
+	switch family {
+	case "kimina_v1":
+		if len(msgs) == 0 || msgs[0] != (ColabMessage{"system", kiminaSystem}) {
+			return ErrColabPrivacy
+		}
+		msgs, prefix, suffix = msgs[1:], kiminaPrefix, kiminaSuffix
+	case "goedel_v2":
+	default:
 		return ErrColabPrivacy
 	}
-	goal, ok := between(req.Messages[0].Content, goedelPrefix, goedelSuffix)
+	n := len(msgs)
+	if err != nil || !bytes.Equal(raw, serializedJSON) || len(raw) > toolLimit || !nonempty(runID) || !nonempty(problemID) || n > 7 || n%2 == 0 || msgs[0].Role != "user" {
+		return ErrColabPrivacy
+	}
+	goal, ok := between(msgs[0].Content, prefix, suffix)
 	clean, m, err := SanitizeLean(goal, allow)
 	if !ok || err != nil || clean != goal || !strings.HasSuffix(goal, "by sorry") {
 		return ErrColabPrivacy
 	}
 	for i := 1; i < n; i += 2 {
-		proof, reply := req.Messages[i], req.Messages[i+1]
+		proof, reply := msgs[i], msgs[i+1]
 		diag, ok := between(reply.Content, fmt.Sprintf(repairPrefix, i/2), repairSuffix)
 		if !ok || proof.Role != "assistant" || reply.Role != "user" || !validFeedback(proof.Content, allow, m) || !validFeedback(diag, allow, m) {
 			return ErrColabPrivacy

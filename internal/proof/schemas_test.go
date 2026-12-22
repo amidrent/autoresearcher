@@ -183,6 +183,62 @@ func TestColabInferenceRequiresInstalledWorkerPin(t *testing.T) {
 	must(t, settled.Validate())
 }
 
+func TestSchemasColabCascadeAndWorkerMigration(t *testing.T) {
+	i := vectorIntent(t)
+	colabWorkerScriptSHA256 = ColabWorkerScriptSHA256
+	i.WorkerScriptSHA256 = colabLegacyW2WorkerScriptSHA256
+	must(t, i.Validate())
+	must(t, vectorComplete(i, "").Validate())
+	d, err := PinDir(t.TempDir())
+	must(t, err)
+	defer d.Close()
+	mixed := i
+	mixed.WorkerScriptSHA256 = ColabWorkerScriptSHA256
+	if _, err := replayColabRecords(d, []ColabEgressRecord{i, vectorComplete(mixed, "")}); err == nil {
+		t.Fatal("mixed worker pins")
+	}
+	for _, tc := range []struct {
+		gpu, reason string
+		ok          bool
+	}{
+		{"H100", "", true}, {"A100", "", true}, {"H100", "tier_32b_capacity_503", false}, {"A100", "tier_8b_capacity_503", false},
+		{"L4", "", true}, {"L4", "tier_32b_capacity_503", true}, {"L4", "tier_32b_unverified_preflight", true}, {"L4", "tier_8b_capacity_503", false},
+		{"T4", "", false}, {"T4", "tier_32b_capacity_503", false}, {"T4", "tier_8b_capacity_503", true}, {"G4", "", false},
+	} {
+		if validGPUCascadeReason(tc.gpu, tc.reason) != tc.ok {
+			t.Fatal(tc)
+		}
+	}
+	model := pinnedMatrix.Models["kimina_rl_1_7b"]
+	i.ModelRepo, i.ModelRevisionSHA, i.GPU, i.EffectiveDtype = model.HFRepo, model.HFRevisionSHA, "T4", "float16"
+	i.GPUCascadeReason = "tier_8b_capacity_503"
+	if i.Validate() == nil || vectorComplete(i, "").Validate() == nil {
+		t.Fatal("legacy T4 inference")
+	}
+	i.WorkerScriptSHA256 = ColabWorkerScriptSHA256
+	must(t, i.Validate())
+	must(t, vectorComplete(i, "").Validate())
+	s := vectorSettlement(i)
+	s.GPUCascadeReason = i.GPUCascadeReason
+	s.ConservativeRateMCUPerHr = 1500
+	s.EffectiveDtype = "uninitialized"
+	s.EgressEventSHA256 = s.EventDigest()
+	raw := canonical(t, s)
+	must(t, Decode(raw, &ColabEgressRecord{}))
+	if bytes.Contains(raw, []byte("worker_script_sha256")) || Decode(append([]byte(`{"worker_script_sha256":"",`), raw[1:]...), &ColabEgressRecord{}) == nil {
+		t.Fatal("settlement must omit worker key")
+	}
+	s.WorkerScriptSHA256 = ColabWorkerScriptSHA256
+	s.EgressEventSHA256 = s.EventDigest()
+	if s.Validate() == nil {
+		t.Fatal("settlement worker pin")
+	}
+	i.GPUCascadeReason = ""
+	if i.Validate() == nil {
+		t.Fatal("missing T4 reason")
+	}
+}
+
 func TestColabEgressStrictWire(t *testing.T) {
 	intent := vectorIntent(t)
 	audit := vectorReceipt(intent)

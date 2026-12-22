@@ -1,6 +1,6 @@
 {
   "schema_version": "ar.colab_runtime_matrix.v2",
-  "measured_utc": "2026-12-21T02:11:00Z",
+  "measured_utc": "2026-12-22T19:00:00Z",
   "colab_cli_version_tested": "0.8.0",
   "eligible_gpus_observed": [
     "H100",
@@ -52,6 +52,8 @@
     "moonshot_run_cap_mcu": 80000,
     "allow_budget_downgrade_to_8b": false,
     "allow_503_cascade_to_8b": true,
+    "allow_budget_downgrade_to_t4": false,
+    "allow_503_cascade_to_t4": true,
     "poll_interval_sec": 180,
     "remote_idle_self_destruct_sec": 900,
     "remote_wall_self_destruct_sec": 5700,
@@ -90,6 +92,24 @@
         "max_tokens": 4096,
         "pass_n_standard": 16,
         "pass_n_moonshot": 32,
+        "max_repair_rounds": 3
+      }
+    },
+    "kimina_rl_1_7b": {
+      "hf_repo": "AI-MO/Kimina-Prover-RL-1.7B",
+      "hf_revision_sha": "1dfd2228afcc35b16eb008a81dfc2b2707750f78",
+      "architecture": "Qwen3ForCausalLM",
+      "gated": false,
+      "safetensors_shards": 1,
+      "total_weight_bytes": 4063515640,
+      "default_max_model_len": 16384,
+      "sampling_defaults": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "max_tokens": 2048,
+        "pass_n_standard": 16,
+        "pass_n_moonshot": 16,
         "max_repair_rounds": 3
       }
     }
@@ -137,7 +157,7 @@
       "gpu_cascade_order": [
         "L4"
       ],
-      "capacity_fallback_tier": "",
+      "capacity_fallback_tier": "tier_t4",
       "precision_rules": {
         "vram_ge_20gb_sm_ge_89": "fp8_per_tensor",
         "vram_ge_20gb_sm_lt_89": "bfloat16"
@@ -171,6 +191,39 @@
         "local_lean4_standard_axioms_only": true,
         "session_cu_billed_mcu": 290,
         "session_cu_theoretical_mcu": 380,
+        "orphan_sessions_after_stop": 0
+      }
+    },
+    "tier_t4": {
+      "model_key": "kimina_rl_1_7b",
+      "gpu_cascade_order": ["T4"],
+      "capacity_fallback_tier": "",
+      "precision_rules": {
+        "vram_ge_14gb_sm_ge_75": "float16"
+      },
+      "measured_cu_per_hr_mcu": 1320,
+      "conservative_cu_per_hr_mcu": 1500,
+      "reserve_margin_mcu": 2000,
+      "next_poll_margin_mcu": 150,
+      "teardown_margin_mcu": 100,
+      "preflight_status": "verified_live",
+      "live_measurements": {
+        "gpu_name": "Tesla T4",
+        "vram_total_mib": 14912,
+        "compute_cap": [7, 5],
+        "python_version": "3.13.18",
+        "torch_version": "2.14.0+cu130",
+        "vllm_version": "0.35.0",
+        "effective_quantization": "float16",
+        "provision_sec": 3.85,
+        "uv_install_vllm_sec": 43.16,
+        "vllm_load_and_download_sec": 205.28,
+        "pass16_probe_max_tokens": 2048,
+        "pass16_sec": 89.63,
+        "pass16_total_gen_tokens": 19407,
+        "pass16_tok_per_sec": 216.53,
+        "pass16_valid_lean_blocks": 11,
+        "session_cu_billed_mcu": 100,
         "orphan_sessions_after_stop": 0
       }
     }

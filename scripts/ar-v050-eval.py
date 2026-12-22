@@ -66,7 +66,6 @@ QUASAR = '02cc6ab17a8522bc34113c340c7b976ee67f7fb53eed2368227928cbb39f1a5b'
 QUASAR_AUDIT = 'aafb8e0ecc62712cccfd82d127cc359d42e3f045ff13a23c5337f7bf038912b1'
 MOONSHOT = '149dc665617d54f39f787f289489288ce22a4b37cf38b01851fa66bd13060b03'
 GOEDEL = ('Goedel-LM/Goedel-Prover-V2-32B', '851bf85d329b0f819e1a44db30e05d16e07d15c0')
-GPU_CASCADE_REASONS = ('tier_32b_capacity_503', 'tier_32b_unverified_preflight')
 ARO_SCRIPT = '551eb07e61ba6f7acf5a6db29d3b4f397e4554ac952aaa8f961a35609e59487c'
 PANDOC = '3dd273647f0265cb439f22976d5366a54b071a3783f6fec50838b47fb53d701b'
 AXIOMS = {'propext', 'Classical.choice', 'Quot.sound'}
@@ -441,10 +440,9 @@ def provenance(g, pub, status):
 
 
 def colab_model(record, field='model_repo', unstarted=False):
-    dtype = 'bfloat16' if record['gpu'] == 'A100' else 'fp8_per_tensor'
-    key = w2.model_tuple(dict(record, effective_dtype=dtype), field)
-    same(record['effective_dtype'], 'uninitialized' if unstarted else dtype)
-    return (*key[:3], record['effective_dtype'])
+    key = w2.model_tuple(record, field, allow_uninitialized=unstarted)
+    require((key[3] == 'uninitialized') == unstarted)
+    return key
 
 
 def parent(g, challenge, pub):
@@ -597,9 +595,7 @@ def egress(g, p, paid, reviewed, files):
                 r['allow_colab_prover'] is True and r['authorization_source'] in ('cli_flag', 'intake_opt_in') and
                 name not in settled and re.fullmatch('ar-leaf-[a-z0-9]{8}-[a-z0-9]{8}', name))
         key = colab_model(r)
-        cascade = r.get('gpu_cascade_reason')
-        if 'gpu_cascade_reason' in r:
-            require(key == w2.L4 and cascade in GPU_CASCADE_REASONS)
+        cascade = w2.cascade_reason(r)
         if name not in sessions:
             require(phase == 'intent' and name == 'ar-leaf-' + digest(p['run_id'].encode())[:8] + '-' + r['call_id'][:8])
         session = epoch, key, r['authorization_source'], cascade
@@ -625,7 +621,8 @@ def egress(g, p, paid, reviewed, files):
         first, last = intervals.get(name, (when, when))
         require(last <= when, 'out-of-order inference')
         intervals[name] = first, when
-        require(phase in ('intent', 'complete') and r['sanitized_ok'] is True and r['worker_script_sha256'] == w2.WORKER_SHA)
+        require(phase in ('intent', 'complete') and r['sanitized_ok'] is True)
+        w2.inference_pin(r)
         hex_hash(r['goal_sha256'])
         hex_hash(r['prompt_sha256'])
         call, rnd = r['call_id'], integer(r.get('round', 0), 0, 3)
@@ -645,7 +642,8 @@ def egress(g, p, paid, reviewed, files):
             continue
         closed(r, fields + ' egress_event_sha256',
                'round gpu_cascade_reason elapsed_ms selected_candidate_index local_audit_receipt_sha256 ' + w2.COUNTS)
-        require(prev and prev['phase'] == 'intent' and rnd == prev.get('round', 0) and prev['prompt_sha256'] == r['prompt_sha256'])
+        require(prev and prev['phase'] == 'intent' and rnd == prev.get('round', 0) and
+                prev['prompt_sha256'] == r['prompt_sha256'] and prev['worker_script_sha256'] == r['worker_script_sha256'])
         count, compiled = r.get('candidates_returned', 0), r.get('candidates_attempted_compile', 0)
         require(compiled + r.get('candidates_statically_rejected', 0) <= count)
         if 'candidates_verified' not in r:
@@ -846,8 +844,7 @@ def recovery(event, signal, pub, observed):
     require(settlement['schema_version'] == 'ar.colab_egress.v1' and settlement['phase'] == 'session_settled' and
             settlement['run_id'] == run and settlement['session_name'] == name and settlement['allow_colab_prover'] is True and
             settlement['authorization_source'] in ('cli_flag', 'intake_opt_in'))
-    if 'gpu_cascade_reason' in settlement:
-        require(settlement['gpu'] == 'L4' and settlement['gpu_cascade_reason'] in GPU_CASCADE_REASONS, 'invalid GPU cascade')
+    w2.cascade_reason(settlement)
     epoch = integer(settlement['epoch'], 1)
     h = w2.event_digest(settlement)
     same(settlement['egress_event_sha256'], h)

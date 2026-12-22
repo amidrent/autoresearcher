@@ -344,6 +344,87 @@ func TestLeafRealDomainB(t *testing.T) {
 	}
 }
 
+func TestLeafKiminaFinalAnswer(t *testing.T) {
+	_, names, err := SanitizeLean("theorem answer (privateX : Nat) : privateX = privateX := by", colabTestAllowlist())
+	must(t, err)
+	const proof = "theorem ar_goal_0 (v0 : Nat) : v0 = v0 := by\n  have h : v0 = v0 := rfl\n  exact h"
+	fence := func(src string) string { return "```lean4\n" + src + "\n```" }
+	draft := fence(proof)
+	final := fence("import Mathlib\nimport Mathlib.Tactic\n/- comment -/\n" + proof)
+	for _, text := range []string{final, "<think>\n" + draft + "\n</think>\n\n" + final, draft + "\n</think>\n" + final, fence("sorry") + "\n" + strings.ReplaceAll(strings.Replace(final, "lean4", "lean", 1), "theorem", "lemma")} {
+		body, echo, err := candidateBodyForFamily("kimina_v1", text, names)
+		must(t, err)
+		if echo != "have h : v0 = v0 := rfl\nexact h" || body != strings.ReplaceAll(echo, "v0", "privateX") {
+			t.Fatal(body, echo)
+		}
+	}
+	bad := []string{proof, "<think>\n" + draft + "\n</think>\nprose", draft + "\n</think>\nstill thinking", "<think>\n" + draft, "</think>\n<think>\n" + final, final + "\n```lean4\n", "```lean4\n" + proof, fence("by trivial"), fence("theorem ar_goal_0 : True := by trivial"), fence(proof + "\naxiom lie : False"), fence(proof + "\nlemma extra : True := by trivial"), fence(proof + "\n#check True"), fence(proof + "\n  sorry"), fence(proof + "\n  exact ar_goal_0"), "\xff" + draft, strings.Repeat("x", 128<<10) + draft}
+	for _, cmd := range []string{"axiom a : False", "def x := 1", "macro bad", "opaque foo", "elab x", "set_option pp.all true", "open Real", "#check True", "@[simp]", "lemma extra : True := by trivial"} {
+		bad = append(bad, fence(cmd+"\n"+proof))
+	}
+	for i, text := range bad {
+		if _, _, err := candidateBodyForFamily("kimina_v1", text, names); !errors.Is(err, ErrInvalid) {
+			t.Errorf("accepted malformed answer %d", i)
+		}
+	}
+}
+
+func TestLeafKiminaCascadeAndBoundedFailure(t *testing.T) {
+	for _, mode := range []string{"success", "timeout", "overflow", "privacy"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newColabRig(t, "", "run-kimina")
+			o := leafOptions(t, r.c.opts.RunRoot, oneLeaf, leafHeader, 0)
+			p := &LeafProver{controller: r.c, allow: colabTestAllowlist(), hashes: PrivateHashes{}}
+			r.newFailure = []string{assignmentFailure}
+			r.batches = [][]string{{"</think>\n```lean4\nimport Mathlib\ntheorem ar_goal_0 : True := by\n  trivial\n```"}}
+			if mode == "privacy" {
+				p.hashes[digest([]byte("expert"))] = struct{}{}
+			}
+			p.verify = func(ctx context.Context, v LeafVerifyOptions) (LeafVerifyResult, error) {
+				return verifyBranchLeaf(ctx, v, fixtureLeafGate(t, v), func(context.Context, LeafVerifyOptions, []byte, leafCheck) ([]LeanDiagnostic, []string, error) {
+					return nil, nil, nil
+				})
+			}
+			r.c.invoke = func(ctx context.Context, op string, args ...string) ([]byte, error) {
+				if op == "exec" && strings.HasSuffix(args[len(args)-1], "generate.py") {
+					if mode == "timeout" {
+						return nil, context.DeadlineExceeded
+					}
+					if mode == "overflow" {
+						return []byte("ValueError: prompt exceeds max_model_len"), errors.New("failed")
+					}
+				}
+				return r.invoke(ctx, op, args...)
+			}
+			result, err := p.Prove(t.Context(), o)
+			if mode == "privacy" {
+				if !errors.Is(err, ErrColabPrivacy) || len(r.calls) != 0 {
+					t.Fatal(err, r.calls)
+				}
+				return
+			}
+			if err != nil || result.Receipt.AssembledPassed != (mode == "success") {
+				t.Fatal(err, result)
+			}
+			r.advance(time.Minute)
+			must(t, p.Close())
+			rows, err := r.events()
+			must(t, err)
+			if !slices.Equal(r.gpus, []string{"L4", "T4"}) || len(r.payloads) != 1 || !bytes.Contains(r.payloads[0], []byte(kiminaSystem)) || len(rows) != 3 || rows[0].Phase != "intent" || rows[1].Phase != "complete" || rows[1].Round != 0 || rows[2].Phase != "session_settled" || rows[2].SessionCUMilli != 25 || rows[2].WorkerScriptSHA256 != "" {
+				t.Fatal(r.calls, rows)
+			}
+			if mode != "success" && (rows[1].CandidatesReturned != 0 || rows[1].CandidatesVerified != 0) {
+				t.Fatal(rows[1])
+			}
+			models, err := ColabAttributions(r.c.opts.RunRoot, r.c.opts.Authority, r.c.opts.Problem.RunID)
+			must(t, err)
+			if len(models) != 1 || models[0].Calls != 1 || models[0].GPU != "T4" || models[0].EffectiveDtype != "float16" {
+				t.Fatal(models)
+			}
+		})
+	}
+}
+
 func TestLeafProverDeterministicRepairReuseAndPublication(t *testing.T) {
 	r := newColabRig(t, "", "run-prove")
 	c := r.c

@@ -19,10 +19,41 @@ import (
 )
 
 var (
-	errColabCLI    = errors.New("Colab command failed")
-	errCapacity503 = errors.New("Colab assignment HTTP 503")
-	assignment503  = regexp.MustCompile(`(?i)\b(?:HTTP(?:/[0-9.]+)?\s+503|503 (?:server error|service unavailable)|status(?: code)?[: =]+503|ColabRequestError:(?:[^\n]|\n[^\n]){0,400}?:\s*Service\s+Unavailable)\b`)
+	errColabCLI        = errors.New("Colab command failed")
+	errCapacity503     = errors.New("Colab assignment HTTP 503")
+	errGenerationBound = errors.New("Colab generation reached a worker limit")
+	generationLimit    = regexp.MustCompile(`(?i)prompt exceeds max_model_len|\b(?:timed out|timeouterror|execution timeout)\b`)
+	assignmentEndpoint = regexp.MustCompile(`(?i)(?:^|[\s:('"]|https://colab\.research\.google\.com)/tun/m/assign(?:[?\s:,'"]|$)`)
+	capacityStatus     = regexp.MustCompile(`(?i)\b(?:HTTP(?:/[0-9.]+)?\s+503|503\s+(?:server error|service unavailable)|status(?: code)?[: =]+503|service\s+unavailable)\b`)
+	conflictingCLI     = regexp.MustCompile(`(?i)/oauth|/auth|/token|/userinfo|accounts\.google\.com|googleapis\.com/drive|assigned|connected|endpoint\s*:|runtime_id|kernel\s+ready|unauthorized|forbidden`)
+	httpStatus         = regexp.MustCompile(`(?i)\b(?:HTTP(?:/[0-9.]+)?\s+|status(?: code)?[: =]+)(\d{3})\b`)
+	requestBreak       = regexp.MustCompile(`\n\s*\n`)
 )
+
+func isAssignmentCapacity503(raw []byte) bool {
+	if len(raw) > 64<<10 || conflictingCLI.Match(raw) {
+		return false
+	}
+	for _, status := range httpStatus.FindAllSubmatch(raw, -1) {
+		if string(status[1]) != "503" {
+			return false
+		}
+	}
+	// Ignore unrelated paragraphs (e.g. a CLI update banner), but never
+	// combine the endpoint of one request with a status from another.
+	for _, part := range requestBreak.Split(string(raw), -1) {
+		endpoint := assignmentEndpoint.FindStringIndex(part)
+		if endpoint == nil {
+			continue
+		}
+		for _, status := range capacityStatus.FindAllStringIndex(part, -1) {
+			if status[0]-endpoint[1] <= 400 && endpoint[0]-status[1] <= 400 {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 type ColabUsage struct {
 	BalanceMCU, UsageRateMCU int64
@@ -126,6 +157,7 @@ func (c *ColabCUController) command(ctx context.Context, op string, args ...stri
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	generating := op == "exec_generate"
 	if strings.HasPrefix(op, "exec_") {
 		op = "exec"
 	}
@@ -136,11 +168,15 @@ func (c *ColabCUController) command(ctx context.Context, op string, args ...stri
 	} else {
 		raw, err = c.runCLI(ctx, op, args...)
 	}
+	if generating && (errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) ||
+		err != nil && generationLimit.Match(raw)) {
+		return nil, errGenerationBound
+	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		if op == "new" && assignment503.Match(raw) {
+		if op == "new" && isAssignmentCapacity503(raw) {
 			return nil, errCapacity503
 		}
 		// CLI diagnostics can contain credentials or local paths.
@@ -207,6 +243,10 @@ func (c *ColabCUController) usage(ctx context.Context) (ColabUsage, error) {
 	return parseColabUsage(raw, c.matrix.Transport)
 }
 
+func (c *ColabCUController) sessions(ctx context.Context) ([]byte, error) {
+	return c.command(ctx, "sessions")
+}
+
 func (c *ColabCUController) stop(name string) error {
 	if !sessionPattern.MatchString(name) {
 		return ErrInvalid
@@ -215,7 +255,7 @@ func (c *ColabCUController) stop(name string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	_, _ = c.command(ctx, "stop", "-s", name)
-	raw, err := c.command(ctx, "sessions")
+	raw, err := c.sessions(ctx)
 	if err != nil || !sessionAbsent(raw, c.matrix.Transport, name) {
 		return ErrOrphanSessionUnconfirmed
 	}
@@ -233,11 +273,16 @@ func (s *colabSession) initKernel(script []byte) (string, error) {
 	if digest(script) != ColabWorkerScriptSHA256 {
 		return "", ErrInvalid
 	}
+	family, err := ColabPromptFamily(s.model.HFRepo)
+	if err != nil {
+		return "", err
+	}
 	policy, cfg := s.c.matrix.CUPolicy, s.model.SamplingDefaults
 	// Closed numeric/string projection only. No run, branch, secret, prompt
 	// or user-assigned identifier is interpolated into executable code.
 	config, err := novelty.Canonical(map[string]any{
-		"gpu": s.identity.GPU, "repo": s.model.HFRepo, "revision": s.model.HFRevisionSHA, "model_len": s.model.DefaultMaxModelLen,
+		"prompt_family": family,
+		"gpu":           s.identity.GPU, "repo": s.model.HFRepo, "revision": s.model.HFRevisionSHA, "model_len": s.model.DefaultMaxModelLen,
 		"idle": policy.RemoteIdleSelfDestructSec, "wall": policy.RemoteWallSelfDestructSec,
 		"sampling": map[string]any{"n": s.batchSize(), "temperature": cfg.Temperature, "top_p": cfg.TopP, "top_k": cfg.TopK, "max_tokens": cfg.MaxTokens},
 	})
@@ -263,7 +308,7 @@ func (s *colabSession) initKernel(script []byte) (string, error) {
 	var mode string
 	for _, line := range cliLines(raw, s.c.matrix.Transport) {
 		if v, ok := strings.CutPrefix(line, "AR_READY:"); ok {
-			if mode != "" || !oneOf(v, "fp8_per_tensor", "bfloat16") {
+			if mode != "" || !oneOf(v, "fp8_per_tensor", "bfloat16", "float16") {
 				return "", ErrInvalid
 			}
 			mode = v

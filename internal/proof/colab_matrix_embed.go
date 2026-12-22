@@ -63,6 +63,8 @@ type ColabCUPolicy struct {
 	MoonshotRunCapMCU         int64  `json:"moonshot_run_cap_mcu"`
 	AllowBudgetDowngradeTo8B  bool   `json:"allow_budget_downgrade_to_8b"`
 	Allow503CascadeTo8B       bool   `json:"allow_503_cascade_to_8b"`
+	AllowBudgetDowngradeToT4  bool   `json:"allow_budget_downgrade_to_t4"`
+	Allow503CascadeToT4       bool   `json:"allow_503_cascade_to_t4"`
 	PollIntervalSec           int64  `json:"poll_interval_sec"`
 	RemoteIdleSelfDestructSec int64  `json:"remote_idle_self_destruct_sec"`
 	RemoteWallSelfDestructSec int64  `json:"remote_wall_self_destruct_sec"`
@@ -121,6 +123,7 @@ func (t ColabTransport) valid() bool {
 func (p ColabCUPolicy) valid() bool {
 	return p.Unit == "milli_cu" && p.DownscaleThresholdMCU == 1_375_000 && p.AccountReserveFloorMCU == 50_000 &&
 		p.StandardRunCapMCU == 30_000 && p.MoonshotRunCapMCU == 80_000 && !p.AllowBudgetDowngradeTo8B && p.Allow503CascadeTo8B &&
+		!p.AllowBudgetDowngradeToT4 && p.Allow503CascadeToT4 &&
 		p.PollIntervalSec > 0 && p.PollIntervalSec < p.RemoteIdleSelfDestructSec && p.RemoteIdleSelfDestructSec < p.RemoteWallSelfDestructSec
 }
 
@@ -141,15 +144,33 @@ func (m ColabRuntimeMatrix) validTier(size, vram string, gpus []string) bool {
 		t.ConservativeCUPerHrMCU >= t.MeasuredCUPerHrMCU && model.SamplingDefaults.MaxRepairRounds == 3
 }
 
+func (m ColabRuntimeMatrix) validT4Tier() bool {
+	t := m.Tiers["tier_t4"]
+	model := m.Models[t.ModelKey]
+	s := model.SamplingDefaults
+	return t.ModelKey == "kimina_rl_1_7b" && model.HFRepo == "AI-MO/Kimina-Prover-RL-1.7B" &&
+		model.HFRevisionSHA == "1dfd2228afcc35b16eb008a81dfc2b2707750f78" && !model.Gated &&
+		model.Architecture == "Qwen3ForCausalLM" && model.SafetensorsShards == 1 && model.TotalWeightBytes == 4063515640 &&
+		model.DefaultMaxModelLen == 16384 && s.MaxTokens == 2048 && s.PassNStandard == 16 && s.PassNMoonshot == 16 && s.MaxRepairRounds == 3 &&
+		slices.Equal(t.GPUCascadeOrder, []string{"T4"}) && len(t.PrecisionRules) == 1 && t.PrecisionRules["vram_ge_14gb_sm_ge_75"] == "float16" &&
+		min(t.MeasuredCUPerHrMCU, t.ReserveMarginMCU, t.NextPollMarginMCU, t.TeardownMarginMCU) > 0 &&
+		t.ConservativeCUPerHrMCU >= t.MeasuredCUPerHrMCU && t.CapacityFallbackTier == "" && t.PreflightStatus == "verified_live"
+}
+
 func (m ColabRuntimeMatrix) Validate() error {
 	if m.SchemaVersion != "ar.colab_runtime_matrix.v2" || !validTime(m.MeasuredUTC) || !m.Transport.valid() || !m.CUPolicy.valid() {
 		return fmt.Errorf("%w: Colab runtime or CU policy", ErrInvalid)
 	}
-	if len(m.Models) != 2 || len(m.Tiers) != 2 || !m.validTier("8", "20", []string{"L4"}) || !m.validTier("32", "75", []string{"H100", "A100"}) {
+	if len(m.Models) != 3 || len(m.Tiers) != 3 || !m.validT4Tier() || !m.validTier("8", "20", []string{"L4"}) || !m.validTier("32", "75", []string{"H100", "A100"}) {
 		return fmt.Errorf("%w: Colab model or tier", ErrInvalid)
 	}
 	small, large := m.Tiers["tier_8b"], m.Tiers["tier_32b"]
-	if small.PreflightStatus != "verified_live" || small.CapacityFallbackTier != "" || large.CapacityFallbackTier != "tier_8b" ||
+	t4 := m.Tiers["tier_t4"]
+	if t4.ReserveMarginMCU > small.ReserveMarginMCU || small.ReserveMarginMCU > large.ReserveMarginMCU ||
+		t4.ConservativeCUPerHrMCU > small.ConservativeCUPerHrMCU || small.ConservativeCUPerHrMCU > large.ConservativeCUPerHrMCU {
+		return fmt.Errorf("%w: Colab tier cost ordering", ErrInvalid)
+	}
+	if small.PreflightStatus != "verified_live" || small.CapacityFallbackTier != "tier_t4" || large.CapacityFallbackTier != "tier_8b" ||
 		!oneOf(large.PreflightStatus, "pending_live_preflight_503", "verified_live") {
 		return fmt.Errorf("%w: Colab preflight", ErrInvalid)
 	}
@@ -179,7 +200,8 @@ func colabRate(repo, revision, gpu, dtype string) int64 {
 		if m.HFRepo != repo || m.HFRevisionSHA != revision || !slices.Contains(tier.GPUCascadeOrder, gpu) {
 			continue
 		}
-		if dtype == "uninitialized" || gpu == "A100" && dtype == "bfloat16" || gpu != "A100" && dtype == "fp8_per_tensor" {
+		if dtype == "uninitialized" || gpu == "A100" && dtype == "bfloat16" ||
+			oneOf(gpu, "H100", "L4") && dtype == "fp8_per_tensor" || gpu == "T4" && dtype == "float16" {
 			return tier.ConservativeCUPerHrMCU
 		}
 	}

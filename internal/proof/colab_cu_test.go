@@ -150,12 +150,20 @@ func (r *colabRig) invoke(ctx context.Context, op string, args ...string) ([]byt
 		if args[3] != strconv.FormatInt(timeouts.ExecInit, 10) {
 			return fail("exec_init timeout mismatch")
 		}
-		_, script, found := bytes.Cut(src, []byte{'\n'})
-		if !found || digest(script) != ColabWorkerScriptSHA256 || !bytes.Contains(src, []byte(r.c.matrix.Models[r.c.matrix.Tiers[r.preNew.TierName].ModelKey].HFRevisionSHA)) {
+		config, script, found := bytes.Cut(src, []byte{'\n'})
+		model := r.c.matrix.Models[r.c.matrix.Tiers[r.preNew.TierName].ModelKey]
+		family, err := ColabPromptFamily(model.HFRepo)
+		if err != nil || !found || digest(script) != ColabWorkerScriptSHA256 || !bytes.Contains(config, []byte(model.HFRevisionSHA)) || !bytes.Contains(config, []byte(`"prompt_family":"`+family+`"`)) {
 			return fail("unverified bootstrap")
 		}
 		if r.initErr {
 			return nil, errors.New("initialization failed")
+		}
+		if r.preNew.GPU == "T4" {
+			if !bytes.Contains(config, []byte(`"max_tokens":2048`)) || !bytes.Contains(config, []byte(`"n":16`)) {
+				return fail("wrong T4 batch")
+			}
+			return []byte("AR_READY:float16\n"), nil
 		}
 		if r.preNew.GPU == "A100" {
 			return []byte("AR_READY:bfloat16\n"), nil
@@ -183,7 +191,7 @@ func (r *colabRig) invoke(ctx context.Context, op string, args ...string) ([]byt
 			return fail("unexpected download")
 		}
 		choices := make([]string, 16)
-		if r.c.opts.Problem.Mode == admission.Moonshot {
+		if r.c.opts.Problem.Mode == admission.Moonshot && r.preNew.GPU != "T4" {
 			choices = make([]string, 32)
 		}
 		copy(choices, r.batches[0])
@@ -242,10 +250,10 @@ func TestColabSelectTierStrictD3a(t *testing.T) {
 	tier := m.Tiers["tier_32b"]
 	tier.PreflightStatus = "verified_live"
 	m.Tiers["tier_32b"] = tier
-	if v, err := selectColabTier(m, admission.Moonshot, 80000, 80000, 0, false); err != nil || v.TierName != "tier_32b" {
+	if v, err := colabCascadePlan(m, admission.Moonshot, 80000, 80000, 0, nil); err != nil || len(v) != 3 || v[0].TierName != "tier_32b" {
 		t.Fatal(v, err)
 	}
-	if _, err := selectColabTier(m, admission.Moonshot, 80000, 56000, 0, true); !errors.Is(err, ErrColabBudget) {
+	if _, err := colabCascadePlan(m, admission.Moonshot, 80000, 56000, 0, map[string]bool{"L4": true}); !errors.Is(err, ErrColabBudget) {
 		t.Fatal("503 downgraded on budget failure")
 	}
 }
@@ -310,6 +318,8 @@ func TestColabCLIResolvesMissingHome(t *testing.T) {
 	}
 }
 
+const assignmentFailure = "POST /tun/m/assign: HTTP 503"
+
 func TestColabAssignment503ObservedCLIError(t *testing.T) {
 	matrix, err := LoadColabRuntimeMatrix()
 	must(t, err)
@@ -322,7 +332,19 @@ func TestColabAssignment503ObservedCLIError(t *testing.T) {
 	}{
 		{"observed-cli-503", observed, errCapacity503},
 		{"observed-cli-503-wrapped", wrapped, errCapacity503},
-		{"http-503", "HTTP 503", errCapacity503},
+		{"http-503", assignmentFailure, errCapacity503},
+		{"bare-503", "HTTP 503", errColabCLI},
+		{"conflicting-status", "HTTP 400\n" + observed, errColabCLI},
+		{"other-server", "https://example.org/tun/m/assign: HTTP 503", errColabCLI},
+		{"distant", "/tun/m/assign: " + strings.Repeat("x", 401) + " HTTP 503", errColabCLI},
+		{"banner", "[colab] update\n\n" + observed, errCapacity503},
+		{"oauth", "POST /oauth2/token HTTP 503", errColabCLI},
+		{"other", observed + " accounts.google.com", errColabCLI},
+		{"allocated", "Assigned VM\n" + observed, errColabCLI},
+		{"connected", observed + " Connected", errColabCLI},
+		{"ambiguous", observed + " /userinfo", errColabCLI},
+		{"wrong-path", "/tun/m/assignments HTTP 503", errColabCLI},
+		{"large", observed + strings.Repeat(" ", 64<<10), errColabCLI},
 		{"forbidden", "403 Forbidden", errColabCLI},
 		{"colab-unauthorized", "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Unauthorized", errColabCLI},
 		{"colab-unauthorized-then-blank-unavailable", "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Unauthorized\n\nNote: Service Unavailable", errColabCLI},
@@ -348,10 +370,11 @@ func TestColabRoutingAllocationAndGuard(t *testing.T) {
 		success bool
 	}{
 		{"preferred", nil, []string{"H100"}, true},
-		{"second", []string{"HTTP 503"}, []string{"H100", "A100"}, true},
-		{"capacity", []string{"HTTP 503", "503 Server Error"}, []string{"H100", "A100", "L4"}, true},
+		{"second", []string{assignmentFailure}, []string{"H100", "A100"}, true},
+		{"capacity", []string{assignmentFailure, "503 Server Error: /tun/m/assign"}, []string{"H100", "A100", "L4"}, true},
+		{"fourth", []string{assignmentFailure, assignmentFailure, assignmentFailure}, []string{"H100", "A100", "L4", "T4"}, true},
 		{"non-capacity", []string{"HTTP 403"}, []string{"H100"}, false},
-		{"not-all-503", []string{"HTTP 503", "timeout 503 seconds"}, []string{"H100", "A100"}, false},
+		{"not-all-503", []string{assignmentFailure, "timeout 503 seconds"}, []string{"H100", "A100"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newColabRig(t, "", "run-route")
@@ -395,6 +418,165 @@ func TestColabRoutingAllocationAndGuard(t *testing.T) {
 				t.Fatal(r.calls)
 			}
 		})
+	}
+}
+
+func TestColabT4PlanAndFreshBudget(t *testing.T) {
+	m, err := LoadColabRuntimeMatrix()
+	must(t, err)
+	refused := map[string]bool{"L4": true}
+	for _, tc := range []struct{ live, effective, high int64 }{{120000, 54000, 0}, {120000, 120000, 26001}, {1375010, 60000, 0}, {1375010, 1375010, 20001}} {
+		if _, err := colabCascadePlan(m, admission.Standard, tc.live, tc.effective, tc.high, refused); !errors.Is(err, ErrColabBudget) {
+			t.Fatal(tc, err)
+		}
+	}
+	for _, live := range []int64{120000, 1375010} {
+		plan, err := colabCascadePlan(m, admission.Standard, live, live, 0, map[string]bool{"H100": true, "A100": true})
+		must(t, err)
+		if len(plan) != 1 || plan[0].GPU != "L4" {
+			t.Fatal(plan)
+		}
+		plan, err = colabCascadePlan(m, admission.Standard, live, live, 0, refused)
+		must(t, err)
+		if len(plan) != 2 || plan[1] != (colabCascadeTarget{"tier_t4", "T4", "tier_8b_capacity_503"}) {
+			t.Fatal(plan)
+		}
+	}
+	tier := m.Tiers["tier_8b"]
+	tier.ReserveMarginMCU = 11000
+	m.Tiers["tier_8b"] = tier
+	if _, err := colabCascadePlan(m, admission.Moonshot, 61000, 61000, 0, refused); !errors.Is(err, errColabState) {
+		t.Fatal(err)
+	}
+	r := newColabRig(t, "", "run-fresh")
+	r.newFailure = []string{assignmentFailure}
+	polls := 0
+	r.c.invoke = func(ctx context.Context, op string, args ...string) ([]byte, error) {
+		if op == "usage" {
+			polls++
+			if polls == 4 {
+				r.balance = 54000
+			}
+		}
+		return r.invoke(ctx, op, args...)
+	}
+	if err := r.c.Start(t.Context(), "fresh001"); !errors.Is(err, ErrColabBudget) || !slices.Equal(r.gpus, []string{"L4"}) || len(r.c.Refusals()) != 1 {
+		t.Fatal(err, r.calls)
+	}
+}
+
+func TestColabRefusalRequiresZeroBeforeAndAfter(t *testing.T) {
+	for _, mode := range []string{"oauth", "active", "present", "unknown", "pre-debit", "post-debit", "post-active", "pre-error", "post-error"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newColabRig(t, "", "run-refusal")
+			r.newFailure = []string{assignmentFailure}
+			if mode == "oauth" {
+				r.newFailure[0] = "/oauth2/token HTTP 503"
+			}
+			polls, sessions := 0, 0
+			r.c.invoke = func(ctx context.Context, op string, args ...string) ([]byte, error) {
+				if op == "usage" {
+					polls++
+					if mode == "active" && polls == 2 || mode == "post-active" && polls == 3 {
+						r.assignments = 1
+					} else {
+						r.assignments = 0
+					}
+					r.usageErr = mode == "pre-error" && polls == 2 || mode == "post-error" && polls == 3
+					r.balance = 120000
+					if mode == "pre-debit" && polls == 2 || mode == "post-debit" && polls == 3 {
+						r.balance -= 10
+					}
+				}
+				if op == "sessions" {
+					sessions++
+					if sessions == 1 {
+						if mode == "present" {
+							return []byte("[" + r.preNew.SessionName + "] ep | Hardware: L4 | Shape: STANDARD | Variant: GPU"), nil
+						}
+						if mode == "unknown" {
+							return nil, errors.New("unknown")
+						}
+					}
+				}
+				return r.invoke(ctx, op, args...)
+			}
+			if err := r.c.Start(t.Context(), "uncert01"); err == nil || mode == "oauth" && !errors.Is(err, errColabCLI) {
+				t.Fatal(err)
+			}
+			rows, err := r.events()
+			must(t, err)
+			if len(r.c.Refusals()) != 0 || len(r.gpus) != 1 || len(rows) != 1 || rows[0].Phase != "session_settled" || rows[0].SessionCUMilli < 1 || !slices.Contains(r.calls, "stop") {
+				t.Fatal(r.calls, rows)
+			}
+			if strings.HasSuffix(mode, "-debit") && rows[0].SessionCUMilli != 10 {
+				t.Fatal("lost debit", rows)
+			}
+		})
+	}
+}
+
+func TestColabFourRefusalsAndRecovery(t *testing.T) {
+	r := newColabRig(t, "", "run-exhaust")
+	r.c.opts.Problem.Mode = admission.Moonshot
+	tier := r.c.matrix.Tiers["tier_32b"]
+	tier.PreflightStatus = "verified_live"
+	r.c.matrix.Tiers["tier_32b"] = tier
+	r.newFailure = []string{assignmentFailure, assignmentFailure, assignmentFailure, assignmentFailure}
+	if err := r.c.Start(t.Context(), "exhaust1"); !errors.Is(err, errCapacity503) || !slices.Equal(r.gpus, []string{"H100", "A100", "L4", "T4"}) {
+		t.Fatal(err, r.gpus)
+	}
+	rows, err := r.events()
+	must(t, err)
+	leases, err := os.ReadDir(filepath.Join(r.c.stateDir, leaseDir))
+	must(t, err)
+	if len(rows) != 0 || len(leases) != 0 || r.state(t) != (ColabCUState{SchemaVersion: colabStateSchema}) {
+		t.Fatal(rows, leases)
+	}
+	path := filepath.Join(r.c.opts.RunRoot, proofDir, refusalLog)
+	info, err := os.Stat(path)
+	must(t, err)
+	data := readTest(t, path)
+	obs := r.c.Refusals()
+	if info.Mode() != 0600 || len(obs) != 4 || bytes.Count(data, []byte{'\n'}) != 4 {
+		t.Fatal(info.Mode(), obs)
+	}
+	for i, line := range bytes.Split(bytes.TrimSuffix(data, []byte{'\n'}), []byte{'\n'}) {
+		var o ColabRefusalObservation
+		must(t, Decode(line, &o))
+		if o != obs[i] || o.Attempt != i+1 || o.SessionName != obs[0].SessionName || o.AttemptedGPU != r.gpus[i] || !bytes.Equal(line, canonical(t, o)) || Decode(append([]byte(`{"raw":"private",`), line[1:]...), &o) == nil {
+			t.Fatal(o)
+		}
+	}
+	// Replay a crash after CU state publication but before removing the lease.
+	a, err := r.c.acquire(false)
+	must(t, err)
+	l := colabLease{State: "capacity_refused", PID: os.Getpid(), PIDStartTicks: 1, RunID: obs[3].RunID, SessionName: obs[3].SessionName, Epoch: 1, AuthorizationSource: "cli_flag", GPUCascadeReason: "tier_8b_capacity_503", EffectiveDtype: "uninitialized", Reservation: *r.preNew, Refusal: &obs[3]}
+	bad := l
+	bad.GPUCascadeReason = "tier_32b_capacity_503"
+	if bad.Validate() == nil {
+		t.Fatal("invalid T4 lease reason")
+	}
+	must(t, a.saveLease(l))
+	must(t, a.close())
+	must(t, r.c.ReconcileOrphans(t.Context()))
+	if !bytes.Equal(data, readTest(t, path)) || len(r.c.Refusals()) != 4 {
+		t.Fatal("duplicate refusal")
+	}
+}
+
+func TestColabRefusalLogFailureRetainsLease(t *testing.T) {
+	r := newColabRig(t, "", "run-log-error")
+	r.newFailure = []string{assignmentFailure}
+	path := filepath.Join(r.c.opts.RunRoot, proofDir, refusalLog)
+	must(t, os.Mkdir(path, 0700))
+	if err := r.c.Start(t.Context(), "logerror"); !errors.Is(err, ErrUnsafePath) || len(r.gpus) != 1 || r.state(t).InflightSession == nil {
+		t.Fatal(err, r.gpus)
+	}
+	must(t, os.Remove(path))
+	must(t, r.c.ReconcileOrphans(t.Context()))
+	if len(r.c.Refusals()) != 1 || r.state(t).InflightSession != nil || len(readTest(t, path)) == 0 {
+		t.Fatal("lost refusal")
 	}
 }
 
@@ -639,7 +821,7 @@ func (r *colabRig) crashAfterNew(t *testing.T) colabLease {
 	t.Helper()
 	a, err := r.c.acquire(true)
 	must(t, err)
-	s, err := r.c.reserve(t.Context(), a, "cli_flag", "crash001", 0)
+	s, err := r.c.reserve(t.Context(), a, "cli_flag", "crash001", nil)
 	must(t, err)
 	_, err = r.c.command(t.Context(), "new", "-s", s.lease.SessionName, "--gpu", s.lease.Reservation.GPU)
 	must(t, err)
@@ -722,6 +904,28 @@ func TestColabFirstPollCrashTeardownOnlyOnce(t *testing.T) {
 	state := r.state(t)
 	if state.CompletedSessionsMCU != 52 || state.HighWaterTotalMCU != 52 || state.InflightSession != nil {
 		t.Fatal(state)
+	}
+}
+
+func TestColabLegacyLeasePostSettlement(t *testing.T) {
+	r := newColabRig(t, "", "run-legacy")
+	l := r.crashAfterNew(t)
+	l.State, l.EffectiveDtype = "active", "fp8_per_tensor"
+	a, err := r.c.acquire(true)
+	must(t, err)
+	must(t, a.saveLease(l))
+	must(t, a.close())
+	i := l.identity()
+	i.Phase, i.CallID, i.BranchID, i.NodeID, i.NodeRevision, i.LeafDecl = "intent", "crash001", "b01", "leaf", 1, "Solution.Main.t0"
+	i.GoalSHA256, i.PromptSHA256, i.WorkerScriptSHA256, i.SanitizedOK, i.TimestampUTC = digest(nil), digest([]byte("{}")), colabLegacyW2WorkerScriptSHA256, true, utcStamp(r.now)
+	must(t, AppendColabEgress(r.c.opts.RunRoot, i))
+	r.advance(time.Minute)
+	must(t, r.c.ReconcileOrphans(t.Context()))
+	must(t, ReconcileEgressRecords(r.c.opts.RunRoot, r.c.opts.Authority, l.RunID))
+	rows, err := r.events()
+	must(t, err)
+	if len(rows) != 3 || rows[1].Phase != "session_settled" || rows[1].WorkerScriptSHA256 != "" || rows[2].Phase != "interrupted" || rows[2].WorkerScriptSHA256 != colabLegacyW2WorkerScriptSHA256 {
+		t.Fatal(rows)
 	}
 }
 

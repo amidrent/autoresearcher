@@ -87,6 +87,10 @@ class TestWave2(unittest.TestCase):
         cls.policy = {'sweep_pub': base64.b64encode(pub).decode(), 'model_family_map': {'gpt-6.3-astra': 'openai'},
                       'redteam_pubs': {'openai': base64.b64encode(pub).decode()}}
         cls.manifest = cls.build()
+        cls.binary = cls.tmp / 'candidate'
+        cls.binary.write_bytes(b'fixture binary')
+        cls.binary.chmod(0o700)
+        cls.t4 = cls.build_t4()
 
     @classmethod
     def openssl(cls, *args):
@@ -181,6 +185,264 @@ class TestWave2(unittest.TestCase):
                                sigterm_recovery=dict(before=[], after=[], orphan_sessions=0, signal='SIGTERM', recover_exit_code=0)))
         return dict(schema_version='ar.w2_acceptance_manifest.v1', engine_version='0.5.0.dev2', git_head_sha=REV, passed=True,
                     gates={A: a, B: b, C: c, D: d, E: matrix()})
+
+    @classmethod
+    def reseal(cls, g):
+        env = g['proof_envelope']
+        p, events = env['provenance'], g['colab_egress']
+        paid = iter(r for r in events if r['phase'] in ('complete', 'session_settled'))
+        prev = ''
+        for seq, entry in enumerate(g['run_ledger'], 1):
+            if entry['event'] in ('open_prover_attempt', 'colab_session_settled'):
+                row = next(paid)
+                row['egress_event_sha256'] = w2.event_digest(row)
+                entry.update(artifact_sha256=row['egress_event_sha256'], controller_tab_id=row['session_name'],
+                             timestamp_utc=row['timestamp_utc'])
+                if row.get('candidates_verified'):
+                    binding, = p['open_prover_models'][0]['verified_leaf_bindings']
+                    binding.update(egress_event_sha256=row['egress_event_sha256'])
+            entry.update(seq=seq, prev_entry_sha256=prev, run_id=g['run_id'])
+            entry.pop('signature', None)
+            entry['signature'] = cls.sign('run-ledger', entry)
+            prev = sha(entry)
+        p.update(run_id=g['run_id'], ledger_head_sha256=prev, ledger_head_seq=len(g['run_ledger']),
+                 colab_egress_sha256=digest(lines(events)))
+        env['signature'] = cls.sign('proof-meta', p)
+        g['pipeline_check']['proof_envelope_sha256'] = sha(env)
+        if p['status'] == 'interrupted':
+            g['first_ledger_sha256'] = digest(lines(g['run_ledger']))
+
+    @classmethod
+    def build_t4(cls, initialized=False, decl='Solution.Main.w2_ellipsoidal_support_upper'):
+        live = deepcopy(cls.manifest['gates'][D])
+        live['problem_id'] = 'problem-live'
+        for entry in live['run_ledger'][:-2]:
+            entry['timestamp_utc'] = '2026-12-01T11:58:00Z'
+        live['sessions'].pop('sigterm_recovery')
+        intent, complete, bill = live['colab_egress']
+        profile = dict(model_repo='AI-MO/Kimina-Prover-RL-1.7B', model_revision_sha='1dfd2228afcc35b16eb008a81dfc2b2707750f78',
+                       gpu='T4', effective_dtype='float16')
+        reason = 'tier_8b_capacity_503'
+        for row in live['colab_egress']:
+            row.update(profile, gpu_cascade_reason=reason)
+        receipt, = live['leaf_audits'].values()
+        receipt.update(profile, leaf_decl=decl)
+        intent['leaf_decl'] = complete['leaf_decl'] = decl
+        live['leaf_audits'] = {sha(receipt) + '.json': receipt}
+        complete['local_audit_receipt_sha256'] = sha(receipt)
+        bill.update(conservative_rate_mcu_per_hr=1500, session_cu_milli=26)
+        p = live['proof_envelope']['provenance']
+        model, = p['open_prover_models']
+        model.update(model_id=profile['model_repo'], model_revision_sha=profile['model_revision_sha'], gpu='T4',
+                     effective_dtype='float16', cumulative_cu_milli=26, cumulative_cu=0.026)
+        model['verified_leaf_bindings'][0].update(model_repo=profile['model_repo'], model_revision_sha=profile['model_revision_sha'],
+                                                   local_audit_receipt_sha256=sha(receipt), leaf_decl=decl)
+        live['audit_receipt'] = dict(schema_version='ar-v6.audit.v1', status='verified', failure_code='',
+                                     challenge_path='01_intake/Challenge.lean', challenge_sha256=p['challenge_sha256'],
+                                     solution_files=[dict(path='Solution/Main.lean', sha256=sha('assembled'), loc=8)],
+                                     lean_version='Lean 4.35.0', target_decl=w2.TARGET, challenge_decl='Challenge.goal',
+                                     resolved_proof_decl='Solution.Main.' + w2.TARGET, resolved_goal_decl='Challenge.goal',
+                                     axioms=[], sorry_count=0, comparator_pass=True, leanchecker_pass=True, sandbox_enforced=True,
+                                     sandbox_backend='bwrap-unshare-net', elapsed_ms=10, timestamp_utc=STAMP)
+        p.update(engine_version='0.5.0', audit_receipt_sha256=sha(live['audit_receipt']))
+        cls.reseal(live)
+        refusal = dict(schema_version='ar.colab_refusal.v1', run_id=live['run_id'], problem_id='problem-live', epoch=1,
+                       attempt=1, session_name=intent['session_name'], attempted_tier='tier_8b', attempted_gpu='L4',
+                       next_cascade_reason=reason, zero_assignments_pre_stop=True, zero_assignments_post_stop=True,
+                       balance_unchanged=True, timestamp_utc='2026-12-01T11:58:59Z')
+        run = 'run-recovery'
+        name = 'ar-leaf-' + digest(run.encode())[:8] + '-call0001'
+        state = dict(schema_version='ar.colab_cu_state.v1', completed_sessions_mcu=26, high_water_total_mcu=26)
+        recovery = dict(run_id=run, session_name=name, command='colab sessions', before=[name], after=[], orphan_sessions=0,
+                        signal='SIGTERM', signal_utc=STAMP, recover_exit_code=0, repeat_recover_exit_code=0,
+                        repeat_charge_mcu=0, repeat_launches=0, first_cu_state_sha256=sha(state), cu_state=state,
+                        inflight_session=None, lease_count=0, proof_envelope=deepcopy(live['proof_envelope']), leaf_audits={},
+                        pipeline_check=dict(command='pipeline-check --through-stage 4', run_id=run,
+                                            report=dict(mode='live', status='PASS', through_stage=4)))
+        ledger = deepcopy(live['run_ledger'])
+        recovery['run_ledger'] = ledger if initialized else [ledger[0], ledger[1], ledger[-1]]
+        recovery['run_ledger'].append(dict(schema_version='ar.run_ledger.v1', event='recovery_interrupted', family='',
+                                           controller_tab_id='', role='', epoch=1, timestamp_utc='2026-12-01T12:00:02Z'))
+        events = deepcopy(live['colab_egress'])
+        recovery['colab_egress'] = events if initialized else events[-1:]
+        for row in events:
+            row.update(session_name=name, run_id=run)
+        for key in ('candidates_verified', 'selected_candidate_index', 'local_audit_receipt_sha256'):
+            del events[1][key]
+        p = recovery['proof_envelope']['provenance']
+        p.update(status='interrupted', audit_receipt_sha256='', simplify_receipt_sha256='')
+        model, = p['open_prover_models']
+        model.update(verified_leaves=0, verified_leaf_bindings=[])
+        if not initialized:
+            p.pop('critic_reviews_sha256')
+            model.update(calls=0, effective_dtype='uninitialized')
+            events[-1]['effective_dtype'] = 'uninitialized'
+        cls.reseal(recovery)
+        return dict(schema_version='ar.w2_t4_fallback_manifest.v1', engine_version='0.5.0', git_head_sha=REV, passed=True,
+                    binary_sha256=digest(cls.binary.read_bytes()), binary_version=f'autoresearcher 0.5.0 ({REV})',
+                    gates=dict(gate_d_live_t4_leaf=live, l4_refusal_observation=[refusal], sigterm_t4_recovery=recovery))
+
+    def check_t4(self, m):
+        return w2.validate_manifest_t4(m, REV, self.policy, self.binary)
+
+    def test_t4_signed_qualified_leaf_and_recovery(self):
+        for m in (self.t4, self.build_t4(initialized=True)):
+            self.assertEqual(self.check_t4(m), m)
+        with self.assertRaisesRegex(ValueError, 'no verified fixture leaf'):
+            self.check_t4(self.build_t4(decl='Solution.Main.unrelated'))
+        for key, value in [('binary_version', 'autoresearcher 0.5.0.dev2'), ('binary_sha256', sha('other')),
+                           ('git_head_sha', 'f' * 40), ('engine_version', '0.5.0.dev2'), ('passed', 1)]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.check_t4(dict(self.t4, **{key: value}))
+
+    def test_t4_independent_refusal_and_signal(self):
+        d, f, s = w2.T4_GATES
+        for gate, fields in [(f, dict(epoch=2, run_id='run-other', problem_id='other', attempted_gpu='A100', attempt=0,
+                                      session_name='ar-leaf-00000000-call0001', timestamp_utc=STAMP, raw='unexpected',
+                                      balance_unchanged=1, zero_assignments_pre_stop=False, zero_assignments_post_stop=False)),
+                             (s, dict(before=[], after=['orphan'], orphan_sessions=1, command='reservation', signal='SIGKILL',
+                                      signal_utc='2026-12-01T11:00:00Z', repeat_launches=1, repeat_charge_mcu=1, lease_count=1,
+                                      inflight_session={}, first_cu_state_sha256=sha('other'), first_ledger_sha256=sha('other'),
+                                      recover_exit_code=1, repeat_recover_exit_code=1))]:
+            for key, value in fields.items():
+                with self.subTest(gate=gate, key=key), self.assertRaises((ValueError, KeyError)):
+                    m = deepcopy(self.t4)
+                    obj = m['gates'][gate]
+                    (obj[0] if gate == f else obj)[key] = value
+                    self.check_t4(m)
+        for case in ('missing', 'duplicate', 'predates', 'audit', 'pipeline', 'normal_exit', 'signature', 'ledger', 'settlement_pin'):
+            with self.subTest(case=case), self.assertRaises((ValueError, KeyError)):
+                m = deepcopy(self.t4)
+                gates = m['gates']
+                if case == 'missing':
+                    gates[f] = []
+                elif case == 'duplicate':
+                    gates[f] *= 2
+                elif case == 'predates':
+                    gates[f][0]['timestamp_utc'] = '2025-01-01T00:00:00Z'
+                elif case == 'settlement_pin':
+                    gates[s]['colab_egress'][0]['worker_script_sha256'] = w2.WORKER_SHA
+                    self.reseal(gates[s])
+                elif case == 'audit':
+                    gates[d]['audit_receipt']['sorry_count'] = 1
+                elif case == 'pipeline':
+                    gates[s]['pipeline_check']['report']['status'] = 'FAIL'
+                elif case == 'normal_exit':
+                    gates[d]['sessions']['normal_exit']['orphan_sessions'] = 1
+                elif case == 'signature':
+                    gates[s]['proof_envelope']['signature'] = base64.b64encode(bytes(64)).decode()
+                else:
+                    gates[s]['run_ledger'][-1]['event'] = 'recovery_preserved_proved'
+                    self.reseal(gates[s])
+                self.check_t4(m)
+
+    def test_worker_migration_and_phase_wire(self):
+        self.assertEqual(w2.WORKER_SHA, digest((ROOT / 'scripts/ar-colab-worker.py').read_bytes()))
+        old = '3bcd714cc46e9d811e06124f6d6cb2f5cb32a862ab85e349157f1662bbae0881'
+        self.assertEqual(w2.LEGACY_W2_WORKER_SHA, old)
+        for gpu, profile in w2.PROFILES.items():
+            r = dict(zip(w2.MODEL.split(), profile))
+            r.update(phase='interrupted', worker_script_sha256=old)
+            if gpu == 'T4':
+                with self.assertRaises(ValueError):
+                    w2.inference_pin(r)
+            else:
+                w2.inference_pin(r)
+            with self.assertRaises(ValueError):
+                w2.model_tuple(dict(r, effective_dtype='uninitialized'))
+            with self.assertRaises(ValueError):
+                w2.model_tuple(dict(r, effective_dtype='bfloat16' if gpu != 'A100' else 'fp8_per_tensor'))
+        for kind in ('historical', 'mixed', 'settlement'):
+            m = deepcopy(self.manifest)
+            g = m['gates'][D]
+            i, c, s = g['colab_egress']
+            i['worker_script_sha256'] = old
+            if kind != 'mixed':
+                c['worker_script_sha256'] = old
+            if kind == 'settlement':
+                s['worker_script_sha256'] = ''
+            self.reseal(g)
+            if kind == 'historical':
+                self.assertEqual(w2.validate_manifest(m, REV, self.policy), m)
+            else:
+                self.reject(m)
+        for gate in (w2.T4_GATES[0], w2.T4_GATES[2]):
+            for kind in ('legacy', 'settlement', 'cascade', 'rate', 'mixed'):
+                m = self.build_t4(initialized=True)
+                g = m['gates'][gate]
+                i, c, s = g['colab_egress']
+                if kind == 'legacy':
+                    i['worker_script_sha256'] = c['worker_script_sha256'] = old
+                elif kind == 'mixed':
+                    c['worker_script_sha256'] = old
+                elif kind == 'settlement':
+                    s['worker_script_sha256'] = w2.WORKER_SHA
+                elif kind == 'rate':
+                    s['conservative_rate_mcu_per_hr'] = 1499
+                else:
+                    for row in (i, c, s):
+                        row.pop('gpu_cascade_reason')
+                self.reseal(g)
+                with self.subTest(gate=gate, kind=kind), self.assertRaises(ValueError):
+                    self.check_t4(m)
+
+    def test_t4_cli_collection_and_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(w2, 'head', return_value=REV), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            root = Path(tmp)
+            (root / 'colab-leases').mkdir()
+            policy = root / 'policy.json'
+            policy.write_bytes(encode(self.policy))
+            out = root / 'manifest.json'
+            gates = deepcopy(self.t4['gates'])
+            d, f, s = w2.T4_GATES
+            reports = []
+            for gate in (d, s):
+                g = gates[gate]
+                run = root / g['run_id']
+                stage = run / '04_proof'
+                stage.mkdir(parents=True)
+                if gate == d:
+                    (run / '01_intake').mkdir()
+                    (run / '01_intake/problem.json').write_bytes(encode(dict(run_id=g['run_id'], problem_id=g.pop('problem_id'),
+                                                                             challenge_sha256=sha('challenge'))))
+                    (run / '05_verify').mkdir()
+                    (run / '05_verify/audit-receipt.json').write_bytes(encode(g.pop('audit_receipt')))
+                    refusal_file = stage / 'colab_refusals.jsonl'
+                    refusal_file.write_bytes(lines(gates[f]))
+                    (stage / 'leaf_audits').mkdir()
+                else:
+                    (stage / '.colab_cu_state.json').write_bytes(encode(g.pop('cu_state')))
+                    g.pop('lease_count')
+                    g.pop('inflight_session')
+                for key in ('run_ledger', 'colab_egress'):
+                    (stage / (key + '.jsonl')).write_bytes(lines(g.pop(key)))
+                (stage / 'proof_provenance.json').write_bytes(encode(g.pop('proof_envelope')))
+                for filename, receipt in g.pop('leaf_audits').items():
+                    (stage / 'leaf_audits' / filename).write_bytes(encode(receipt))
+                reports.append(encode(g.pop('pipeline_check')['report']))
+                (root / (gate + '.json')).write_bytes(encode(dict(git_head_sha=REV, evidence=g)))
+            opts = ['--binary', str(self.binary), '--clearance-policy', str(policy)]
+            collect = ['--evidence-dir-t4', tmp, '--run-dir', str(root / 'run-live'), '--recovery-run-dir',
+                       str(root / 'run-recovery'), '--out', str(out), *opts]
+            replay = ['--validate-manifest-t4', str(out), *opts]
+            version = self.t4['binary_version'].encode()
+            with patch.object(w2, 'STATE', root), patch.object(w2.subprocess, 'check_output', side_effect=[version, *reports]) as cli:
+                self.assertEqual(w2.main(collect), 0)
+                self.assertEqual([c.args[0][3] for c in cli.call_args_list[1:]], ['5', '4'])
+            self.assertEqual(json.loads(out.read_bytes()), self.t4)
+            with patch.object(w2.subprocess, 'check_output', return_value=version):
+                self.assertEqual(w2.main(replay), 0)
+            with patch.object(w2.subprocess, 'check_output', return_value=b'autoresearcher wrong'):
+                self.assertNotEqual(w2.main(replay), 0)
+            refusal_file.unlink()
+            with patch.object(w2.subprocess, 'check_output', side_effect=[version, reports[0]]):
+                self.assertNotEqual(w2.main(collect), 0)
+            m = deepcopy(self.t4)
+            m['gates'][s]['before'] = []
+            out.write_bytes(encode(m))
+            with patch.object(w2.subprocess, 'check_output', return_value=version):
+                self.assertNotEqual(w2.main(replay), 0)
 
     def reject(self, data):
         with self.assertRaises((ValueError, KeyError, TypeError)):

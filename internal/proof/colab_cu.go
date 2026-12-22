@@ -156,56 +156,69 @@ type ColabTierSelection struct{ TierName, GPUCascadeReason string }
 // Capacity and affordability are separate decisions. Always price the
 // original target *before* considering an unverified tier or an HTTP 503.
 func SelectTier(mode string, liveBalanceMCU, effectiveBalanceMCU, highWaterTotalMCU int64) (ColabTierSelection, error) {
-	return selectColabTier(pinnedMatrix, mode, liveBalanceMCU, effectiveBalanceMCU, highWaterTotalMCU, false)
+	plan, err := colabCascadePlan(pinnedMatrix, mode, liveBalanceMCU, effectiveBalanceMCU, highWaterTotalMCU, nil)
+	if err != nil {
+		return ColabTierSelection{}, err
+	}
+	return ColabTierSelection{plan[0].TierName, plan[0].GPUCascadeReason}, nil
 }
 
-func selectColabTier(m ColabRuntimeMatrix, mode string, live, effective, high int64, capacity503 bool) (ColabTierSelection, error) {
-	var result ColabTierSelection
+type colabCascadeTarget struct{ TierName, GPU, GPUCascadeReason string }
+
+func colabCascadePlan(m ColabRuntimeMatrix, mode string, live, effective, high int64, refused map[string]bool) ([]colabCascadeTarget, error) {
 	p := m.CUPolicy
 	cap := runCap(p, mode)
 	if cap == 0 || high < 0 || live < effective || live > maxColabMCU || m.Validate() != nil {
-		return result, errColabState
+		return nil, errColabState
 	}
 	affordable := func(name string) bool {
 		reserve := m.Tiers[name].ReserveMarginMCU
-		return effective > p.AccountReserveFloorMCU+reserve && high <= cap-reserve
+		return high <= cap-reserve && effective > p.AccountReserveFloorMCU+reserve
 	}
-	name := "tier_32b"
-	if mode == admission.Standard && live <= p.DownscaleThresholdMCU && !capacity503 {
-		name = "tier_8b"
+	primary := "tier_32b"
+	if mode == admission.Standard && live <= p.DownscaleThresholdMCU {
+		primary = "tier_8b"
 	}
-	if !affordable(name) {
-		return result, ErrColabBudget
+	if !affordable(primary) {
+		return nil, ErrColabBudget
 	}
-	if name == "tier_32b" && (capacity503 || m.Tiers[name].PreflightStatus != "verified_live") {
-		result.GPUCascadeReason = "tier_32b_unverified_preflight"
-		if capacity503 {
-			result.GPUCascadeReason = "tier_32b_capacity_503"
+	var plan []colabCascadeTarget
+	reason := ""
+	if primary == "tier_32b" {
+		reason = "tier_32b_unverified_preflight"
+		if m.Tiers[primary].PreflightStatus == "verified_live" {
+			plan = append(plan, colabCascadeTarget{primary, "H100", ""}, colabCascadeTarget{primary, "A100", ""})
+			reason = "tier_32b_capacity_503"
 		}
-		name = m.Tiers[name].CapacityFallbackTier
 	}
-	if m.Tiers[name].PreflightStatus != "verified_live" || !affordable(name) {
-		return ColabTierSelection{}, ErrColabBudget
+	if m.Tiers["tier_8b"].PreflightStatus == "verified_live" && affordable("tier_8b") {
+		plan = append(plan, colabCascadeTarget{"tier_8b", "L4", reason})
+		if refused["L4"] && m.Tiers["tier_t4"].PreflightStatus == "verified_live" && affordable("tier_t4") {
+			plan = append(plan, colabCascadeTarget{"tier_t4", "T4", "tier_8b_capacity_503"})
+		}
 	}
-	result.TierName = name
-	return result, nil
+	if len(plan) == 0 {
+		return nil, ErrColabBudget
+	}
+	return plan, nil
 }
 
 // The host lease doubles as a settlement write-ahead journal. The exact
 // stop observation is durable before touching either account or run totals.
 type colabLease struct {
-	State               string             `json:"state"`
-	PID                 int                `json:"pid"`
-	PIDStartTicks       uint64             `json:"pid_start_ticks"`
-	RunID               string             `json:"run_id"`
-	SessionName         string             `json:"session_name"`
-	Epoch               int                `json:"epoch"`
-	AuthorizationSource string             `json:"authorization_source"`
-	GPUCascadeReason    string             `json:"gpu_cascade_reason"`
-	EffectiveDtype      string             `json:"effective_dtype"`
-	CompletedBeforeMCU  int64              `json:"completed_before_mcu"`
-	Reservation         InflightSession    `json:"reservation"`
-	Settlement          *ColabEgressRecord `json:"settlement,omitzero"`
+	State               string                   `json:"state"`
+	PID                 int                      `json:"pid"`
+	PIDStartTicks       uint64                   `json:"pid_start_ticks"`
+	RunID               string                   `json:"run_id"`
+	SessionName         string                   `json:"session_name"`
+	Epoch               int                      `json:"epoch"`
+	AuthorizationSource string                   `json:"authorization_source"`
+	GPUCascadeReason    string                   `json:"gpu_cascade_reason"`
+	EffectiveDtype      string                   `json:"effective_dtype"`
+	CompletedBeforeMCU  int64                    `json:"completed_before_mcu"`
+	Reservation         InflightSession          `json:"reservation"`
+	Settlement          *ColabEgressRecord       `json:"settlement,omitzero"`
+	Refusal             *ColabRefusalObservation `json:"refusal,omitzero"`
 }
 
 func (l colabLease) path() string { return leaseDir + "/" + l.SessionName + ".json" }
@@ -226,13 +239,19 @@ func (l colabLease) Validate() error {
 	if !nonempty(l.RunID) || !strings.HasPrefix(l.SessionName, "ar-leaf-"+digest([]byte(l.RunID))[:8]+"-") ||
 		l.SessionName != l.Reservation.SessionName || l.PID < 1 || l.PIDStartTicks == 0 || l.Epoch < 1 ||
 		!oneOf(l.AuthorizationSource, "intake_opt_in", "cli_flag") ||
-		!oneOf(l.GPUCascadeReason, "", "tier_32b_capacity_503", "tier_32b_unverified_preflight") ||
-		l.GPUCascadeReason != "" && r.GPU != "L4" || colabRate(r.ModelRepo, r.ModelRevisionSHA, r.GPU, r.EffectiveDtype) == 0 ||
+		!validGPUCascadeReason(r.GPU, l.GPUCascadeReason) || colabRate(r.ModelRepo, r.ModelRevisionSHA, r.GPU, r.EffectiveDtype) == 0 ||
 		l.Reservation.LastOKPollUTC != l.Reservation.StartedUTC || s.Validate() != nil {
 		return errColabState
 	}
+	if o := l.Refusal; o != nil {
+		if l.State != "capacity_refused" || l.Settlement != nil || l.EffectiveDtype != "uninitialized" || o.Validate() != nil ||
+			o.RunID != l.RunID || o.Epoch != l.Epoch || o.SessionName != l.SessionName || o.AttemptedGPU != r.GPU || o.AttemptedTier != l.Reservation.TierName {
+			return errColabState
+		}
+		return nil
+	}
 	if l.Settlement == nil {
-		if !oneOf(l.State, "creating", "active", "stopping", "capacity_refused") {
+		if !oneOf(l.State, "creating", "active", "stopping") {
 			return errColabState
 		}
 		return nil
@@ -412,15 +431,17 @@ type ColabOptions struct {
 // A controller is bound to one wave. Production derives the account lock
 // from the real host account, not HOME, the run root or a worker parameter.
 type ColabCUController struct {
-	opts     ColabOptions
-	matrix   ColabRuntimeMatrix
-	stateDir string
-	now      func() time.Time
-	invoke   func(context.Context, string, ...string) ([]byte, error)
-	pinOnce  sync.Once
-	binary   os.FileInfo
-	mu       sync.Mutex
-	active   *colabSession
+	opts      ColabOptions
+	matrix    ColabRuntimeMatrix
+	stateDir  string
+	now       func() time.Time
+	invoke    func(context.Context, string, ...string) ([]byte, error)
+	pinOnce   sync.Once
+	binary    os.FileInfo
+	mu        sync.Mutex
+	active    *colabSession
+	refusalMu sync.Mutex
+	refusals  []ColabRefusalObservation
 }
 
 func NewColabCUController(o ColabOptions) (*ColabCUController, error) {
@@ -547,14 +568,14 @@ func (c *ColabCUController) recoverLease(a *accountLock, l colabLease) error {
 		if state.CompletedSessionsMCU != l.CompletedBeforeMCU {
 			return errColabState
 		}
-		if state.InflightSession == nil && oneOf(l.State, "creating", "capacity_refused") {
+		if l.State == "capacity_refused" {
+			return c.discardRefusal(a, d, state, l)
+		}
+		if state.InflightSession == nil && l.State == "creating" {
 			return a.removeLease(l)
 		}
 		if !l.matches(state.InflightSession) {
 			return errColabState
-		}
-		if l.State == "capacity_refused" {
-			return discardRefusal(a, d, state, l)
 		}
 		if err := c.freezeSettlement(a, d, state, &l); err != nil {
 			return err
@@ -572,11 +593,108 @@ func (l colabLease) matches(f *InflightSession) bool {
 	return copy == l.Reservation && f.MaxObservedRateMCU >= l.Reservation.MaxObservedRateMCU
 }
 
-func discardRefusal(a *accountLock, d *PinnedDir, state ColabCUState, l colabLease) error {
+const refusalLog = "colab_refusals.jsonl"
+
+type ColabRefusalObservation struct {
+	SchemaVersion           string `json:"schema_version"`
+	RunID                   string `json:"run_id"`
+	ProblemID               string `json:"problem_id"`
+	Epoch                   int    `json:"epoch"`
+	Attempt                 int    `json:"attempt"`
+	SessionName             string `json:"session_name"`
+	AttemptedTier           string `json:"attempted_tier"`
+	AttemptedGPU            string `json:"attempted_gpu"`
+	NextCascadeReason       string `json:"next_cascade_reason"`
+	ZeroAssignmentsPreStop  bool   `json:"zero_assignments_pre_stop"`
+	ZeroAssignmentsPostStop bool   `json:"zero_assignments_post_stop"`
+	BalanceUnchanged        bool   `json:"balance_unchanged"`
+	TimestampUTC            string `json:"timestamp_utc"`
+}
+
+func refusalReason(gpu string) string {
+	return map[string]string{"H100": "tier_32b_gpu_capacity_503", "A100": "tier_32b_capacity_503", "L4": "tier_8b_capacity_503", "T4": "tier_t4_capacity_503"}[gpu]
+}
+
+func (o ColabRefusalObservation) Validate() error {
+	if o.SchemaVersion != "ar.colab_refusal.v1" || !nonempty(o.RunID) || !nonempty(o.ProblemID) || o.Epoch < 1 || o.Attempt < 1 || o.Attempt > 4 ||
+		!sessionPattern.MatchString(o.SessionName) || !strings.HasPrefix(o.SessionName, "ar-leaf-"+digest([]byte(o.RunID))[:8]+"-") ||
+		!slices.Contains(pinnedMatrix.Tiers[o.AttemptedTier].GPUCascadeOrder, o.AttemptedGPU) || o.NextCascadeReason != refusalReason(o.AttemptedGPU) ||
+		!o.ZeroAssignmentsPreStop || !o.ZeroAssignmentsPostStop || !o.BalanceUnchanged || !validTime(o.TimestampUTC) {
+		return errColabState
+	}
+	return nil
+}
+
+func (o ColabRefusalObservation) sameAttempt(v ColabRefusalObservation) bool {
+	return o.SessionName == v.SessionName && o.Epoch == v.Epoch && o.AttemptedTier == v.AttemptedTier && o.AttemptedGPU == v.AttemptedGPU
+}
+
+func (c *ColabCUController) Refusals() []ColabRefusalObservation {
+	c.refusalMu.Lock()
+	defer c.refusalMu.Unlock()
+	return slices.Clone(c.refusals)
+}
+
+// The host account lock serializes check and append. Re-sync even an existing
+// row: recovery may have interrupted the writer immediately after Write.
+func persistRefusal(d *PinnedDir, o ColabRefusalObservation) error {
+	f, err := d.openRegular(refusalLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Mode() != 0600 {
+		return ErrUnsafePath
+	}
+	rows, err := readEvidence[ColabRefusalObservation](d, refusalLog)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, prev := range rows {
+		if prev.RunID != o.RunID || prev.ProblemID != o.ProblemID {
+			return errColabState
+		}
+		if prev.sameAttempt(o) {
+			if found || prev != o {
+				return errColabState
+			}
+			found = true
+		}
+	}
+	if !found {
+		line, err := novelty.Canonical(o)
+		if err != nil || st.Size()+int64(len(line))+1 > maxArtifact || d.checkFile(f, refusalLog) != nil {
+			return errColabState
+		}
+		if _, err := f.Write(append(line, '\n')); err != nil {
+			return err
+		}
+	}
+	return errors.Join(f.Sync(), d.dir.Sync(), d.checkFile(f, refusalLog), d.Verify())
+}
+
+func (c *ColabCUController) discardRefusal(a *accountLock, d *PinnedDir, state ColabCUState, l colabLease) error {
+	if f := state.InflightSession; f != nil && (!l.matches(f) || f.HighWaterSessionMCU != 0) {
+		return errColabState
+	}
+	if l.Refusal == nil || l.Refusal.ProblemID != c.opts.Problem.ProblemID || l.RunID != c.opts.Problem.RunID {
+		return errColabState
+	}
 	l.State = "capacity_refused"
 	if err := a.saveLease(l); err != nil {
 		return err
 	}
+	o := *l.Refusal
+	if err := persistRefusal(d, o); err != nil {
+		return err
+	}
+	c.refusalMu.Lock()
+	if !slices.ContainsFunc(c.refusals, o.sameAttempt) {
+		c.refusals = append(c.refusals, o)
+	}
+	c.refusalMu.Unlock()
 	state.InflightSession = nil
 	if err := saveCUState(d, state); err != nil {
 		return err
@@ -589,6 +707,10 @@ func (c *ColabCUController) freezeSettlement(a *accountLock, d *PinnedDir, state
 	// account poll returns. The usage command has its own matrix deadline.
 	now := c.now().UTC()
 	u, usageErr := c.usage(context.Background())
+	return c.freezeObservedSettlement(a, d, state, l, now, u, usageErr)
+}
+
+func (c *ColabCUController) freezeObservedSettlement(a *accountLock, d *PinnedDir, state ColabCUState, l *colabLease, now time.Time, u ColabUsage, usageErr error) error {
 	f := state.InflightSession
 	if !l.matches(f) || state.CompletedSessionsMCU != l.CompletedBeforeMCU {
 		return errColabState
@@ -705,6 +827,7 @@ type colabSession struct {
 	lastTick      time.Time
 	lastBalance   int64
 	failures      int
+	attempt       int
 	refused       bool
 	closeErr      error
 }
@@ -755,8 +878,9 @@ func (c *ColabCUController) start(ctx context.Context, callID string) (*colabSes
 	}
 	// A confirmed HTTP capacity refusal is the only retryable allocation
 	// failure. Every new attempt repeats the assignment and budget guards.
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
+	refused := map[string]bool{}
+	for attempt := 1; attempt <= 4; attempt++ {
+		if attempt > 1 {
 			a, err = c.acquire(true)
 			if err != nil {
 				return nil, err
@@ -765,7 +889,7 @@ func (c *ColabCUController) start(ctx context.Context, callID string) (*colabSes
 				return nil, err
 			}
 		}
-		s, err := c.reserve(ctx, a, auth.Source, callID, attempt)
+		s, err := c.reserve(ctx, a, auth.Source, callID, refused)
 		if err != nil {
 			return nil, err
 		}
@@ -778,14 +902,15 @@ func (c *ColabCUController) start(ctx context.Context, callID string) (*colabSes
 		}
 		s.cancel(err)
 		<-s.done
-		if !s.refused || s.closeErr != nil || s.lease.Reservation.TierName != "tier_32b" {
+		if !s.refused || s.closeErr != nil {
 			return nil, errors.Join(err, s.closeErr)
 		}
+		refused[s.identity.GPU] = true
 	}
 	return nil, errCapacity503
 }
 
-func (c *ColabCUController) reserve(ctx context.Context, a *accountLock, source, callID string, attempt int) (*colabSession, error) {
+func (c *ColabCUController) reserve(ctx context.Context, a *accountLock, source, callID string, refused map[string]bool) (*colabSession, error) {
 	o := c.opts
 	d, err := openStage(o.RunRoot, false)
 	if err != nil {
@@ -855,19 +980,17 @@ func (c *ColabCUController) reserve(ctx context.Context, a *accountLock, source,
 	if u.ActiveAssignments != 0 {
 		return nil, ErrColabBusy
 	}
-	choice, err := selectColabTier(c.matrix, o.Problem.Mode, u.BalanceMCU, u.BalanceMCU-lag, state.HighWaterTotalMCU, attempt == 2)
+	plan, err := colabCascadePlan(c.matrix, o.Problem.Mode, u.BalanceMCU, u.BalanceMCU-lag, state.HighWaterTotalMCU, refused)
 	if err != nil {
 		return nil, err
 	}
-	tier := c.matrix.Tiers[choice.TierName]
-	index := 0
-	if attempt == 1 {
-		if choice.TierName != "tier_32b" {
-			return nil, errCapacity503
-		}
-		index = 1
+	index := slices.IndexFunc(plan, func(target colabCascadeTarget) bool { return !refused[target.GPU] })
+	if index < 0 {
+		return nil, errCapacity503
 	}
-	gpu := tier.GPUCascadeOrder[index]
+	choice := plan[index]
+	tier := c.matrix.Tiers[choice.TierName]
+	gpu := choice.GPU
 	ticks, err := pidStartTicks(os.Getpid())
 	if err != nil {
 		return nil, err
@@ -895,7 +1018,7 @@ func (c *ColabCUController) reserve(ctx context.Context, a *accountLock, source,
 	return &colabSession{
 		c: c, account: a, stage: d, model: c.matrix.Models[tier.ModelKey], identity: l.identity(),
 		ctx: work, cancel: cancel, newDone: make(chan struct{}), done: make(chan struct{}),
-		lease: l, state: state, lastTick: now, lastBalance: u.BalanceMCU,
+		lease: l, state: state, attempt: len(refused) + 1, lastTick: now, lastBalance: u.BalanceMCU,
 	}, nil
 }
 
@@ -1015,6 +1138,19 @@ func (s *colabSession) stopAndFreeze() error {
 	l := &s.lease
 	l.State = "stopping"
 	journalErr := s.account.saveLease(*l)
+	capacity := errors.Is(context.Cause(s.ctx), errCapacity503) && s.state.InflightSession.HighWaterSessionMCU == 0
+	preStopRefused := false
+	if capacity {
+		u, errU := s.c.usage(context.Background())
+		raw, errS := s.c.sessions(context.Background())
+		preStopRefused = errU == nil && errS == nil && u.ActiveAssignments == 0 && u.BalanceMCU == l.Reservation.StartBalanceMCU &&
+			sessionAbsent(raw, s.c.matrix.Transport, l.SessionName)
+		if !preStopRefused && errU == nil {
+			// Preserve even a transient pre-stop debit in the high water.
+			_, pollErr := s.state.poll(s.c.now(), u, true)
+			journalErr = errors.Join(journalErr, pollErr, saveCUState(s.stage, s.state))
+		}
+	}
 	// A failed local write must never prevent release of a billable VM.
 	if err := s.c.stop(l.SessionName); err != nil {
 		return errors.Join(err, journalErr)
@@ -1022,13 +1158,20 @@ func (s *colabSession) stopAndFreeze() error {
 	if journalErr != nil {
 		return journalErr
 	}
-	if errors.Is(context.Cause(s.ctx), errCapacity503) && s.state.InflightSession.HighWaterSessionMCU == 0 {
+	if preStopRefused {
+		stopped := s.c.now().UTC()
 		u, err := s.c.usage(context.Background())
 		if err == nil && u.ActiveAssignments == 0 && u.BalanceMCU == l.Reservation.StartBalanceMCU {
-			// A confirmed refused assignment has no paid lifecycle to settle.
 			s.refused = true
-			return discardRefusal(s.account, s.stage, s.state, *l)
+			l.Refusal = &ColabRefusalObservation{
+				SchemaVersion: "ar.colab_refusal.v1", RunID: l.RunID, ProblemID: s.c.opts.Problem.ProblemID,
+				Epoch: l.Epoch, Attempt: s.attempt, SessionName: l.SessionName, AttemptedTier: l.Reservation.TierName,
+				AttemptedGPU: l.Reservation.GPU, NextCascadeReason: refusalReason(l.Reservation.GPU),
+				ZeroAssignmentsPreStop: true, ZeroAssignmentsPostStop: true, BalanceUnchanged: true, TimestampUTC: utcStamp(s.c.now()),
+			}
+			return s.c.discardRefusal(s.account, s.stage, s.state, *l)
 		}
+		return s.c.freezeObservedSettlement(s.account, s.stage, s.state, l, stopped, u, err)
 	}
 	return s.c.freezeSettlement(s.account, s.stage, s.state, l)
 }

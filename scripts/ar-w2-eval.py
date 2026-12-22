@@ -9,6 +9,13 @@ and the candidate's actual `pipeline-check --through-stage 5 --json` output.
 --validate-manifest FILE replays the self-contained evidence against this checkout
 and the *external* --clearance-policy, without a live admission or GPU access.
 The policy and candidate binary are operator inputs, never paths from evidence.
+
+--evidence-dir-t4 DIR takes revision-stamped gate_d_live_t4_leaf.json (command,
+run_id, json_file_sha256, lean_source_sha256, baseline_tactics_verified_failing,
+sessions.normal_exit) and sigterm_t4_recovery.json (RECOVERY_INPUT below).
+Capture first_ledger_sha256 and first_cu_state_sha256 immediately after the
+first recovery; collect with --run-dir and --recovery-run-dir after the repeat.
+Both T4 modes check --binary (default bin/autoresearcher) against the manifest.
 """
 
 import argparse
@@ -35,7 +42,12 @@ SOURCE_SHA = '4ec87fc39dc6f2f60ad88eb999f960d15c3d6013de7ff181dd01fe292b81b38b'
 # ar-lean-lsp-bwrap.py --screen, frozen declaration's lean_statement.
 GOAL_SHA = 'eed49b252e0d5ee6076ce4fb561628427350b38e80863a2782eb4dfd723a71d2'
 TARGET = 'w2_ellipsoidal_support_upper'
-WORKER_SHA = '3bcd714cc46e9d811e06124f6d6cb2f5cb32a862ab85e349157f1662bbae0881'
+T4_SCHEMA = 'ar.w2_t4_fallback_manifest.v1'
+T4_VERSION = '0.5.0'
+T4_GATES = ('gate_d_live_t4_leaf', 'l4_refusal_observation', 'sigterm_t4_recovery')
+WORKER_SHA = 'f16e05e700d9f3c860d8113e3415fdcbcfc9bfcdbd1b896704c2d3da706abe48'
+LEGACY_W2_WORKER_SHA = '3bcd714cc46e9d811e06124f6d6cb2f5cb32a862ab85e349157f1662bbae0881'
+T4 = ('AI-MO/Kimina-Prover-RL-1.7B', '1dfd2228afcc35b16eb008a81dfc2b2707750f78', 'T4', 'float16')
 L4 = ('Goedel-LM/Goedel-Prover-V2-8B', 'dfd02e6271a58375dfbf3ece0175277cf6b6a89a', 'L4', 'fp8_per_tensor')
 ARCHIVES = {'BTN-STD-1', 'Quasar-GD', 'bsu-t1', 'bsu-t2', 'moonshot-tuza-1981'}
 FAMILIES = {'anthropic', 'deepseek', 'google', 'openai'}
@@ -249,7 +261,7 @@ COUNTS = 'candidates_returned candidates_attempted_compile candidates_statically
 BILLING = 'session_started_utc session_stopped_utc conservative_rate_mcu_per_hr session_cu_milli'
 
 
-def ledger(entries, p, pub):
+def ledger(entries, p, pub, recovery=False):
     prev, epoch, mode = '', 0, ''
     paid, contributors, workers = [], [], set()
     launches, retired, commitments = {}, set(), set()
@@ -285,30 +297,56 @@ def ledger(entries, p, pub):
                 commitments.add(tab)
         elif event in ('open_prover_attempt', 'colab_session_settled'):
             require(mode == 'blueprint_portfolio' and e['epoch'] == epoch and not e['family'] and e['role'] == 'leaf-prover')
-            require((epoch, 'formalizer') in workers, 'no production portfolio worker')
+            require(recovery or (epoch, 'formalizer') in workers, 'no production portfolio worker')
             paid.append((event, e['artifact_sha256'], e['controller_tab_id'], epoch))
+        elif event == 'recovery_interrupted':
+            require(recovery and seq == head_seq == len(entries) and e['epoch'] == epoch and not e['family'] and
+                    not e['role'] and not e['controller_tab_id'], 'invalid recovery terminal')
         else:
             require(event in ('simplify_launch', 'simplify_rollback', 'recovery_preserved_proved'))
     same(sorted(contributors), sorted(p['contributing_families']))
-    require(commitments and retired == launches.keys())
+    require(retired == launches.keys() and (entries[-1]['event'] == 'recovery_interrupted' if recovery else commitments))
     require(p['prover_family'] in ('google', 'openai', 'deepseek') and
             (contributors == [p['prover_family']] and p['strategist_family'] in ('', p['prover_family']) or
              sorted(contributors) == ['google', 'openai'] and p['prover_family'] == 'openai' and p['strategist_family'] == 'google'))
     return paid
 
 
-def model_tuple(r, field='model_repo'):
+GOEDEL_32B = ('Goedel-LM/Goedel-Prover-V2-32B', '851bf85d329b0f819e1a44db30e05d16e07d15c0')
+PROFILES = {r[2]: r for r in (L4, T4, (*GOEDEL_32B, 'H100', 'fp8_per_tensor'), (*GOEDEL_32B, 'A100', 'bfloat16'))}
+
+
+def model_tuple(r, field='model_repo', allow_uninitialized=False):
     identity = (r[field], r['model_revision_sha'], r['gpu'], r['effective_dtype'])
-    if identity != L4:
-        require(identity[:2] == ('Goedel-LM/Goedel-Prover-V2-32B', '851bf85d329b0f819e1a44db30e05d16e07d15c0') and
-                identity[2] in ('H100', 'A100') and identity[3] in ('bfloat16', 'fp8_per_tensor'), 'unknown model')
+    profile = PROFILES.get(r['gpu'])
+    require(identity == profile or (allow_uninitialized and profile and identity == (*profile[:3], 'uninitialized')), 'unknown model')
     return identity
+
+
+def cascade_reason(r):
+    gpu = r['gpu']
+    reason = r.get('gpu_cascade_reason')
+    if gpu == 'T4':
+        require(reason == 'tier_8b_capacity_503', 'missing L4 capacity refusal')
+    elif 'gpu_cascade_reason' in r:
+        require(gpu == 'L4' and reason in ('tier_32b_unverified_preflight', 'tier_32b_capacity_503'), 'invalid GPU cascade')
+    else:
+        require(gpu in ('L4', 'H100', 'A100'))
+    return reason
+
+
+def inference_pin(r, current_only=False):
+    identity = model_tuple(r)
+    require(r['phase'] in ('intent', 'complete', 'interrupted') and
+            (r['worker_script_sha256'] == WORKER_SHA or not current_only and identity != T4 and
+             r['worker_script_sha256'] == LEGACY_W2_WORKER_SHA), 'worker pin mismatch')
 
 
 def settlement(r):
     closed(r, COMMON+' '+BILLING+' egress_event_sha256', 'elapsed_ms gpu_cascade_reason elapsed_sec start_balance_mcu stop_balance_mcu')
     rate = integer(r['conservative_rate_mcu_per_hr'])
-    require(rate == (3000 if r['gpu'] == 'L4' else 15000))
+    require(r['phase'] == 'session_settled' and rate == {'L4': 3000, 'T4': 1500, 'A100': 15000, 'H100': 15000}[r['gpu']])
+    cascade_reason(r)
     start, stop = stamp(r['session_started_utc']), stamp(r['session_stopped_utc'])
     elapsed = integer(r.get('elapsed_sec', 0))
     require(start <= stop <= stamp(r['timestamp_utc']) and elapsed == (stop - start + 999999999) // 10**9)
@@ -335,41 +373,52 @@ def verified_leaf(r, audits):
     return pick({**a, 'local_audit_receipt_sha256': h, 'egress_event_sha256': r['egress_event_sha256']}, BINDING)
 
 
-def replay_egress(events, audits, p, paid):
-    require(type(audits) is dict and audits)
+def replay_egress(events, audits, p, paid, winner=L4, recovery=False):
+    require(type(audits) is dict and (recovery or audits))
     audits = audits.copy()
     sessions, settled, calls, models, commitments = {}, set(), {}, {}, []
+    intervals = {}
     require(digest(b''.join(canonical(r)+b'\n' for r in rows(events))) == p['colab_egress_sha256'], 'changed egress log')
     for r in events:
         phase, name = r['phase'], r['session_name']
         require(r['schema_version'] == 'ar.colab_egress.v1' and r['run_id'] == p['run_id'] and
-                re.fullmatch(r'ar-leaf-[a-z0-9]{8}-[a-z0-9]{8}', name) and name not in settled)
+                re.fullmatch('ar-leaf-' + digest(p['run_id'].encode())[:8] + '-[a-z0-9]{8}', name) and
+                (name not in settled or recovery and phase == 'interrupted'))
         require(r['allow_colab_prover'] is True and r['authorization_source'] in ('intake_opt_in', 'cli_flag'))
-        identity = model_tuple(r)
-        cascade = r.get('gpu_cascade_reason', '')
-        if 'gpu_cascade_reason' in r:
-            require(identity == L4 and cascade in ('tier_32b_unverified_preflight', 'tier_32b_capacity_503'))
+        identity = model_tuple(r, allow_uninitialized=recovery and phase == 'session_settled')
+        cascade = cascade_reason(r)
         epoch = integer(r['epoch'], 1)
         if name not in sessions:
-            require(phase == 'intent' and name == 'ar-leaf-'+digest(p['run_id'].encode())[:8]+'-'+r['call_id'][:8])
+            require((recovery and phase == 'session_settled' and identity[3] == 'uninitialized') or
+                    (phase == 'intent' and name.endswith('-' + r['call_id'][:8])))
         session = (epoch, identity, r['authorization_source'], cascade)
         require(sessions.setdefault(name, session) == session, 'session drift')
         model = models.setdefault(identity, {'calls': 0, 'paid': 0, 'bindings': []})
-        stamp(r['timestamp_utc'])
+        when = stamp(r['timestamp_utc'])
+        if winner == T4 and phase in ('intent', 'complete'):
+            first, last = intervals.get(name, (when, when))
+            require(last <= when, 'out-of-order inference')
+            intervals[name] = first, when
         # The wire omits all zero integer fields except the selected index.
         for key in ('round elapsed_ms elapsed_sec start_balance_mcu stop_balance_mcu '+COUNTS).split():
             if key in r:
                 integer(r[key], 1)
         if phase != 'intent':
             require(event_digest(r) == r['egress_event_sha256'], 'wrong event digest')
-            event = 'colab_session_settled' if phase == 'session_settled' else 'open_prover_attempt'
-            commitments.append((event, r['egress_event_sha256'], name, epoch))
+            if phase != 'interrupted':
+                event = 'colab_session_settled' if phase == 'session_settled' else 'open_prover_attempt'
+                commitments.append((event, r['egress_event_sha256'], name, epoch))
         if phase == 'session_settled':
-            require(any(c['session_name'] == name for c in calls.values()))
+            require(identity[3] == 'uninitialized' or any(c['session_name'] == name for c in calls.values()))
             model['paid'] += settlement(r)
+            if name in intervals:
+                first, last = intervals[name]
+                require(stamp(r['session_started_utc']) <= first <= last <= stamp(r['session_stopped_utc']),
+                        'inference outside paid session')
             settled.add(name)
             continue
-        require(phase in ('intent', 'complete') and r['sanitized_ok'] is True and r['worker_script_sha256'] == WORKER_SHA)
+        inference_pin(r, current_only=winner == T4)
+        require(r['sanitized_ok'] is True and (recovery or phase != 'interrupted'))
         hex_hash(r['prompt_sha256'])
         hex_hash(r['goal_sha256'])
         call, round_no = r['call_id'], integer(r.get('round', 0), 0, 3)
@@ -386,23 +435,34 @@ def replay_egress(events, audits, p, paid):
                     not prev.get('candidates_verified') and round_no == prev.get('round', 0)+1), 'reused or noncontiguous call')
             model['calls'] += 1
             continue
+        require(prev and prev['phase'] == 'intent' and prev.get('round', 0) == round_no and
+                prev['prompt_sha256'] == r['prompt_sha256'] and prev['worker_script_sha256'] == r['worker_script_sha256'])
+        if phase == 'interrupted':
+            closed(r, COMMON+' '+INFERENCE+' egress_event_sha256', 'round gpu_cascade_reason elapsed_ms orphan_receipt_sha256')
+            if 'orphan_receipt_sha256' in r:
+                h = r['orphan_receipt_sha256']
+                orphan = audits[h + '.json']
+                verified_leaf(dict(r, local_audit_receipt_sha256=h, selected_candidate_index=integer(orphan['candidate_index'])), audits)
+            continue
         closed(r, COMMON+' '+INFERENCE+' egress_event_sha256',
                'round gpu_cascade_reason elapsed_ms selected_candidate_index local_audit_receipt_sha256 '+COUNTS)
-        require(prev and prev['phase'] == 'intent' and prev.get('round', 0) == round_no and prev['prompt_sha256'] == r['prompt_sha256'])
         n, compiled = r.get('candidates_returned', 0), r.get('candidates_attempted_compile', 0)
         require(compiled + r.get('candidates_statically_rejected', 0) <= n)
         if r.get('candidates_verified'):
             require(r['candidates_verified'] == 1 and compiled > 0)
             integer(r['selected_candidate_index'], 0, n-1)
+            if winner == T4:
+                local = audits[r['local_audit_receipt_sha256'] + '.json']
+                require(stamp(prev['timestamp_utc']) <= stamp(local['verified_utc']), 'audit predates inference')
             model['bindings'].append(verified_leaf(r, audits))
         else:
             require('selected_candidate_index' not in r and 'local_audit_receipt_sha256' not in r)
-    require(not audits and settled == sessions.keys() and all(r['phase'] == 'complete' for r in calls.values()), 'unfinished session')
+    require(not audits and settled == sessions.keys() and all(r['phase'] != 'intent' for r in calls.values()), 'unfinished session')
     require(commitments == paid and len(set(commitments)) == len(paid), 'ledger/egress mismatch')
     seen = []
     for m in rows(p['open_prover_models']):
         closed(m, 'model_id model_revision_sha gpu effective_dtype calls verified_leaves cumulative_cu_milli cumulative_cu verified_leaf_bindings')
-        key = model_tuple(m, 'model_id')
+        key = model_tuple(m, 'model_id', allow_uninitialized=recovery)
         seen.append(key)
         evidence = models[key]
         same(m['calls'], evidence['calls'])
@@ -411,13 +471,19 @@ def replay_egress(events, audits, p, paid):
         bindings = sorted(evidence['bindings'], key=lambda b: b['egress_event_sha256'])
         same(m['verified_leaves'], len(bindings))
         same(m['verified_leaf_bindings'], bindings)
-    require(seen == sorted(models) and L4 in models and any(
-        b['leaf_decl'].split('.')[-1] == TARGET and b['goal_sha256'] == GOAL_SHA for b in models[L4]['bindings']),
-        'no verified L4 fixture leaf')
+    require(seen == sorted(models))
+    if not recovery:
+        require(winner in models and any(b['leaf_decl'].split('.')[-1] == TARGET and b['goal_sha256'] == GOAL_SHA
+                                         for b in models[winner]['bindings']), 'no verified fixture leaf')
+    return models
 
 
-def live_leaf(g, pub):
-    closed(g, 'command run_id json_file_sha256 lean_source_sha256 baseline_tactics_verified_failing proof_envelope leaf_audits colab_egress run_ledger pipeline_check sessions')
+LIVE_INPUT = 'command run_id json_file_sha256 lean_source_sha256 baseline_tactics_verified_failing sessions'
+RUN_FILES = ' proof_envelope leaf_audits colab_egress run_ledger pipeline_check'
+
+
+def live_leaf(g, pub, t4=False):
+    closed(g, LIVE_INPUT + RUN_FILES + (' problem_id audit_receipt' if t4 else ''))
     raw = read(FIXTURE)
     fixture = decode(raw)
     require(g['command'] == 'proof-run' and digest(raw) == g['json_file_sha256'] == FIXTURE_SHA and
@@ -428,17 +494,20 @@ def live_leaf(g, pub):
     closed(env, 'provenance signature')
     p = env['provenance']
     closed(p, PROVENANCE)
-    require(p['schema_version'] == 'ar.proof_provenance.v2' and p['engine_version'] == VERSION and p['authoritative'] is True and
+    require(p['schema_version'] == 'ar.proof_provenance.v2' and p['engine_version'] == (T4_VERSION if t4 else VERSION) and p['authoritative'] is True and
             p['run_id'] == g['run_id'] and p['stage_4_mode'] == 'blueprint_portfolio' and p['status'] == 'proved')
     for key, value in p.items():
         if key.endswith('_sha256') and not (key in ('barrier_report_sha256', 'citations_trace_sha256') and value == ''):
             hex_hash(value)
     verify_signature(pub, 'proof-meta', p, env['signature'])
     paid = ledger(g['run_ledger'], p, pub)
-    replay_egress(g['colab_egress'], g['leaf_audits'], p, paid)
+    models = replay_egress(g['colab_egress'], g['leaf_audits'], p, paid, T4 if t4 else L4)
+    if t4:
+        check_commit_times(g)
+        winning_audit(g['audit_receipt'], p, models[T4]['bindings'])
     same(g['pipeline_check'], {'command': 'pipeline-check --through-stage 5', 'run_id': g['run_id'], 'proof_envelope_sha256': sha(env),
                                'report': {'mode': 'live', 'status': 'PASS', 'through_stage': 5}})
-    closed(g['sessions'], 'normal_exit sigterm_recovery')
+    closed(g['sessions'], 'normal_exit' if t4 else 'normal_exit sigterm_recovery')
     for case, inventory in g['sessions'].items():
         expected = {'before': [], 'after': [], 'orphan_sessions': 0}
         if case == 'sigterm_recovery':
@@ -588,6 +657,186 @@ def collect(args, revision):
     return gates
 
 
+def check_commit_times(g):
+    commits = {e['artifact_sha256']: e for e in g['run_ledger'] if e['event'] in ('open_prover_attempt', 'colab_session_settled')}
+    for row in g['colab_egress']:
+        if row['phase'] in ('complete', 'session_settled'):
+            same(commits[row['egress_event_sha256']]['timestamp_utc'], row['timestamp_utc'])
+
+
+def winning_audit(a, p, bindings):
+    closed(a, 'schema_version status failure_code challenge_path challenge_sha256 solution_files lean_version '
+           'target_decl challenge_decl resolved_proof_decl resolved_goal_decl axioms sorry_count comparator_pass '
+           'leanchecker_pass sandbox_enforced sandbox_backend elapsed_ms timestamp_utc')
+    require(sha(a) == p['audit_receipt_sha256'] and a['challenge_sha256'] == p['challenge_sha256'] and
+            a['schema_version'] == 'ar-v6.audit.v1' and a['status'] == 'verified' and a['failure_code'] == '' and
+            a['sandbox_backend'] == 'bwrap-unshare-net' and re.search(r'\b4\.35\.', a['lean_version']) and
+            all(a[k] is True for k in ('sandbox_enforced', 'comparator_pass', 'leanchecker_pass')), 'unverified parent')
+    integer(a['sorry_count'], 0, 0)
+    integer(a['elapsed_ms'])
+    stamp(a['timestamp_utc'])
+    require(set(rows(a['axioms'], 0)) <= {'Classical.choice', 'Quot.sound', 'propext'})
+    require(a['target_decl'].split('.')[-1] == a['resolved_proof_decl'].split('.')[-1] == TARGET and
+            a['resolved_goal_decl'] in (a['challenge_decl'], 'Challenge.' + a['challenge_decl']))
+    files = {}
+    for f in rows(a['solution_files']):
+        closed(f, 'path sha256 loc')
+        require(re.fullmatch(r'Solution/(?:Vault/)?[A-Za-z0-9_]+\.lean', f['path']) and f['path'] not in files)
+        hex_hash(f['sha256'])
+        integer(f['loc'], 1)
+        files[f['path']] = f['sha256']
+    require(any(b['goal_sha256'] == GOAL_SHA and b['leaf_decl'].split('.')[-1] == TARGET and
+                files.get(b['assembled_file']) == b['assembled_file_sha256'] for b in bindings), 'unbound T4 audit')
+
+
+REFUSAL = ('schema_version run_id problem_id epoch attempt session_name attempted_tier attempted_gpu next_cascade_reason '
+           'zero_assignments_pre_stop zero_assignments_post_stop balance_unchanged timestamp_utc')
+REFUSAL_ROUTES = {'H100': ('tier_32b', 'tier_32b_gpu_capacity_503'), 'A100': ('tier_32b', 'tier_32b_capacity_503'),
+                  'L4': ('tier_8b', 'tier_8b_capacity_503'), 'T4': ('tier_t4', 'tier_t4_capacity_503')}
+
+
+def refusal_observation(records, g):
+    first = next(r for r in g['colab_egress'] if r['gpu'] == 'T4')
+    require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}', g['problem_id']))
+    reserved = {e['epoch']: stamp(e['timestamp_utc']) for e in g['run_ledger'] if e['event'] == 'epoch_reserved'}
+    seen = set()
+    for o in rows(records):
+        closed(o, REFUSAL)
+        same(pick(o, 'run_id problem_id'), pick(g, 'run_id problem_id'))
+        name, gpu = o['session_name'], o['attempted_gpu']
+        require(o['schema_version'] == 'ar.colab_refusal.v1' and
+                re.fullmatch('ar-leaf-' + digest(g['run_id'].encode())[:8] + '-[a-z0-9]{8}', name) and
+                (o['attempted_tier'], o['next_cascade_reason']) == REFUSAL_ROUTES[gpu] and
+                o['zero_assignments_pre_stop'] is o['zero_assignments_post_stop'] is o['balance_unchanged'] is True)
+        integer(o['attempt'], 1, 4)
+        key = (name, integer(o['epoch'], 1), o['attempted_tier'], gpu)
+        require(key not in seen, 'duplicate refusal')
+        seen.add(key)
+        when = stamp(o['timestamp_utc'])
+        require(when >= reserved[o['epoch']], 'refusal predates epoch')
+        if name == first['session_name'] and o['epoch'] == first['epoch']:
+            require(when <= stamp(first['timestamp_utc']) and gpu != 'T4', 'stale refusal')
+    require((first['session_name'], first['epoch'], 'tier_8b', 'L4') in seen, 'missing L4 refusal')
+
+
+RECOVERY_INPUT = ('run_id session_name command before after orphan_sessions signal signal_utc recover_exit_code '
+                  'repeat_recover_exit_code first_ledger_sha256 first_cu_state_sha256 repeat_launches repeat_charge_mcu')
+
+
+def recovery_t4(g, pub):
+    closed(g, RECOVERY_INPUT + RUN_FILES + ' lease_count inflight_session cu_state')
+    name = g['session_name']
+    same(pick(g, 'command before after signal inflight_session'),
+         dict(command='colab sessions', before=[name], after=[], signal='SIGTERM', inflight_session=None))
+    for k in ('orphan_sessions', 'recover_exit_code', 'repeat_recover_exit_code', 'lease_count', 'repeat_launches', 'repeat_charge_mcu'):
+        integer(g[k], 0, 0)
+    env = g['proof_envelope']
+    closed(env, 'provenance signature')
+    p = env['provenance']
+    closed(p, PROVENANCE.replace(' critic_reviews_sha256', ''), 'critic_reviews_sha256')
+    require(p['schema_version'] == 'ar.proof_provenance.v2' and p['engine_version'] == T4_VERSION and
+            p['run_id'] == g['run_id'] and p['authoritative'] is True and p['stage_4_mode'] == 'blueprint_portfolio' and
+            p['status'] == 'interrupted' and p['audit_receipt_sha256'] == p['simplify_receipt_sha256'] == p['barrier_report_sha256'] == '')
+    for k, value in p.items():
+        if k.endswith('_sha256') and k not in ('audit_receipt_sha256', 'simplify_receipt_sha256', 'barrier_report_sha256'):
+            if k != 'citations_trace_sha256' or value != '':
+                hex_hash(value)
+    verify_signature(pub, 'proof-meta', p, env['signature'])
+    entries, events = g['run_ledger'], g['colab_egress']
+    paid = ledger(entries, p, pub, recovery=True)
+    models = replay_egress(events, g['leaf_audits'], p, paid, T4, recovery=True)
+    bill, = [r for r in events if r['phase'] == 'session_settled']
+    require(bill['session_name'] == name and bill['gpu'] == 'T4' and bill['epoch'] == entries[-1]['epoch'])
+    require(stamp(bill['session_started_utc']) <= stamp(g['signal_utc']) <= stamp(bill['session_stopped_utc']) <=
+            stamp(bill['timestamp_utc']) <= stamp(entries[-1]['timestamp_utc']), 'signal outside paid interval')
+    check_commit_times(g)
+    if bill['effective_dtype'] == 'float16':
+        require(models[T4]['calls'] > 0 and any(r['phase'] == 'complete' for r in events))
+    else:
+        require(len(events) == 1)
+    state = g['cu_state']
+    closed(state, 'schema_version completed_sessions_mcu high_water_total_mcu')
+    require(state['schema_version'] == 'ar.colab_cu_state.v1' and integer(state['high_water_total_mcu']) >=
+            integer(state['completed_sessions_mcu'], 1) == bill['session_cu_milli'])
+    same(sha(state), g['first_cu_state_sha256'])
+    same(digest(b''.join(canonical(e) + b'\n' for e in entries)), g['first_ledger_sha256'])
+    same(g['pipeline_check'], {'command': 'pipeline-check --through-stage 4', 'run_id': g['run_id'],
+                               'proof_envelope_sha256': sha(env), 'report': {'mode': 'live', 'status': 'PASS', 'through_stage': 4}})
+
+
+def binary_digest(path):
+    # Check the file mode here; candidate_version separately exercises exec.
+    # Offline test artifacts can reside on a noexec temporary filesystem.
+    require(path.is_file() and not path.is_symlink() and path.stat().st_mode & 0o111)
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def validate_manifest_t4(data, revision, policy, binary):
+    closed(data, 'schema_version engine_version git_head_sha binary_version binary_sha256 gates passed')
+    hex_hash(revision, 40)
+    require(data['schema_version'] == T4_SCHEMA and data['engine_version'] == T4_VERSION == read(ROOT/'VERSION').decode().strip()
+            and data['git_head_sha'] == revision and data['binary_version'] == f'autoresearcher {T4_VERSION} ({revision})'
+            and data['binary_sha256'] == binary_digest(binary) and data['passed'] is True, 'stale T4 candidate')
+    gates = data['gates']
+    closed(gates, T4_GATES)
+    live, refusals, interrupted = (gates[k] for k in T4_GATES)
+    pub = base64.b64decode(policy['sweep_pub'], validate=True)
+    live_leaf(live, pub, t4=True)
+    refusal_observation(refusals, live)
+    require(live['run_id'] != interrupted['run_id'])
+    recovery_t4(interrupted, pub)
+    return data
+
+
+def collect_t4_run(args, revision, run, through):
+    require(run and run.is_dir() and not run.is_symlink())
+    gate = T4_GATES[0 if through == 5 else 2]
+    item = decode(read(args.evidence_dir_t4 / (gate + '.json')))
+    closed(item, 'git_head_sha evidence')
+    same(item['git_head_sha'], revision)
+    g = item['evidence']
+    closed(g, LIVE_INPUT if through == 5 else RECOVERY_INPUT)
+    stage = run / '04_proof'
+    audits = stage / 'leaf_audits'
+    require(not stage.is_symlink() and not audits.is_symlink())
+    env = canonical_file(stage / 'proof_provenance.json')
+    same(g['run_id'], env['provenance']['run_id'])
+    g.update(proof_envelope=env, colab_egress=jsonl(stage / 'colab_egress.jsonl'), run_ledger=jsonl(stage / 'run_ledger.jsonl'),
+             leaf_audits={f.name: canonical_file(f) for f in audits.iterdir()} if audits.exists() else {})
+    if through == 5:
+        problem = decode(read(run / '01_intake/problem.json'))
+        require(problem['run_id'] == g['run_id'] and problem['challenge_sha256'] == env['provenance']['challenge_sha256'])
+        g.update(problem_id=problem['problem_id'], audit_receipt=canonical_file(run / '05_verify/audit-receipt.json'))
+    else:
+        state = canonical_file(stage / '.colab_cu_state.json')
+        leases = STATE / 'colab-leases'
+        require(leases.is_dir() and not leases.is_symlink())
+        g.update(cu_state=state, inflight_session=state.get('inflight_session'), lease_count=len(list(leases.iterdir())))
+    report = subprocess.check_output([args.binary, 'pipeline-check', '--through-stage', str(through), '--json', '--run-dir', run.resolve(),
+                                      '--clearance-policy', args.clearance_policy.resolve()], cwd=ROOT, timeout=180, stderr=subprocess.DEVNULL)
+    same(sha(env), digest(read(stage / 'proof_provenance.json')))
+    g['pipeline_check'] = dict(command=f'pipeline-check --through-stage {through}', run_id=g['run_id'],
+                               proof_envelope_sha256=sha(env), report=decode(report))
+    return g
+
+
+def candidate_version(binary, revision):
+    version = subprocess.check_output([binary, 'version'], cwd=ROOT, timeout=10, stderr=subprocess.DEVNULL).decode().strip()
+    same(version, f'autoresearcher {T4_VERSION} ({revision})')
+    return version
+
+
+def collect_t4(args, revision):
+    pin = binary_digest(args.binary)
+    version = candidate_version(args.binary, revision)
+    live = collect_t4_run(args, revision, args.run_dir, 5)
+    refusals = jsonl(args.run_dir / '04_proof/colab_refusals.jsonl')
+    recovery = collect_t4_run(args, revision, args.recovery_run_dir, 4)
+    return dict(schema_version=T4_SCHEMA, engine_version=T4_VERSION, git_head_sha=revision, binary_version=version,
+                binary_sha256=pin, passed=True, gates=dict(zip(T4_GATES, (live, refusals, recovery), strict=True)))
+
+
 def save(path, result):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
@@ -605,17 +854,31 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--validate-manifest', type=Path)
     mode.add_argument('--evidence-dir', type=Path)
+    mode.add_argument('--evidence-dir-t4', type=Path)
+    mode.add_argument('--validate-manifest-t4', type=Path)
     parser.add_argument('--run-dir', type=Path)
-    parser.add_argument('--binary', default='autoresearcher')
+    parser.add_argument('--recovery-run-dir', type=Path)
+    parser.add_argument('--binary')
     parser.add_argument('--clearance-policy', type=Path, default=STATE/'trust/clearance-policy.json')
     parser.add_argument('--out', type=Path)
     args = parser.parse_args(argv)
     try:
         revision = head()
         policy = decode(read(args.clearance_policy))
-        if args.validate_manifest:
+        if args.evidence_dir_t4 or args.validate_manifest_t4:
+            args.binary = Path(args.binary).absolute() if args.binary else ROOT / 'bin/autoresearcher'
+            if args.evidence_dir_t4:
+                data = collect_t4(args, revision)
+                args.out = args.out or STATE/'v050-t4-fallback/T4_ACCEPTANCE_MANIFEST.json'
+            else:
+                data = decode(read(args.validate_manifest_t4))
+                same(data['binary_sha256'], binary_digest(args.binary))
+                same(data['binary_version'], candidate_version(args.binary, revision))
+            result = validate_manifest_t4(data, revision, policy, args.binary)
+        elif args.validate_manifest:
             result = validate_manifest(decode(read(args.validate_manifest)), revision, policy)
         else:
+            args.binary = args.binary or 'autoresearcher'
             result = evaluate(collect(args, revision), revision, policy)
             args.out = args.out or STATE/'v050-w2-acceptance/ACCEPTANCE_MANIFEST.json'
         require(head() == revision, 'candidate moved')
