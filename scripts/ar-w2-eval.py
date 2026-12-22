@@ -35,7 +35,7 @@ SOURCE_SHA = '4ec87fc39dc6f2f60ad88eb999f960d15c3d6013de7ff181dd01fe292b81b38b'
 # ar-lean-lsp-bwrap.py --screen, frozen declaration's lean_statement.
 GOAL_SHA = 'eed49b252e0d5ee6076ce4fb561628427350b38e80863a2782eb4dfd723a71d2'
 TARGET = 'w2_ellipsoidal_support_upper'
-WORKER_SHA = 'befd2f6d576134672adcd8332c8fb8c9f856a384109dab23f211d5bc77c7e28d'
+WORKER_SHA = '3bcd714cc46e9d811e06124f6d6cb2f5cb32a862ab85e349157f1662bbae0881'
 L4 = ('Goedel-LM/Goedel-Prover-V2-8B', 'dfd02e6271a58375dfbf3ece0175277cf6b6a89a', 'L4', 'fp8_per_tensor')
 ARCHIVES = {'BTN-STD-1', 'Quasar-GD', 'bsu-t1', 'bsu-t2', 'moonshot-tuza-1981'}
 FAMILIES = {'anthropic', 'deepseek', 'google', 'openai'}

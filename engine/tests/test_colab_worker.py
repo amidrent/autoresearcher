@@ -69,20 +69,26 @@ class TestColabWorker(unittest.TestCase):
                 worker.precision(*args)
 
     def test_pinned_loader(self):
-        config = dict(idle=900, wall=5700, gpu="L4", repo="example", revision="a" * 40,
-                      model_len=16384, sampling={"n": 16})
-        torch, vllm = Mock(), Mock()
-        torch.cuda.get_device_properties.return_value = types.SimpleNamespace(name="NVIDIA L4", total_memory=23034 << 20)
-        torch.cuda.get_device_capability.return_value = (8, 9)
-        with (patch.dict("sys.modules", {"torch": torch, "vllm": vllm}), patch.dict(worker.os.environ, {}),
-              patch.object(worker.Lifetime, "install"), patch.object(worker.subprocess, "run"), patch("builtins.print")):
-            worker.initialize(config)
-        kwargs = vllm.LLM.call_args.kwargs
-        self.assertFalse(kwargs["trust_remote_code"])
-        self.assertEqual(kwargs["revision"], config["revision"])
-        self.assertEqual(kwargs["tokenizer_revision"], config["revision"])
-        self.assertEqual(kwargs["quantization"], "fp8_per_tensor")
-        self.assertEqual(kwargs["load_format"], "safetensors")
+        for gpu, name, mem, sm, want_quant, want_mode in [
+            ("L4", "NVIDIA L4", 23034, (8, 9), "fp8", "fp8_per_tensor"),
+            ("A100", "NVIDIA A100-SXM4-80GB", 81251, (8, 0), None, "bfloat16"),
+        ]:
+            config = dict(idle=900, wall=5700, gpu=gpu, repo="example", revision="a" * 40,
+                          model_len=16384, sampling={"n": 16})
+            torch, vllm = Mock(), Mock()
+            torch.cuda.get_device_properties.return_value = types.SimpleNamespace(name=name, total_memory=mem << 20)
+            torch.cuda.get_device_capability.return_value = sm
+            with (patch.dict("sys.modules", {"torch": torch, "vllm": vllm}), patch.dict(worker.os.environ, {}),
+                  patch.object(worker.Lifetime, "install"), patch.object(worker.subprocess, "run"),
+                  patch("builtins.print") as printed):
+                worker.initialize(config)
+            kwargs = vllm.LLM.call_args.kwargs
+            self.assertFalse(kwargs["trust_remote_code"])
+            self.assertEqual(kwargs["revision"], config["revision"])
+            self.assertEqual(kwargs["tokenizer_revision"], config["revision"])
+            self.assertEqual(kwargs["quantization"], want_quant)
+            self.assertEqual(kwargs["load_format"], "safetensors")
+            printed.assert_called_once_with("AR_READY:" + want_mode, flush=True)
 
     def test_digest_bound_ordered_batch(self):
         life, model = Mock(), Mock()

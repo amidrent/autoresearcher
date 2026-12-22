@@ -65,7 +65,7 @@ def initialize(config):
     model = LLM(
         model=config["repo"], revision=config["revision"], tokenizer_revision=config["revision"],
         trust_remote_code=False, load_format="safetensors", dtype="bfloat16",
-        quantization=mode if mode == "fp8_per_tensor" else None,
+        quantization="fp8" if mode == "fp8_per_tensor" else None,
         enforce_eager=True, max_model_len=config["model_len"], gpu_memory_utilization=0.90,
     )
     sampling = SamplingParams(**config["sampling"])

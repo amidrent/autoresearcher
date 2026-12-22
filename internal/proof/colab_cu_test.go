@@ -133,15 +133,22 @@ func (r *colabRig) invoke(ctx context.Context, op string, args ...string) ([]byt
 		}
 		return []byte(r.sessions), nil
 	case "exec":
-		if len(args) != 4 || args[2] != "-f" {
-			return fail("exec must use -f")
+		if len(args) != 6 || args[2] != "--timeout" || args[4] != "-f" {
+			return fail("exec must use --timeout and -f")
 		}
-		src, err := os.ReadFile(args[3])
+		src, err := os.ReadFile(args[5])
 		if err != nil {
 			return fail("missing script")
 		}
+		timeouts := r.c.matrix.Transport.SubcommandTimeoutsSec
 		if string(src) == "generate(AR_STATE)\n" {
+			if args[3] != strconv.FormatInt(timeouts.ExecGenerate, 10) {
+				return fail("exec_generate timeout mismatch")
+			}
 			return nil, nil
+		}
+		if args[3] != strconv.FormatInt(timeouts.ExecInit, 10) {
+			return fail("exec_init timeout mismatch")
 		}
 		_, script, found := bytes.Cut(src, []byte{'\n'})
 		if !found || digest(script) != ColabWorkerScriptSHA256 || !bytes.Contains(src, []byte(r.c.matrix.Models[r.c.matrix.Tiers[r.preNew.TierName].ModelKey].HFRevisionSHA)) {
@@ -307,15 +314,18 @@ func TestColabAssignment503ObservedCLIError(t *testing.T) {
 	matrix, err := LoadColabRuntimeMatrix()
 	must(t, err)
 	observed := "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Service Unavailable"
+	wrapped := "ColabRequestError: Failed to issue request POST \nhttps://colab.research.google.com/tun/m/assign?nbh=00000000_0000_0000_0000_00000\n0000000........&variant=GPU&accelerator=L4: Service Unavailable"
 	for _, tc := range []struct {
 		name string
 		raw  string
 		want error
 	}{
 		{"observed-cli-503", observed, errCapacity503},
+		{"observed-cli-503-wrapped", wrapped, errCapacity503},
 		{"http-503", "HTTP 503", errCapacity503},
 		{"forbidden", "403 Forbidden", errColabCLI},
 		{"colab-unauthorized", "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Unauthorized", errColabCLI},
+		{"colab-unauthorized-then-blank-unavailable", "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Unauthorized\n\nNote: Service Unavailable", errColabCLI},
 		{"generic-unavailable", "Service Unavailable", errColabCLI},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -21,7 +21,7 @@ import (
 var (
 	errColabCLI    = errors.New("Colab command failed")
 	errCapacity503 = errors.New("Colab assignment HTTP 503")
-	assignment503  = regexp.MustCompile(`(?i)\b(?:HTTP(?:/[0-9.]+)?\s+503|503 (?:server error|service unavailable)|status(?: code)?[: =]+503|ColabRequestError[^\n]*:\s*Service Unavailable)\b`)
+	assignment503  = regexp.MustCompile(`(?i)\b(?:HTTP(?:/[0-9.]+)?\s+503|503 (?:server error|service unavailable)|status(?: code)?[: =]+503|ColabRequestError:(?:[^\n]|\n[^\n]){0,400}?:\s*Service\s+Unavailable)\b`)
 )
 
 type ColabUsage struct {
@@ -255,7 +255,8 @@ func (s *colabSession) initKernel(script []byte) (string, error) {
 	if err := os.WriteFile(file, body, 0600); err != nil {
 		return "", err
 	}
-	raw, err := s.c.command(s.ctx, "exec_init", "-s", s.identity.SessionName, "-f", file)
+	execInitTimeout := strconv.FormatInt(s.c.matrix.Transport.SubcommandTimeoutsSec.ExecInit, 10)
+	raw, err := s.c.command(s.ctx, "exec_init", "-s", s.identity.SessionName, "--timeout", execInitTimeout, "-f", file)
 	if err != nil {
 		return "", err
 	}
@@ -295,7 +296,8 @@ func (s *colabSession) generate(ctx context.Context, raw []byte) ([]string, erro
 	if _, err := s.c.command(ctx, "upload", "-s", name, filepath.Join(dir, "in.json"), "/content/ar-input.json"); err != nil {
 		return nil, err
 	}
-	if _, err := s.c.command(ctx, "exec_generate", "-s", name, "-f", filepath.Join(dir, "generate.py")); err != nil {
+	execGenTimeout := strconv.FormatInt(s.c.matrix.Transport.SubcommandTimeoutsSec.ExecGenerate, 10)
+	if _, err := s.c.command(ctx, "exec_generate", "-s", name, "--timeout", execGenTimeout, "-f", filepath.Join(dir, "generate.py")); err != nil {
 		return nil, err
 	}
 	if _, err := s.c.command(ctx, "download", "-s", name, "/content/ar-output.json", filepath.Join(dir, "out.json")); err != nil {
