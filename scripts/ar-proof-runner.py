@@ -24,6 +24,8 @@ import time
 
 PC = runpy.run_path(str(Path(__file__).with_name("ar-pc-runner.py")))
 TRANSPORT = PC["TRANSPORT"]
+use_agy = TRANSPORT["use_agy"]
+AGY_TOKEN = PC["AGY_TOKEN"]
 call, decode, canonical = PC["call"], PC["decode"], PC["canonical"]
 pretty_json = PC["pretty_json"]
 INPUT_LIMIT, OUTPUT_LIMIT = 64 << 20, 16 << 20
@@ -551,11 +553,21 @@ export default function (pi) {
 '''
 
 
-def sandbox(args, home, evidence, out, auth, mounts):
-    # Reuse the PC minimal networked Pi namespace and key/observer masks.
-    # Only a disposable single-provider copy and Pi transcript live in /out.
-    cmd = PC["sandbox"](args, home, evidence, [])[:-3]
-    cmd += ["--bind", str(out), "/out", "--ro-bind", "/dev/null", "/04_proof/.strategist_token"]
+def sandbox(args, home, evidence, out, auth, mounts, config_mounts=()):
+    has_socket = "socket" in mounts
+    agy = use_agy(args.family, has_socket=has_socket)
+    if agy and (args.role in RW or mounts):
+        raise ValueError
+    # Only Pi needs the writable /out namespace. Native agy gets individual
+    # file mounts and a disposable brain directory, never the private tree.
+    cmd = TRANSPORT["sandbox"](args, home, evidence, auth if agy else [], out / "transcript" if agy else None,
+                               config_mounts, has_socket=has_socket)[:-3]
+    cmd += ["--ro-bind", "/dev/null", "/04_proof/.strategist_token"]
+    inner = TRANSPORT["interactive_command"](args, home, writable=args.role in RW, has_socket=has_socket)
+    if agy:
+        return cmd + ["--chdir", str(evidence), "--", *inner]
+
+    cmd += ["--bind", str(out), "/out"]
     settings = evidence.parent / "settings.json"
     fd = os.open(settings, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
@@ -572,17 +584,13 @@ def sandbox(args, home, evidence, out, auth, mounts):
         if args.role not in RW:
             raise ValueError
         cmd += ["--bind-fd", "@solution", str(evidence / "Solution")]
-    if "socket" in mounts:
+    inner[inner.index("--session-dir")+1] = "/out/transcript"
+    if has_socket:
         cmd += ["--ro-bind-fd", "@socket", "/run/ar-tools.sock",
                 "--ro-bind", str(evidence.parent / "ar-tools.mjs"), "/run/ar-tools.mjs"]
-    pi = PC["command"](args, home, out / "transcript")
-    pi[pi.index("--session-dir")+1] = "/out/transcript"
-    if args.role in RW:
-        pi[pi.index("--tools")+1] += ",write,edit"
-    if "socket" in mounts:
-        pi[pi.index("--tools")+1] += ",ar_tools"
-        pi += ["--extension", "/run/ar-tools.mjs"]
-    return cmd + ["--chdir", str(evidence), "--", *pi]
+        inner[inner.index("--tools")+1] += ",ar_tools"
+        inner += ["--extension", "/run/ar-tools.mjs"]
+    return cmd + ["--chdir", str(evidence), "--", *inner]
 
 
 def exec_pinned():
@@ -646,13 +654,19 @@ def run_turn(args, req, home, root):
     transcript = out / "transcript"
     transcript.mkdir(mode=0o700, parents=True)
     stage(req, evidence)
-    auth, sensitive = PC["oauth_mount"](args, home, out)
-    if req["tool_socket"]:
+    has_socket = bool(req["tool_socket"])
+    agy = use_agy(args.family, has_socket=has_socket)
+    private = root / "private" if agy else out
+    if agy:
+        private.mkdir(0o700)
+    auth, sensitive = TRANSPORT["oauth_mount"](args.family, home, private, has_socket=has_socket)
+    config_mounts = PC["agy_config_mounts"](args, home, evidence, private, has_socket=has_socket)
+    if has_socket:
         (root / "ar-tools.mjs").write_text(TOOL_ADAPTER, encoding="utf-8")
     nonce = secrets.token_hex(16)
     with pins(req["rw_dir"], req["tool_socket"]) as mounts:
         before = snapshot(mounts, sensitive)
-        cmd = sandbox(args, home, evidence, out, auth, mounts)
+        cmd = sandbox(args, home, evidence, out, auth, mounts, config_mounts)
         launch = [args.hc_space_bin, "Autoresearcher", "--bg", "--raw", "--no-notify", "--name", req["controller_tab_id"],
                   "--cwd", str(evidence), "--", "/usr/bin/python3", "-I", "-B", "-c",
                   'import runpy,sys;runpy.run_path(sys.argv[1])["exec_pinned"]()', str(Path(__file__).absolute()),
@@ -662,14 +676,15 @@ def run_turn(args, req, home, root):
         # The terminal and its PID namespace are retired before harvest.
         verify_pins(req, mounts)
         if auth:
-            fresh = decode(PC["read_owned"](out / "auth.json", PC["LIMIT"], private=True))
+            copy = private / (AGY_TOKEN if agy else "auth.json")
+            fresh = decode(PC["read_owned"](copy, PC["LIMIT"], private=True))
             sensitive += tuple(PC["oauth_values"](fresh))
         after = snapshot(mounts, sensitive)
         verify_pins(req, mounts)
     if not isinstance(result, dict):
         raise ValueError
     PC["reject_echo"](canonical(result), sensitive)
-    text = PC["transcript_text"](args, transcript, sensitive)
+    text = PC["transcript_text"](args, transcript, sensitive, has_socket=has_socket)
     if text is not None:
         result = {"complete": True, "text": text}
     obj = PC["response"](result, nonce, sensitive)

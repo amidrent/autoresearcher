@@ -68,11 +68,44 @@ func (t SimplifyTurn) RunnerTask(ctx context.Context) (string, int, error) {
 	}
 	task := fmt.Sprintf("Follow skills/proof-simplify/SKILL.md for %s, pass %d. Frozen target: %s. Return the skill's exact JSON as structured_json.", t.Role, t.Pass, t.TargetDecl)
 	if t.Role == "simplify-finder" {
-		task += fmt.Sprintf(" Hard time limit: %ds (<= 8m); prioritize the highest-LOC modules and highest-yield safe reductions first, and emit valid ar.simplify_findings.v1 JSON well before the deadline.", seconds)
+		task += fmt.Sprintf(" Hard time limit: %ds (<= 8m). Emit valid ar.simplify_findings.v1 JSON", seconds)
+		if t.Pass == 2 {
+			task += " before 50% of this turn elapses. Do not scan small modules. Inspect only the top 2–3 largest remaining modules by LOC; return the 8–15 highest-yield safe reductions."
+		} else {
+			task += " before 70% of this turn elapses. On multi-module proofs > 500 LOC, work in descending LOC order (> 200 LOC first). Aim for 25–45 non-overlapping findings across all five axes targeting 12–18% total LOC reduction or more. Factor repeated blocks, collapse tactic chains and remove dead helpers and aliases."
+		}
+		task += t.finderModules()
 	} else {
-		task += fmt.Sprintf(" Apply only the independently checked recommendations from findings.json. Hard time limit: %ds (leave >= 5m for controller verification); apply the highest-yield verified edits first and return findings_applied JSON well before the deadline.", seconds)
+		task += fmt.Sprintf(" Apply only independently checked findings from findings.json. Hard time limit: %ds (leave >= 5m for controller verification).", seconds)
+		task += " Sort by expected LOC saved, highest-yield multi-line edits in the largest modules first. Batch per file without redundant full reads. Return findings_applied JSON."
+		if t.Pass == 2 {
+			task += " Finish promptly, leaving >= 5 minutes for final comparator + leanchecker verification. Return immediately if no editing time remains."
+		} else {
+			task += " Finish edits in <= 6 minutes to leave room for controller verification and an optional Pass 2."
+		}
 	}
 	return task, seconds, nil
+}
+
+// Rank the current snapshot here so a read-only finder need not open every
+// module just to count lines. Break ties by path for reproducible prompts.
+func (t SimplifyTurn) finderModules() string {
+	loc := make(map[string]int)
+	for name, raw := range t.EvidenceFiles {
+		if strings.HasPrefix(name, "Solution/") && strings.HasSuffix(name, ".lean") {
+			loc[name] = len(sourceLines(raw))
+		}
+	}
+	names := slices.Sorted(maps.Keys(loc))
+	slices.SortStableFunc(names, func(a, b string) int { return loc[b] - loc[a] })
+	if t.Pass == 2 && len(names) > 3 {
+		names = names[:3]
+	}
+	var modules strings.Builder
+	for _, name := range names {
+		fmt.Fprintf(&modules, "\n%s: %d LOC", name, loc[name])
+	}
+	return modules.String()
 }
 
 // SimplifyRunner returns only the role's structured_json, never a verifier result.

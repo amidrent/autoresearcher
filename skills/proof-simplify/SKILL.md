@@ -13,11 +13,22 @@ code or trust shortcuts, or write receipts, logs or other run artifacts. Do not 
 
 ## 1. `simplify-finder` — read only
 
-Stay strictly within the controller's finder deadline (<= 8 minutes inside Tier 2). Prioritize the largest
-modules and highest-yield safe reductions rather than exhaustively checking minor lines.
+Stay strictly within the controller's finder deadline (<= 8 minutes inside Tier 2). Use the supplied line
+counts to select modules before reading. Time percentages refer to this turn's budget, not the Tier-2 reserve.
 
-Inspect the supplied Solution modules, the immutable challenge and the target's dependency chain. Use only the
-read-only diagnostic tools supplied by the controller. Check **all five** axes:
+- **Pass 1:** On large multi-module proofs (> 500 LOC), work in descending LOC order, modules > 200 LOC first.
+  Aim for 25–45 concrete, non-overlapping findings across all five axes targeting 12–18% total LOC reduction
+  or more. Prefer multi-line structural changes: factor repeated `calc`, inequality or algebra blocks into
+  shared `private lemma`s; replace verbose `have`/`rw`/`calc` chains with `grind`, `nlinarith`, `positivity`,
+  `linarith` or `ring` where justified; drop redundant `have` aliases and dead `private` helpers.
+  Emit valid `ar.simplify_findings.v1` JSON **before 70%** of the allotted time has elapsed.
+- **Pass 2:** The sub-deadline is at most `remaining/3`. **Do not scan small modules.** Inspect only the
+  top 2–3 largest remaining modules by LOC. Pick the 8–15 highest-yield remaining safe reductions by lines
+  saved. Emit valid `ar.simplify_findings.v1` JSON **before 50%** of the allotted time has elapsed so the
+  editor and verifier can finish. Never pad either batch to meet a target.
+
+Check the immutable challenge and target dependencies within this scope. Use only the read-only diagnostic
+tools supplied by the controller. Check **all five** axes:
 
 1. `repetition`: redundant intermediate lemmas or clusters of similar proofs. Identify the common hypothesis
    and the exact specializations of a single general argument.
@@ -50,7 +61,14 @@ Explain the exact edit and why it preserves the argument. Return `findings: []` 
 
 ## 2. `simplify-editor` — isolated Solution copy only
 
-On large multi-module proofs, leave >= 5 minutes for controller verification.
+Sort findings by expected LOC reduction, starting with the highest-yield multi-line edits in the largest
+modules. Batch by file against the original line ranges; avoid redundant full-file reads.
+
+- **Pass 1:** Finish edits in <= 6 minutes to fit controller verification and an optional Pass 2 inside the
+  25-minute Tier-2 reserve.
+- **Pass 2:** Return promptly, leaving >= 5 minutes for final controller verification (comparator + leanchecker).
+  If there is no editing time left, return immediately. The controller's hard deadline always takes precedence.
+
 Recheck each finding against the same snapshot. Discard speculative, cosmetic or out-of-scope changes. If the
 snapshot has drifted, stop. Apply only justified findings in the writable Solution copy. Return exactly
 `{"findings_applied":["p1-f1"]}` with the **actual** Finder IDs applied, or `{"findings_applied":[]}` if none.

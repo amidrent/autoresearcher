@@ -20,6 +20,7 @@ ROLES = ("router", "formalist", "a_star", "editor", "drafter")
 PROVIDERS = {"google": "google-ai-ultra", "openai": "openai", "deepseek": "opencode-go"}
 FAMILIES = (*PROVIDERS, "anthropic")
 AGY_DIR = Path(".gemini/antigravity-cli")
+AGY_MODELS = {"google": "gemini-4-neon-high", "anthropic": "claude-opus-5-5-high"}
 AGY_PLANNER = {"type": "PLANNER_RESPONSE", "source": "MODEL", "model": "claude-opus-5-5-high"}
 
 
@@ -65,12 +66,12 @@ def test_bwrap_role_mounts_and_tools(tmp_path, role, family):
         PC["sandbox"](args, home, evidence, [], staging, config_mounts=mounts)
     with pytest.raises(ValueError):
         PC["command"](args, home, None)
-    runtime = home / (".local/bin/agy" if family == "anthropic" else ".npm-global")
+    runtime = home / (".local/bin/agy" if family in AGY_MODELS else ".npm-global")
     assert has(cmd, "--ro-bind-try", runtime, runtime)
     inner = PC["command"](args, home, transcript)
-    assert args.model in inner
-    if family == "anthropic":
-        assert inner == [str(runtime), "--no-server", "--dangerously-skip-permissions", "--model", "claude-opus-5-5-high"]
+    assert AGY_MODELS.get(family, args.model) in inner
+    if family in AGY_MODELS:
+        assert inner == [str(runtime), "--no-server", "--dangerously-skip-permissions", "--model", AGY_MODELS[family]]
         with pytest.raises(ValueError):
             PC["sandbox"](args, home, evidence, [], staging, transcript)
     else:
@@ -93,13 +94,13 @@ def test_ephemeral_transcript_mount_and_command(tmp_path, role, family):
     transcript.mkdir(mode=0o700, parents=True)
     mounts = PC["agy_config_mounts"](args, home, evidence, private, staging)
     cmd = PC["sandbox"](args, home, evidence, [], staging, transcript, mounts)
-    target = home / AGY_DIR / "brain" if family == "anthropic" else "/run/ar-transcript"
+    target = home / AGY_DIR / "brain" if family in AGY_MODELS else "/run/ar-transcript"
     assert has(cmd, "--bind", transcript, target)
     assert str(transcript.parent) not in cmd and has(cmd, "--ro-bind", evidence, evidence)
     assert cmd.count("--bind") == 1 + int(staging is not None)
     assert ("/out" in cmd) == (role == "drafter")
     inner = PC["command"](args, home, transcript)
-    if family == "anthropic":
+    if family in AGY_MODELS:
         assert inner == PC["command"](args, home, transcript) and "/run/ar-transcript" not in cmd
         settings, onboarding = private / "settings.json", private / "onboarding.json"
         assert mounts == ["--ro-bind", str(settings), str(home / AGY_DIR / "settings.json"),
@@ -205,7 +206,7 @@ def test_truncated_or_ambiguous_channel_rejected(damage):
 
 
 def oauth_fixture(home, family, value):
-    if family == "anthropic":
+    if family in AGY_MODELS:
         return home / AGY_DIR / "antigravity-oauth-token", {"access_token": value, "refresh_token": "offline-refresh"}
     return home / ".pi/agent/auth.json", {PROVIDERS[family]: {"key" if family == "deepseek" else "access": value}}
 
@@ -217,7 +218,7 @@ def test_oauth_copy_filtered_and_echo_rejected_in_either_output(tmp_path, family
     args = config(tmp_path, family)
     assert PC["oauth_mount"](args, tmp_path, private) == ([], ())
     auth, provider = oauth_fixture(tmp_path, family, "offline-only")
-    raw = json.dumps(provider if family == "anthropic" else dict(provider, other={"access": "sibling"}), indent=2)
+    raw = json.dumps(provider if family in AGY_MODELS else dict(provider, other={"access": "sibling"}), indent=2)
     auth.parent.mkdir(parents=True)
     auth.write_text(raw)
     auth.chmod(0o600)
@@ -225,7 +226,7 @@ def test_oauth_copy_filtered_and_echo_rejected_in_either_output(tmp_path, family
     copy = private / auth.name
     assert mount == ["--bind", str(copy), str(auth)]
     assert copy.stat().st_mode & 0o777 == 0o600 and copy.read_bytes() == PC["canonical"](provider)
-    assert set(sensitive) == ({"offline-only", "offline-refresh"} if family == "anthropic" else {"offline-only"})
+    assert set(sensitive) == ({"offline-only", "offline-refresh"} if family in AGY_MODELS else {"offline-only"})
     with pytest.raises(FileExistsError):
         PC["oauth_mount"](args, tmp_path, private)
     copy.write_bytes(PC["canonical"](oauth_fixture(tmp_path, family, "refreshed")[1]))
@@ -242,13 +243,14 @@ def test_oauth_copy_filtered_and_echo_rejected_in_either_output(tmp_path, family
 
 
 @pytest.mark.parametrize("raw", [b"{}", b"[]", b"null", b'"token"', b'{', b'{"a":0,"a":1}', b'{"a":NaN}'])
-def test_agy_rejects_invalid_oauth(tmp_path, raw):
+@pytest.mark.parametrize("family", AGY_MODELS)
+def test_agy_rejects_invalid_oauth(tmp_path, raw, family):
     auth = tmp_path / AGY_DIR / "antigravity-oauth-token"
     auth.parent.mkdir(parents=True)
     auth.write_bytes(raw)
     auth.chmod(0o600)
     with pytest.raises(ValueError):
-        PC["oauth_mount"](config(tmp_path, "anthropic"), tmp_path, tmp_path)
+        PC["oauth_mount"](config(tmp_path, family), tmp_path, tmp_path)
     assert not (tmp_path / auth.name).exists()
 
 
@@ -460,13 +462,14 @@ def test_read_ephemeral_rejects_unsafe_files(tmp_path, kind):
         PC["read_ephemeral"](path)
 
 
-def write_transcript(directory, family, text, ignored="BEGIN-id"):
-    if family == "anthropic":
+def write_transcript(directory, family, text, ignored="BEGIN-id", *, has_socket=False):
+    if family in AGY_MODELS and not has_socket:
         path = directory / "conversation/.system_generated/logs/transcript_full.jsonl"
         path.parent.mkdir(parents=True)
-        records = [{"type": "USER_INPUT", "content": ignored}, dict(AGY_PLANNER, content="analysis"),
-                   dict(AGY_PLANNER, tool_calls=[{"name": "read"}]), {"type": "GENERIC", "content": ignored},
-                   dict(AGY_PLANNER, content=None), dict(AGY_PLANNER, content=""), dict(AGY_PLANNER, content=text)]
+        planner = dict(AGY_PLANNER, model=AGY_MODELS[family])
+        records = [{"type": "USER_INPUT", "content": ignored}, dict(planner, content="analysis"),
+                   dict(planner, tool_calls=[{"name": "read"}]), {"type": "GENERIC", "content": ignored},
+                   dict(planner, content=None), dict(planner, content=""), dict(planner, content=text)]
     else:
         path = directory / "session.jsonl"
         records = [{"type": "session"}, {"type": "message", "message": {"role": "user", "content": ignored}},
@@ -492,7 +495,7 @@ def test_exact_unwrapped_transcript(tmp_path, family):
     text = frame(obj)["text"]
     write_transcript(tmp_path, family, text)
     actual = PC["transcript_text"](config(tmp_path, family), tmp_path)
-    assert actual == "analysis\n" + text + ("" if family == "anthropic" else "\nfooter")
+    assert actual == "analysis\n" + text + ("" if family in AGY_MODELS else "\nfooter")
     assert PC["response"]({"complete": True, "text": actual}, "id", ()) == obj
 
 
@@ -510,9 +513,13 @@ def test_agy_checks_every_turn_even_before_valid_answer(tmp_path, record):
         PC["transcript_text"](config(tmp_path, "anthropic"), tmp_path)
 
 
-def test_agy_rejects_empty_transcript(tmp_path):
-    with pytest.raises(ValueError):
-        PC["transcript_text"](config(tmp_path, "anthropic"), tmp_path)
+@pytest.mark.parametrize("family", AGY_MODELS)
+def test_agy_rejects_empty_transcript(tmp_path, family):
+    with pytest.raises(PC["TransportFailure"], match="transcript-empty"):
+        PC["transcript_text"](config(tmp_path, family), tmp_path)
+    write_transcript(tmp_path, family, "answer").write_bytes(b"")
+    with pytest.raises(PC["TransportFailure"], match="transcript-empty"):
+        PC["transcript_text"](config(tmp_path, family), tmp_path)
 
 
 @pytest.mark.parametrize("missing", [".system_generated", ".system_generated/logs", ".system_generated/logs/transcript_full.jsonl"])
@@ -569,7 +576,7 @@ def test_transcript_pins_directory_before_leaf_open(tmp_path, monkeypatch, famil
     monkeypatch.setitem(PC["transcript_text"].__globals__, "read_ephemeral", swap_parent)
     text = PC["transcript_text"](config(tmp_path, family), directory)
     assert path.parent.is_symlink()
-    assert text == "analysis\ninside" + ("" if family == "anthropic" else "\nfooter")
+    assert text == "analysis\ninside" + ("" if family in AGY_MODELS else "\nfooter")
 
 
 @pytest.mark.parametrize("kind", ["USER_INPUT", "GENERIC", "PLANNER_RESPONSE"])
@@ -596,14 +603,14 @@ def test_pi_rejects_malformed_messages(tmp_path, record):
         record["message"].update(provider=PROVIDERS["google"], model=PC["MODELS"]["google"])
     (tmp_path / "session.jsonl").write_bytes(PC["canonical"](record) + b"\n")
     with pytest.raises(ValueError):
-        PC["transcript_text"](config(tmp_path), tmp_path)
+        PC["transcript_text"](config(tmp_path), tmp_path, has_socket=True)
 
 
 @pytest.mark.parametrize("family", PROVIDERS)
 @pytest.mark.parametrize("field", ["model", "provider"])
 @pytest.mark.parametrize("value", [None, "unexpected"])
 def test_pi_verifies_tool_only_turn_before_valid_answer(tmp_path, family, field, value):
-    path = write_transcript(tmp_path, family, frame(answer())["text"])
+    path = write_transcript(tmp_path, family, frame(answer())["text"], has_socket=True)
     turn = dict(role="assistant", provider=PROVIDERS[family], model=PC["MODELS"][family], content=[{"type": "toolCall"}])
     if value is None:
         del turn[field]
@@ -611,7 +618,7 @@ def test_pi_verifies_tool_only_turn_before_valid_answer(tmp_path, family, field,
         turn[field] = value
     path.write_bytes(PC["canonical"](dict(type="message", message=turn)) + b"\n" + path.read_bytes())
     with pytest.raises(PC["TransportFailure"], match="transcript-model"):
-        PC["transcript_text"](config(tmp_path, family), tmp_path)
+        PC["transcript_text"](config(tmp_path, family), tmp_path, has_socket=True)
 
 
 @pytest.mark.parametrize("record", [{"type": "custom", "role": "assistant"},
@@ -647,7 +654,7 @@ def test_transcript_rejects_unsafe_channel(tmp_path, monkeypatch, family, damage
         (directory / "second.jsonl").write_bytes(path.read_bytes())
     elif damage == "unexpected":
         raw = path.read_bytes()
-        if family == "anthropic":
+        if family in AGY_MODELS:
             (directory / "conversation").rename(tmp_path / "outside")
         else:
             path.unlink()
@@ -727,7 +734,7 @@ def test_whole_turn_and_parent_owned_identity(monkeypatch, tmp_path, channel, fa
                     text += "old-access" if channel == "original" else "new-access"
                 path = write_transcript(private / "transcript", family, text)
                 if channel == "no-assistant":
-                    path.write_bytes(b'{"type":"GENERIC"}\n' if family == "anthropic" else b'{"type":"session"}\n')
+                    path.write_bytes(b'{"type":"GENERIC"}\n' if family in AGY_MODELS else b'{"type":"session"}\n')
             return json.dumps(result).encode()
         return b""
 
@@ -753,7 +760,7 @@ def test_whole_turn_and_parent_owned_identity(monkeypatch, tmp_path, channel, fa
     monkeypatch.setitem(scope, "sign", mock_sign)
     monkeypatch.setitem(PC["TRANSPORT"], "cleanup", lambda hc, name: events.append(["cleanup", hc, name]))
     review_args = (args, tmp_path, tmp_path / "evidence", private, None, {"round": 1})
-    success = channel in ("transcript", "partial", "truncated") or (channel == "empty" and family in ("google", "openai"))
+    success = channel in ("transcript", "partial", "truncated") or (channel == "empty" and family == "openai")
     expected = ["cleanup", "oauth-copy", "transcript"]
     if success:
         result = PC["review"](*review_args)
@@ -767,9 +774,9 @@ def test_whole_turn_and_parent_owned_identity(monkeypatch, tmp_path, channel, fa
             assert failure.value.code == "pty-echo"
             expected.pop()  # Reject the PTY before consulting even a clean transcript.
         elif channel in ("empty", "partial-pty", "truncated-pty"):
-            assert failure.value.code == ("transcript-empty" if family in ("deepseek", "anthropic") else "response-incomplete")
+            assert failure.value.code == ("response-incomplete" if family == "openai" else "transcript-empty")
         elif channel == "no-assistant":
-            assert failure.value.code == ("transcript-empty" if family in ("deepseek", "anthropic") else "response-frame")
+            assert failure.value.code == ("response-frame" if family == "openai" else "transcript-empty")
         elif channel == "duplicate":
             assert failure.value.code == "response-json"
         else:
@@ -780,11 +787,11 @@ def test_whole_turn_and_parent_owned_identity(monkeypatch, tmp_path, channel, fa
         return
     assert events[0][1:4] == ["Autoresearcher", "--bg", "--raw"]
     assert has(events[0], "--bind", private / auth.name, auth)
-    if family == "anthropic":
+    if family in AGY_MODELS:
         assert has(events[0], "--bind", private / "transcript", tmp_path / AGY_DIR / "brain")
         assert has(events[0], "--ro-bind", private / "settings.json", tmp_path / AGY_DIR / "settings.json")
         assert has(events[0], "--ro-bind", private / "onboarding.json", tmp_path / AGY_DIR / "cache/onboarding.json")
-        assert has(events[0], tmp_path / ".local/bin/agy", "--no-server", "--dangerously-skip-permissions", "--model", args.model)
+        assert has(events[0], tmp_path / ".local/bin/agy", "--no-server", "--dangerously-skip-permissions", "--model", AGY_MODELS[family])
     else:
         assert has(events[0], "--bind", private / "transcript", "/run/ar-transcript")
         assert "--session-dir" in events[0]
@@ -792,6 +799,81 @@ def test_whole_turn_and_parent_owned_identity(monkeypatch, tmp_path, channel, fa
     assert result["envelope"]["session_id"] == events[5][2]
     assert result["envelope"]["signature"] == "signed"
     assert result["report"] == obj["report"] and json.loads(result["structured"]) == obj["structured"]
+
+
+@pytest.mark.parametrize("role, echo", [(role, None) for role in ROLES] + [
+    ("drafter", "old-access"), ("drafter", "new-access"),
+])
+def test_google_native_review_signs_policy_identity_or_checks_drafts(tmp_path, monkeypatch, role, echo):
+    args = config(tmp_path, "google", role)
+    home, private = tmp_path / "home", tmp_path / "private"
+    auth, original = oauth_fixture(home, "google", "old-access")
+    auth.parent.mkdir(parents=True)
+    PC["write_private_json"](auth, original)
+    staging = draft_tree(tmp_path) if role == "drafter" else None
+    if staging:
+        obj = {"complete": True}
+        if echo:
+            (staging / "paper.tex").write_text(echo)
+    else:
+        # Only this disposable Google key is available to the real signer.
+        seed = os.urandom(32)
+        public = subprocess.run(["/usr/bin/openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+                                input=bytes.fromhex("302e020100300506032b657004220420") + seed,
+                                capture_output=True, check=True).stdout
+        key = tmp_path / "keys/redteam-google.ed25519"
+        key.parent.mkdir(mode=0o700)
+        key.write_bytes(base64.b64encode(seed + public[-32:]) + b"\n")
+        key.chmod(0o600)
+        pubs = dict.fromkeys(FAMILIES, "unused")
+        pubs["google"] = base64.b64encode(public[-32:]).decode()
+        PC["write_private_json"](tmp_path / "clearance-policy.json", {
+            "schema_version": 3, "redteam_pubs": pubs, "model_family_map": {"gemini-4-neon": "google"}})
+        if role == "router":
+            structured = dict(mode="full_proof", proof_allocation=[])
+        else:
+            schema, verdicts, fields = PC["AUDITS"][role]
+            structured = dict(schema_version=schema, verdict=sorted(verdicts)[0], prior_finding_resolutions=[],
+                              **{field: [] for field in fields})
+        obj = dict(report="Checked.", structured=structured)
+
+    def fake_call(cmd):
+        if cmd[1] == "Autoresearcher":
+            assert has(cmd, "--bind", private / auth.name, auth)
+            assert has(cmd, home / ".local/bin/agy", "--no-server", "--dangerously-skip-permissions",
+                       "--model", "gemini-4-neon-high")
+            assert json.loads((private / "settings.json").read_bytes())["useG1Credits"] is False
+            return b""
+        if cmd[1] == "keep":
+            return b'{"keep":false}'
+        if cmd[1] == "wait":
+            return b'{"ended":true,"status":"idle","reason":"status"}'
+        if cmd[1] == "send":
+            nonce = re.search(r"nonce=([0-9a-f]{32})", cmd[-1]).group(1)
+            write_transcript(private / "transcript", "google", frame(obj)["text"].replace("-id\n", "-" + nonce + "\n"))
+            return b'{"started":true,"wait":{"ended":true,"status":"done","reason":"status"}}'
+        assert cmd[1] == "read"
+        return b'{"text":"rotated"}'
+
+    def cleanup(hc, name):
+        (private / auth.name).write_text('{"access_token":"new-access"}')
+
+    monkeypatch.setitem(PC["review"].__globals__, "call", fake_call)
+    monkeypatch.setitem(PC["TRANSPORT"], "cleanup", cleanup)
+    review_args = (args, home, tmp_path / "evidence", private, staging, {} if role == "router" else {"round": 1})
+    if echo:
+        with pytest.raises(PC["TransportFailure"], match="drafts"):
+            PC["review"](*review_args)
+        return
+    result = PC["review"](*review_args)
+    assert auth.read_bytes() == PC["canonical"](original)
+    if staging:
+        assert set(result["files"]) == PC["DRAFT"]
+        return
+    env = result["envelope"]
+    identity = env["decision"] if role == "router" else env
+    assert (identity["family"], identity["model"]) == ("google", "gemini-4-neon")
+    assert len(base64.b64decode(env["signature"], validate=True)) == 64
 
 
 def test_main_only_prints_static_failure_code(tmp_path):

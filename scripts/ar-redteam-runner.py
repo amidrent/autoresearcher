@@ -24,6 +24,8 @@ LIMIT = 2 << 20
 VERDICTS = {"NO_PRIOR_ART_FOUND", "PRIOR_ART_FOUND", "INCONCLUSIVE"}
 ROUTES = {"google": "gemini-4-neon", "openai": "gpt-6.3-astra", "anthropic": "claude-opus-5-5-high",
           "deepseek": "deepseek-v4.1-flash"}
+# Native runtime IDs are distinct from the signed policy routes above.
+AGY_MODELS = {"anthropic": "claude-opus-5-5-high", "google": "gemini-4-neon-high"}
 PI_PROVIDERS = {"google": "google-ai-ultra", "openai": "openai", "deepseek": "opencode-go"}
 KEYS = ("owner.ed25519", "sweep.ed25519", *(f"redteam-{family}.ed25519" for family in ROUTES))
 TRANSCRIPT_LIMIT = 16 << 20
@@ -104,9 +106,13 @@ def read_owned(path, limit, *, private=False):
     return raw
 
 
-def interactive_command(args, home, *, writable=False):
-    if args.family == "anthropic":
-        return [str(home / ".local/bin/agy"), "--no-server", "--dangerously-skip-permissions", "--model", args.model]
+def use_agy(family, *, has_socket=False):
+    return family == "anthropic" or (family == "google" and not has_socket)
+
+
+def interactive_command(args, home, *, writable=False, has_socket=False):
+    if use_agy(args.family, has_socket=has_socket):
+        return [str(home / ".local/bin/agy"), "--no-server", "--dangerously-skip-permissions", "--model", AGY_MODELS[args.family]]
     tools = "read,grep,find,ls" + (",write,edit" if writable else "")
     return ["/usr/local/bin/pi", "--provider", PI_PROVIDERS[args.family], "--model", args.model, "--thinking", "high",
             "--tools", tools, "--no-mcp", "--no-extensions", "--session-dir", TRANSCRIPT, "--no-context-files",
@@ -152,8 +158,9 @@ def write_private_json(path, data):
         out.write(canonical(data))
 
 
-def oauth_mount(family, home, private, *, codex=False):
-    if family == "anthropic":
+def oauth_mount(family, home, private, *, codex=False, has_socket=False):
+    agy = use_agy(family, has_socket=has_socket)
+    if agy:
         target = home / AGY_DIR / AGY_TOKEN
     elif codex:
         target = home / ".codex/auth.json"
@@ -164,7 +171,7 @@ def oauth_mount(family, home, private, *, codex=False):
     except FileNotFoundError:
         return [], ()
     data = decode(raw)
-    if family != "anthropic" and not codex:
+    if not agy and not codex:
         provider = PI_PROVIDERS[family]
         if not isinstance(data, dict) or not isinstance(data.get(provider), dict) or not data[provider]:
             raise ValueError
@@ -176,8 +183,8 @@ def oauth_mount(family, home, private, *, codex=False):
     return ["--bind", str(filtered), str(target)], sensitive
 
 
-def agy_config_mounts(args, home, evidence, private, staging=None):
-    if args.family != "anthropic":
+def agy_config_mounts(args, home, evidence, private, staging=None, *, has_socket=False):
+    if not use_agy(args.family, has_socket=has_socket):
         return []
     settings, onboarding = private / "settings.json", private / "onboarding.json"
     workspaces = [str(evidence)] + (["/out"] if staging is not None else [])
@@ -189,8 +196,9 @@ def agy_config_mounts(args, home, evidence, private, staging=None):
             "--ro-bind", str(onboarding), str(home / AGY_DIR / "cache/onboarding.json")]
 
 
-def sandbox(args, home, work, auth_mount, transcript, config_mounts=(), *, codex=False, staging=None):
-    if args.family == "anthropic" and not config_mounts:
+def sandbox(args, home, work, auth_mount, transcript, config_mounts=(), *, codex=False, staging=None, has_socket=False):
+    agy = use_agy(args.family, has_socket=has_socket)
+    if agy and not config_mounts:
         raise ValueError  # Never run agy with default credit settings.
     # No host /proc, home tree, /tmp, runtime sockets or inherited API env.
     # Keep network access for the interactive provider. Codex runs its own sandbox.
@@ -198,10 +206,10 @@ def sandbox(args, home, work, auth_mount, transcript, config_mounts=(), *, codex
            "--unshare-cgroup-try", "--cap-drop", "ALL", "--clearenv", "--setenv", "HOME", str(home),
            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
            "--setenv", "TERM", "xterm-256color", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", str(home)]
-    runtime = home / (".local/bin/agy" if args.family == "anthropic" else ".npm-global")
+    runtime = home / (".local/bin/agy" if agy else ".npm-global")
     for system in ("/usr", "/bin", "/lib", "/lib64", "/etc", "/run/systemd/resolve", str(runtime)):
         cmd += ["--ro-bind-try", system, system]
-    if not codex and args.family != "anthropic":
+    if not codex and not agy:
         fd_bin = home / ".pi/agent/bin/fd"
         cmd += ["--ro-bind-try", str(fd_bin), str(fd_bin)]
     if codex:
@@ -221,7 +229,7 @@ def sandbox(args, home, work, auth_mount, transcript, config_mounts=(), *, codex
         cmd += ["--ro-bind", "/dev/null", str(path)]
     cmd += ["--ro-bind", str(work), str(work)]
     if transcript is not None:
-        target = str(home / AGY_DIR / "brain") if args.family == "anthropic" else TRANSCRIPT
+        target = str(home / AGY_DIR / "brain") if agy else TRANSCRIPT
         cmd += ["--bind", str(transcript), target]
     if staging is not None:
         cmd += ["--bind", str(staging), "/out"]
@@ -263,10 +271,14 @@ def ephemeral_fd(path, flags, *, dir_fd=None):
         raise ValueError from exc
 
 
-def read_ephemeral(path, dir_fd=None, limit=LIMIT):
+def read_ephemeral(path, dir_fd=None, limit=LIMIT, *, native_log=False):
     # Herdr can create 0664 transcripts and drafts under the private 0700 tree.
     with ephemeral_fd(path, os.O_NONBLOCK, dir_fd=dir_fd) as (fd, st):
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not 0 < st.st_size <= limit:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+            raise ValueError
+        if not st.st_size:
+            if native_log:
+                raise TransportFailure("transcript-empty")
             raise ValueError
         raw = os.read(fd, st.st_size)
         current = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
@@ -275,29 +287,30 @@ def read_ephemeral(path, dir_fd=None, limit=LIMIT):
         return raw
 
 
-def read_transcript(args, transcript):
+def read_transcript(args, transcript, *, has_socket=False):
+    agy = use_agy(args.family, has_socket=has_socket)
     with ExitStack() as stack:
         parent, _ = stack.enter_context(ephemeral_fd(transcript, os.O_DIRECTORY))
         with os.scandir(parent) as entries:
             entry = next(entries, None)
-            # Only Google and OpenAI can use an empty-directory PTY fallback.
+            # Only Pi Google (socketed) and OpenAI allow an empty-directory fallback.
             if entry is None:
-                if args.family in ("google", "openai"):
+                if not agy and args.family in ("google", "openai"):
                     return None
                 raise TransportFailure("transcript-empty")
             if next(entries, None) is not None:
                 raise ValueError
-        if args.family == "anthropic":
+        if agy:
             for part in (entry.name, ".system_generated", "logs"):
                 parent, _ = stack.enter_context(ephemeral_fd(part, os.O_DIRECTORY, dir_fd=parent))
-            return read_ephemeral("transcript_full.jsonl", dir_fd=parent, limit=TRANSCRIPT_LIMIT)
+            return read_ephemeral("transcript_full.jsonl", dir_fd=parent, limit=TRANSCRIPT_LIMIT, native_log=True)
         if Path(entry.name).suffix != ".jsonl":
             raise ValueError
         return read_ephemeral(entry.name, dir_fd=parent, limit=TRANSCRIPT_LIMIT)
 
 
-def transcript_text(args, transcript, sensitive=()):
-    raw = read_transcript(args, transcript)
+def transcript_text(args, transcript, sensitive=(), *, has_socket=False):
+    raw = read_transcript(args, transcript, has_socket=has_socket)
     if raw is None:
         return None
     with diagnostic("transcript-echo"):
@@ -318,16 +331,17 @@ def transcript_text(args, transcript, sensitive=()):
         return obj[key]
 
     blocks = []
-    if args.family == "anthropic":
+    if use_agy(args.family, has_socket=has_socket):
+        expected_model = AGY_MODELS[args.family]
         seen_planner = False
         for line in BytesIO(raw):
             item = record(line)
             if field(item, "type", str) != "PLANNER_RESPONSE":
                 continue
             seen_planner = True
-            # Check every turn, including tool calls without content: agy can fall back to Gemini.
+            # Reject silent fallback even on a tool-only turn before the answer.
             with diagnostic("transcript-model"):
-                if field(item, "source", str) != "MODEL" or field(item, "model", str) != args.model:
+                if field(item, "source", str) != "MODEL" or field(item, "model", str) != expected_model:
                     raise ValueError
             if item.get("content") is not None:
                 content = field(item, "content", str)
