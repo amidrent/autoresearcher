@@ -53,11 +53,11 @@ snapshot has drifted, stop. Apply only justified findings in the writable Soluti
 Do not claim a kernel result. The controller freezes your edits and independently runs the comparator and
 leanchecker in the offline sandbox. Failure retains the last verified generation.
 
-## 3. Tier-2 private-only structural folding (unconditional)
+## 3. Tier-2 structural folding and proof-body simplification (unconditional)
 
 For every Tier-2 proof (including entry `SolutionLOC > 300`, `CaseSplitCount >= 12` or
-`RepetitionGroupCount > 0`) both roles must actively look for private-only structural folding, not just
-cosmetic edits:
+`RepetitionGroupCount > 0`) both roles must actively pursue multi-module LOC reduction
+(prioritizing the largest modules first), including proof bodies (`:= by ...`) of public `theorem`/`lemma`:
 
 - Inline trivial single-use `private` helpers at their call sites.
 - Factor repeated algebraic or inequality proof blocks into shared `private lemma`s.
@@ -74,7 +74,7 @@ cosmetic edits:
   (`_root_.Solution.Input` references `Solution.Input`). Identifiers inside Lean interpolated strings
   (`s!"{tag}"`, `m!"..."`, `f!"..."`) are part of the dependency closure; ordinary string literals
   are not treated as code. A theorem/lemma type header is closed-world: when
-  no top-level `:=` exists or any unparenthesized binding, branch, lambda or tactic introducer
+  no top-level `:` precedes `:=`, no `:=` exists, or an unparenthesized binding/branch/lambda/tactic introducer
   (`let`, `letI`, `have`, `suffices`, `match`, `fun`, `λ`, `do`, `by`, `where`, `|`) appears before
   the first top-level `:=`, the entire normalized declaration span is frozen. Parenthesized or
   bracketed type expressions remain eligible for proof-body simplification. Private proof helpers
@@ -97,10 +97,10 @@ cosmetic edits:
 
 - Every added or modified line must be **at most 120 characters**, even if the file already has longer lines.
 - Never compress tactics with `<;>` or single-line `;` chains. Neither count may increase.
-- Never add, delete, rename, move, privatize or mutate any non-private declaration. This covers EVERY
-  declaration kind (`theorem`, `lemma`, `def`, `abbrev`, `structure`, `class`, `inductive`, `instance`,
-  `opaque`), including inferred-type bodies, signatures and structure/class members. Public theorem/lemma
-  signatures and public declaration bodies must remain unchanged after comment and whitespace normalization.
+- Never add, delete, rename, move, privatize or mutate the interface of any non-private declaration. After
+  comment and whitespace normalization, signatures AND bodies are frozen for public data declarations
+  (`def`, `abbrev`, `structure`, `class`, `inductive`, `instance`, `opaque`) and fail-closed/inferred-type
+  `theorem`/`lemma` declarations (§3); ordinary public `theorem`/`lemma` proof bodies (`:= by ...`) may be simplified.
   Do not add new public helpers; preserve all public references including `TargetDecl`.
 - A promotion requires at least one applied finding with a real non-comment change. Blank-line, comment-only
   and formatting-only changes do not qualify. Do not shorten names or delete explanations to meet a metric.
