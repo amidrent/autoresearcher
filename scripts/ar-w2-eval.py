@@ -524,7 +524,8 @@ def matrix_replay(g, revision):
 def evaluate(gates, revision, policy):
     closed(gates, GATES)
     hex_hash(revision, 40)
-    require(read(ROOT / 'VERSION').decode().strip() == VERSION, 'stale engine')
+    # Only the checkout may be the final release; Wave 2 evidence stays pinned to dev2.
+    require(read(ROOT / 'VERSION').decode().strip() in (VERSION, '0.5.0'), 'stale engine')
     pub = base64.b64decode(policy['sweep_pub'], validate=True)
     fast_pass(gates[GATES[0]])
     privacy(gates[GATES[1]])

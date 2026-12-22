@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aro-discovery"
-version = "0.5.0.dev2"
+version = "0.5.0"
 description = "Autoresearcher: OGU <-> two-stage ARO bridge, verified mathematical factory, and LearnHarness study bridge"
 requires-python = ">=3.12"
 dependencies = ["pyyaml"]
