@@ -163,6 +163,31 @@ func TestLeafRejectsTokensFormedAcrossSplice(t *testing.T) {
 	}
 }
 
+func TestCandidateBodyAllowsModelLocalBindersAndRejectsSelfReference(t *testing.T) {
+	names := SanitizeMap{original: map[string]string{"v0": "x", "v1": "y", "h0": "hx"}}
+	const model = `theorem ar_goal_0 (v0 v1 : Nat) (h0 : v0 < v1) : v0 ≤ v1 := by
+  have h1 : v0 < v1 := h0
+  have h2 : v0 ≤ v1 := h0.le
+  let v5 := v1
+  have h3 : v0 ≤ v5 := h2
+  exact h3`
+	const want = `have h1 : x < y := hx
+have h2 : x ≤ y := hx.le
+let v5 := y
+have h3 : x ≤ v5 := h2
+exact h3`
+	body, _, err := candidateBody(model, names)
+	must(t, err)
+	if body != want {
+		t.Fatalf("restored body = %q, want %q", body, want)
+	}
+	for _, ref := range []string{"ar_goal_0", "ar_goal_0.mp"} {
+		if _, _, err := candidateBody("by exact "+ref, names); !errors.Is(err, ErrInvalid) {
+			t.Errorf("self-reference %q: got %v, want ErrInvalid", ref, err)
+		}
+	}
+}
+
 func TestLeafMultilineLayoutAndEmptyAxioms(t *testing.T) {
 	o := leafOptions(t, t.TempDir(), sharedLeaf, leafHeader, 0)
 	model := "```lean4\ntheorem ar_goal_0 : True := by\n  have h : True := by\n    trivial\n  exact h\n```"

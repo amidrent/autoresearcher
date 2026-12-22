@@ -335,10 +335,12 @@ func candidateBody(text string, m SanitizeMap) (string, string, error) {
 	body := leanWord.ReplaceAllStringFunc(clean, func(name string) string {
 		base, _, _ := strings.Cut(name, ".")
 		if generatedName.MatchString(base) {
-			if base == "ar_goal_0" || m.original[base] == "" {
+			if base == "ar_goal_0" {
 				bad = true
+			} else if orig := m.original[base]; orig != "" {
+				return orig + name[len(base):]
 			}
-			return m.original[base] + name[len(base):]
+			// Unmapped names may be local binders; Lean checks their scope.
 		}
 		return name
 	})
