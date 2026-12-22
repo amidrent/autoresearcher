@@ -63,6 +63,34 @@ func cliSimplifyInput(t *testing.T, authoritative bool) (*runfixture.Run, []stri
 	return r, []string{"--run-dir", r.Dir, "--clearance-policy", r.K.Config.PolicyPath, "--trust-dir", trust}
 }
 
+func TestBuildSimplifyRequestFinderCap(t *testing.T) {
+	finder := proof.SimplifyTurn{Role: "simplify-finder", Pass: 1}
+	full, cancel := context.WithTimeout(t.Context(), proof.Tier2Reserve)
+	defer cancel()
+	for _, ctx := range []context.Context{full, context.Background()} {
+		req, err := buildSimplifyRequest(ctx, finder, "", "")
+		if err != nil || req.TimeoutSec != 480 || !strings.Contains(req.Task, "Hard time limit: 480s (<= 8m)") {
+			t.Fatal(req.TimeoutSec, req.Task, err)
+		}
+	}
+	editor := proof.SimplifyTurn{Role: "simplify-editor", Pass: 1}
+	req, err := buildSimplifyRequest(full, editor, "", "")
+	if err != nil || req.TimeoutSec != 1500 || !strings.Contains(req.Task, "Hard time limit: 1500s (leave >= 5m for controller verification)") || len(req.EvidenceFiles["findings.json"]) == 0 {
+		t.Fatal(req.TimeoutSec, req.Task, err)
+	}
+	short, stop := context.WithTimeout(t.Context(), 3500*time.Millisecond)
+	defer stop()
+	req, err = buildSimplifyRequest(short, finder, "", "")
+	if err != nil || req.TimeoutSec != 4 || !strings.Contains(req.Task, "Hard time limit: 4s") {
+		t.Fatal(req.TimeoutSec, req.Task, err)
+	}
+	expired, done := context.WithTimeout(t.Context(), -time.Second)
+	defer done()
+	if _, err := buildSimplifyRequest(expired, finder, "", ""); err != context.DeadlineExceeded {
+		t.Fatal("expired request", err)
+	}
+}
+
 func TestSimplifyDeepSeekShims(t *testing.T) {
 	trust := t.TempDir()
 	if err := os.Chmod(trust, 0700); err != nil {

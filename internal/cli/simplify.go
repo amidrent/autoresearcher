@@ -156,12 +156,11 @@ func simplifyShim(trust, role, family string) (*os.File, error) {
 	return f, nil
 }
 
-func invokeSimplify(ctx context.Context, trust string, turn proof.SimplifyTurn, rw, socket string) ([]byte, error) {
-	shim, err := simplifyShim(trust, turn.Role, turn.Family)
+func buildSimplifyRequest(ctx context.Context, turn proof.SimplifyTurn, rw, socket string) (proofRequest, error) {
+	task, seconds, err := turn.RunnerTask(ctx)
 	if err != nil {
-		return nil, err
+		return proofRequest{}, err
 	}
-	defer shim.Close()
 	req := proofRequest{Schema: "ar.proof_runner_req.v1", ControllerTabID: turn.ControllerTabID, RunID: turn.RunID,
 		Role: turn.Role, Family: turn.Family, EvidenceFiles: maps.Clone(turn.EvidenceFiles), RWDir: rw, ToolSocket: socket}
 	for _, route := range reviewRoutes {
@@ -169,21 +168,28 @@ func invokeSimplify(ctx context.Context, trust string, turn proof.SimplifyTurn, 
 			req.Model = route.model
 		}
 	}
-	req.Task = fmt.Sprintf("Follow skills/proof-simplify/SKILL.md for %s, pass %d. Frozen target: %s. Return the skill's exact JSON as structured_json.", turn.Role, turn.Pass, turn.TargetDecl)
+	req.Task, req.TimeoutSec = task, seconds
 	if turn.Role == "simplify-editor" {
-		req.Task += " Apply only the independently checked recommendations from findings.json."
+		if req.EvidenceFiles == nil {
+			req.EvidenceFiles = make(map[string][]byte)
+		}
 		req.EvidenceFiles["findings.json"], err = novelty.Canonical(turn.Findings)
 		if err != nil {
-			return nil, err
+			return proofRequest{}, err
 		}
 	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(proof.Tier2Reserve)
+	return req, nil
+}
+
+func invokeSimplify(ctx context.Context, trust string, turn proof.SimplifyTurn, rw, socket string) ([]byte, error) {
+	shim, err := simplifyShim(trust, turn.Role, turn.Family)
+	if err != nil {
+		return nil, err
 	}
-	req.TimeoutSec = int(min(time.Until(deadline), proof.Tier2Reserve) / time.Second)
-	if req.TimeoutSec < 1 {
-		return nil, context.DeadlineExceeded
+	defer shim.Close()
+	req, err := buildSimplifyRequest(ctx, turn, rw, socket)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := novelty.Canonical(req)
 	if err != nil || len(raw) > 64<<20 {

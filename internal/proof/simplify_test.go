@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"autoresearcher/internal/admission"
@@ -254,6 +255,71 @@ func (f *polishFixture) assertGeneration(t *testing.T, body []byte, receipt Simp
 	}
 }
 
+func TestSimplifyFinderSubDeadline(t *testing.T) {
+	t.Run("shared editor reserve", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newPolish(t, 450, true)
+			f.editor(t, polishSource(390), polishSource(300))
+			run := f.opts.Runner
+			f.opts.Runner = func(ctx context.Context, turn SimplifyTurn) ([]byte, error) {
+				deadline, ok := ctx.Deadline()
+				remaining := time.Until(deadline)
+				if !ok || remaining <= 0 {
+					t.Fatal("missing or expired deadline", turn.Role)
+				}
+				if turn.Role == "simplify-finder" {
+					want := FinderLimit
+					if turn.Pass == 2 {
+						want = 4 * time.Minute
+					}
+					if remaining != want {
+						t.Fatalf("pass %d finder: got %v, want %v", turn.Pass, remaining, want)
+					}
+					time.Sleep(remaining - time.Second) // use nearly the full finder budget
+				} else if turn.Pass == 1 {
+					if remaining < Tier2Reserve-FinderLimit {
+						t.Fatal("editor inherited finder cap", remaining)
+					}
+					time.Sleep(remaining - 12*time.Minute) // virtual time; leave 12m for pass 2
+				}
+				return run(ctx, turn)
+			}
+			r, err := f.run(t)
+			must(t, err)
+			if r.Outcome != "promoted" || r.Tier2Passes != 2 || len(f.turns) != 4 {
+				t.Fatal(r, f.turns)
+			}
+		})
+	})
+	t.Run("timeout rollback", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newPolish(t, 450, true)
+			f.opts.Runner = func(ctx context.Context, turn SimplifyTurn) ([]byte, error) {
+				if turn.Role != "simplify-finder" {
+					t.Fatal(turn.Role)
+				}
+				start := time.Now()
+				<-ctx.Done()
+				if ctx.Err() != context.DeadlineExceeded || time.Since(start) != FinderLimit {
+					t.Fatal("unexpected finder timeout", time.Since(start), ctx.Err())
+				}
+				return nil, ctx.Err()
+			}
+			r, err := f.run(t)
+			must(t, err)
+			if r.Outcome != "skipped_budget" || r.Tier2Passes != 1 {
+				t.Fatal(r)
+			}
+			f.assertGeneration(t, polishSource(450), r)
+			entries, err := VerifyRunLedger(f.Dir, f.auth.Policy, f.P.RunID)
+			must(t, err)
+			if entries[len(entries)-1].Event != "simplify_rollback" {
+				t.Fatal("missing signed rollback")
+			}
+		})
+	})
+}
+
 func TestSimplifyTimeoutContinuesTwoSemanticPasses(t *testing.T) {
 	f := newPolish(t, 450, true)
 	f.opts.EditorFamily = "openai"
@@ -465,9 +531,22 @@ func TestSimplifyRejectsUnboundEditorAndKernel(t *testing.T) {
 }
 
 func TestSimplifyGates(t *testing.T) {
-	if Tier1Reserve != 480*time.Second || Tier2Reserve != 25*time.Minute || transformLimit+verifyReserve != Tier1Reserve {
+	if Tier1Reserve != 480*time.Second || Tier2Reserve != 25*time.Minute || FinderLimit != 8*time.Minute || transformLimit+verifyReserve != Tier1Reserve {
 		t.Fatal("changed reserve")
 	}
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct{ minutes, want int }{{0, 8}, {25, 8}, {24, 8}, {18, 6}, {12, 4}, {-1, 0}} {
+			ctx := context.Background()
+			if tc.minutes != 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Duration(tc.minutes)*time.Minute)
+				defer cancel()
+			}
+			if got := finderBudget(ctx); got != time.Duration(tc.want)*time.Minute {
+				t.Errorf("remaining %dm: got %v, want %dm", tc.minutes, got, tc.want)
+			}
+		}
+	})
 	for _, m := range []paper.SolutionMetrics{{SolutionLOC: 301}, {CaseSplitCount: 12}, {RepetitionGroupCount: 1}} {
 		if !triggerTier2(m) {
 			t.Fatal(m)

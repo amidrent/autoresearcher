@@ -29,6 +29,7 @@ import (
 const (
 	Tier1Reserve   = 8 * time.Minute
 	Tier2Reserve   = 25 * time.Minute
+	FinderLimit    = 8 * time.Minute
 	transformLimit = 2 * time.Minute
 	verifyReserve  = 6 * time.Minute
 	simplifyWork   = ".simplify_work"
@@ -44,6 +45,34 @@ type SimplifyTurn struct {
 	Findings                                         SimplifyFindings
 	RWDir                                            string
 	Solution                                         *PinnedDir
+}
+
+// RunnerTask binds both runner adapters to the same budget and instructions.
+func (t SimplifyTurn) RunnerTask(ctx context.Context) (string, int, error) {
+	maxDur := Tier2Reserve
+	if t.Role == "simplify-finder" {
+		maxDur = FinderLimit
+	} else if t.Role != "simplify-editor" {
+		return "", 0, ErrInvalid
+	}
+	remaining := maxDur
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining = min(time.Until(deadline), maxDur)
+	}
+	if remaining <= 0 {
+		return "", 0, context.DeadlineExceeded
+	}
+	seconds := min(int((remaining+time.Second-1)/time.Second), int(maxDur/time.Second))
+	if seconds < 1 {
+		return "", 0, context.DeadlineExceeded
+	}
+	task := fmt.Sprintf("Follow skills/proof-simplify/SKILL.md for %s, pass %d. Frozen target: %s. Return the skill's exact JSON as structured_json.", t.Role, t.Pass, t.TargetDecl)
+	if t.Role == "simplify-finder" {
+		task += fmt.Sprintf(" Hard time limit: %ds (<= 8m); prioritize the highest-LOC modules and highest-yield safe reductions first, and emit valid ar.simplify_findings.v1 JSON well before the deadline.", seconds)
+	} else {
+		task += fmt.Sprintf(" Apply only the independently checked recommendations from findings.json. Hard time limit: %ds (leave >= 5m for controller verification); apply the highest-yield verified edits first and return findings_applied JSON well before the deadline.", seconds)
+	}
+	return task, seconds, nil
 }
 
 // SimplifyRunner returns only the role's structured_json, never a verifier result.
@@ -600,8 +629,24 @@ func (s *simplifier) turn(ctx context.Context, turn SimplifyTurn) ([]byte, error
 	return result, errors.Join(err, ctx.Err())
 }
 
+func finderBudget(ctx context.Context) time.Duration {
+	limit := FinderLimit
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0
+		}
+		if third := remaining / 3; third < limit {
+			limit = third
+		}
+	}
+	return limit
+}
+
 func (s *simplifier) semanticPass(ctx context.Context, pass int) (bool, error) {
-	data, err := s.turn(ctx, SimplifyTurn{Role: "simplify-finder", Family: s.options.FinderFamily, Pass: pass})
+	finderCtx, finderCancel := context.WithTimeout(ctx, finderBudget(ctx))
+	data, err := s.turn(finderCtx, SimplifyTurn{Role: "simplify-finder", Family: s.options.FinderFamily, Pass: pass})
+	finderCancel()
 	if err != nil {
 		return false, err
 	}

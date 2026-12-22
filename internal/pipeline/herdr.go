@@ -213,6 +213,12 @@ func (e *proofEngine) bindRequest(ctx context.Context, req *runnerRequest) error
 		return errors.New("proof runner requires a deadline")
 	}
 	req.TimeoutSec = min(14400, int((time.Until(deadline)+time.Second-1)/time.Second))
+	switch req.Role {
+	case "simplify-finder":
+		req.TimeoutSec = min(req.TimeoutSec, int(proof.FinderLimit/time.Second))
+	case "simplify-editor":
+		req.TimeoutSec = min(req.TimeoutSec, int(proof.Tier2Reserve/time.Second))
+	}
 	if req.TimeoutSec < 1 {
 		return context.DeadlineExceeded
 	}
@@ -295,7 +301,11 @@ func (e *proofEngine) simplifyTurn(ctx context.Context, t proof.SimplifyTurn) (o
 	if _, err := root.Lstat("Solution"); !errors.Is(err, os.ErrNotExist) {
 		return nil, proof.ErrUnsafePath
 	}
-	req := runnerRequest{Role: t.Role, Family: t.Family, ControllerTabID: t.ControllerTabID, Evidence: t.EvidenceFiles, Task: fmt.Sprintf("Follow skills/proof-simplify/SKILL.md for %s, pass %d. Frozen target: %s. Return the skill's exact JSON as structured_json.", t.Role, t.Pass, t.TargetDecl)}
+	task, seconds, err := t.RunnerTask(ctx)
+	if err != nil {
+		return nil, err
+	}
+	req := runnerRequest{Role: t.Role, Family: t.Family, ControllerTabID: t.ControllerTabID, Evidence: t.EvidenceFiles, Task: task, TimeoutSec: seconds}
 	park, err := stagePolish(root, d, t, &req)
 	if err != nil {
 		return nil, err
@@ -344,7 +354,6 @@ func stagePolish(root *os.Root, d *proof.PinnedDir, t proof.SimplifyTurn, req *r
 		if err != nil {
 			return "", err
 		}
-		req.Task += " Apply only the checked recommendations in findings.json."
 		req.Evidence["findings.json"] = raw
 		req.RWDir = filepath.Join(root.Name(), "Solution")
 		return parkEditor(root, t)

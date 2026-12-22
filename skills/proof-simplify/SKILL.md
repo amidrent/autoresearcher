@@ -13,6 +13,9 @@ code or trust shortcuts, or write receipts, logs or other run artifacts. Do not 
 
 ## 1. `simplify-finder` — read only
 
+Stay strictly within the controller's finder deadline (<= 8 minutes inside Tier 2). Prioritize the largest
+modules and highest-yield safe reductions rather than exhaustively checking minor lines.
+
 Inspect the supplied Solution modules, the immutable challenge and the target's dependency chain. Use only the
 read-only diagnostic tools supplied by the controller. Check **all five** axes:
 
@@ -47,6 +50,7 @@ Explain the exact edit and why it preserves the argument. Return `findings: []` 
 
 ## 2. `simplify-editor` — isolated Solution copy only
 
+On large multi-module proofs, leave >= 5 minutes for controller verification.
 Recheck each finding against the same snapshot. Discard speculative, cosmetic or out-of-scope changes. If the
 snapshot has drifted, stop. Apply only justified findings in the writable Solution copy. Return exactly
 `{"findings_applied":["p1-f1"]}` with the **actual** Finder IDs applied, or `{"findings_applied":[]}` if none.
