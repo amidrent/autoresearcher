@@ -707,27 +707,61 @@ func fixtureRunner(t *testing.T, home string) string {
 	return filepath.Join(fixture, "scripts", runnerFile)
 }
 
-// Both installed L3 and PC shims must consume a verified DeepSeek session,
-// even with unusable PTY scrollback. The Google leg still exercises the PTY.
+// Pin the expected family independently of the installed shim's argv.
+func expectInstalledFamily(t *testing.T, home, family string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(home, "expected-family"), []byte(family), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Both installed L3 and PC shims must recover their answer from the correct
+// provider transcript. Neither gets a usable PTY frame.
 const installedSessionFixture = `#!/usr/bin/python3 -B
 import json, os, pathlib, re, sys
 home = pathlib.Path(os.environ['HOME'])
+family = (home/'expected-family').read_text()
+def mount(flag, target):
+    source, = [pathlib.Path(sys.argv[i+1]) for i, arg in enumerate(sys.argv)
+               if arg == flag and sys.argv[i+2] == str(target)]
+    return source
 if sys.argv[1] == 'Autoresearcher':
     if '--raw' not in sys.argv or '--no-session' in sys.argv or '--template' in sys.argv:
         sys.exit(1)
-    if sys.argv[sys.argv.index('--tools')+1] != 'read,grep,find,ls' or '--no-skills' not in sys.argv:
+    inner = sys.argv[sys.argv.index('--', sys.argv.index('--')+1)+1:]
+    if family == 'deepseek':
+        if inner[:5] != ['/usr/local/bin/pi', '--provider', 'opencode-go', '--model', 'deepseek-v4.1-flash']:
+            sys.exit(1)
+        if inner[inner.index('--tools')+1] != 'read,grep,find,ls' or '--no-skills' not in inner:
+            sys.exit(1)
+        if inner[inner.index('--session-dir')+1] != '/run/ar-transcript':
+            sys.exit(1)
+        path = mount('--bind', '/run/ar-transcript')
+    elif family == 'google':
+        if inner != [str(home/'.local/bin/agy'), '--no-server', '--dangerously-skip-permissions',
+                     '--model', 'gemini-4-neon-high']:
+            sys.exit(1)
+        agy = home/'.gemini/antigravity-cli'
+        settings = mount('--ro-bind', agy/'settings.json')
+        if json.loads(settings.read_bytes())['useG1Credits'] is not False:
+            sys.exit(1)
+        path = mount('--bind', agy/'brain')
+    else:
         sys.exit(1)
-    provider = sys.argv[sys.argv.index('--provider')+1]
-    path = sys.argv[sys.argv.index('/run/ar-transcript')-1]
-    if not pathlib.Path(path).is_dir() or sys.argv[sys.argv.index('--session-dir')+1] != '/run/ar-transcript':
+    if not path.is_dir() or any(path.iterdir()):
         sys.exit(1)
-    (home/'session').write_text(path if provider == 'opencode-go' else '')
+    (home/'session').write_text(str(path))
 def record(text):
-    session = (home/'session').read_text()
-    if not session:
-        return text
-    msg = dict(role='assistant', provider='opencode-go', model='deepseek-v4.1-flash', content=[dict(type='text', text=text)])
-    (pathlib.Path(session)/'run.jsonl').write_text(json.dumps(dict(type='message', message=msg))+'\n')
+    session = pathlib.Path((home/'session').read_text())
+    if family == 'google':
+        log = session/'conversation/.system_generated/logs/transcript_full.jsonl'
+        log.parent.mkdir(parents=True)
+        entry = dict(type='PLANNER_RESPONSE', source='MODEL', model='gemini-4-neon-high', content=text)
+    else:
+        log = session/'run.jsonl'
+        msg = dict(role='assistant', provider='opencode-go', model='deepseek-v4.1-flash', content=[dict(type='text', text=text)])
+        entry = dict(type='message', message=msg)
+    log.write_text(json.dumps(entry)+'\n')
     return 'scrollback rotated'
 `
 
@@ -768,11 +802,11 @@ elif cmd not in ('Autoresearcher', 'kill', 'rm'):
 			t.Fatal(err)
 		}
 	}
-	runInstalledShim(t, runners)
+	runInstalledShim(t, home, runners)
 	if err := os.Remove(source); err != nil {
 		t.Fatal(err)
 	}
-	runInstalledShim(t, runners)
+	runInstalledShim(t, home, runners)
 }
 
 func TestPCInstallUpgradeAndSignatureInterop(t *testing.T) {
@@ -869,7 +903,10 @@ elif cmd not in ('Autoresearcher','kill','rm'):
 		}
 	}
 	for _, family := range []string{"google", "deepseek"} {
-		t.Run(family, func(t *testing.T) { verifyInstalledPC(t, runners, p, family) })
+		t.Run(family, func(t *testing.T) {
+			expectInstalledFamily(t, home, family)
+			verifyInstalledPC(t, runners, p, family)
+		})
 	}
 }
 
@@ -1121,10 +1158,11 @@ elif cmd not in ('kill','rm'): sys.exit(1)
 	}
 }
 
-func runInstalledShim(t *testing.T, runners string) {
+func runInstalledShim(t *testing.T, home, runners string) {
 	t.Helper()
 	input := []byte(`{"public_search_terms":["selection"],"evidence":[]}`)
 	for family, model := range map[string]string{"google": "gemini-4-neon", "deepseek": "deepseek-v4.1-flash"} {
+		expectInstalledFamily(t, home, family)
 		out, err := novelty.RunCommand(t.Context(), runners, filepath.Join(runners, "redteam-"+family), nil, input, nil)
 		var result struct {
 			Model   string   `json:"served_model"`

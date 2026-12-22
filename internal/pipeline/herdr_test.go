@@ -355,7 +355,7 @@ func TestHerdrRawProofLaunchWithoutTemplates(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	cmd := exec.CommandContext(t.Context(), "python3", "-I", "-B", "-c", `
-import runpy, sys, tempfile
+import runpy, socket, sys, tempfile
 from pathlib import Path
 from types import SimpleNamespace
 home = Path.home()
@@ -365,24 +365,53 @@ def audit(event, args):
 sys.addaudithook(audit)
 runner = runpy.run_path('../../scripts/ar-proof-runner.py')
 turn = runner['run_turn']
+agy_models = runner['TRANSPORT']['AGY_MODELS']
+assert agy_models == {'google': 'gemini-4-neon-high', 'anthropic': 'claude-opus-5-5-high'}
+assert runner['MODELS']['google'] == 'gemini-4-neon'
 class Captured(Exception): pass
 def capture(args, req, launch, nonce):
     assert launch[:4] == ['hc-space', 'Autoresearcher', '--bg', '--raw']
     assert not any('template' in arg or arg.endswith('-persist') for arg in launch)
     assert launch.index('--') < launch.index('bwrap') < launch.index('--model')
-    assert launch[launch.index('--model') + 1] == args.model
     assert any('exec_pinned' in arg for arg in launch)
+    inner = launch[launch.index('--', launch.index('bwrap'))+1:]
+    assert launch.count('--model') == 1
+    if args.family in agy_models and not req['tool_socket']:
+        assert inner == [str(home / '.local/bin/agy'), '--no-server', '--dangerously-skip-permissions',
+                         '--model', agy_models[args.family]]
+        assert '/out' not in launch and '--bind-fd' not in launch and '--ro-bind-fd' not in launch
+    else:
+        assert inner[0] == '/usr/local/bin/pi' and inner[inner.index('--model')+1] == args.model
+        if req['tool_socket']:
+            assert args.role == 'formalizer' and args.family == 'google'
+            assert inner[inner.index('--provider')+1] == 'google-ai-ultra'
+            assert inner[inner.index('--tools')+1] == 'read,grep,find,ls,write,edit,ar_tools'
+            assert inner[inner.index('--extension')+1] == '/run/ar-tools.mjs'
+            assert launch[launch.index('--ro-bind-fd')+1:launch.index('--ro-bind-fd')+3] == ['@socket', '/run/ar-tools.sock']
+            assert launch[launch.index('--bind-fd')+1] == '@solution'
     raise Captured
 turn.__globals__['interact'] = capture
-for family, model in runner['MODELS'].items():
-    args = SimpleNamespace(family=family, model=model, role='strategist', hc_space_bin='hc-space',
-                           bwrap_bin='bwrap', trust_dir=str(home / 'trust'))
+def check(family, model, sock='', rw=''):
+    args = SimpleNamespace(family=family, model=model, role='formalizer' if sock else 'strategist',
+                           hc_space_bin='hc-space', bwrap_bin='bwrap', trust_dir=str(home / 'trust'))
     req = dict(role=args.role, task='test', run_id='run', controller_tab_id='test',
-               tool_socket='', rw_dir='', evidence_files={})
+               tool_socket=sock, rw_dir=rw, evidence_files={})
     with tempfile.TemporaryDirectory() as root:
         try: turn(args, req, home, Path(root))
-        except Captured: continue
-        raise AssertionError('missing raw launch')`)
+        except Captured: return
+        raise AssertionError('missing raw launch')
+for family, model in runner['MODELS'].items():
+    check(family, model)
+# Probe the shared native transport without enrolling Anthropic for proof work.
+assert 'anthropic' not in runner['MODELS']
+check('anthropic', runner['TRANSPORT']['ROUTES']['anthropic'])
+with tempfile.TemporaryDirectory() as work, socket.socket(socket.AF_UNIX) as listener:
+    sock = Path(work) / 'ar-tools.sock'
+    listener.bind(str(sock))
+    sock.chmod(0o600)
+    rw = Path(work) / '04_proof/.branches/b01/Solution'
+    rw.mkdir(mode=0o700, parents=True)
+    check('google', runner['MODELS']['google'], str(sock), str(rw))`)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("proof runner launch: %v %s", err, out)
 	}
