@@ -92,7 +92,7 @@ func (t SimplifyTurn) RunnerTask(ctx context.Context) (string, int, error) {
 func (t SimplifyTurn) finderModules() string {
 	loc := make(map[string]int)
 	for name, raw := range t.EvidenceFiles {
-		if strings.HasPrefix(name, "Solution/") && strings.HasSuffix(name, ".lean") {
+		if solutionFile(name) && !strings.ContainsAny(name, "\r\n") {
 			loc[name] = len(sourceLines(raw))
 		}
 	}

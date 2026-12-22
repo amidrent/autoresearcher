@@ -101,7 +101,9 @@ def test_ephemeral_transcript_mount_and_command(tmp_path, role, family):
     assert ("/out" in cmd) == (role == "drafter")
     inner = PC["command"](args, home, transcript)
     if family in AGY_MODELS:
-        assert inner == PC["command"](args, home, transcript) and "/run/ar-transcript" not in cmd
+        assert inner == [str(home / ".local/bin/agy"), "--no-server", "--dangerously-skip-permissions",
+                         "--model", AGY_MODELS[family]]
+        assert "/run/ar-transcript" not in cmd
         settings, onboarding = private / "settings.json", private / "onboarding.json"
         assert mounts == ["--ro-bind", str(settings), str(home / AGY_DIR / "settings.json"),
                           "--ro-bind", str(onboarding), str(home / AGY_DIR / "cache/onboarding.json")]

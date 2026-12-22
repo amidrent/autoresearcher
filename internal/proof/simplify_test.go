@@ -542,6 +542,10 @@ func TestSimplifyRunnerTaskPacing(t *testing.T) {
 		"Solution/B.lean":     bytes.Repeat([]byte("x\n"), 210),
 		"Solution/A.lean":     bytes.Repeat([]byte("x\n"), 210),
 	}
+	invalid := []string{"Solution/.hidden.lean", "Solution/../evil.lean", "Solution/x\ry.lean", "Solution/x\ny.lean"}
+	for _, name := range invalid {
+		files[name] = bytes.Repeat([]byte("x\n"), 900)
+	}
 	const largest = "Solution/Z.lean: 301 LOC\nSolution/A.lean: 210 LOC\nSolution/B.lean: 210 LOC"
 	for _, tc := range []struct {
 		role       string
@@ -563,7 +567,7 @@ func TestSimplifyRunnerTaskPacing(t *testing.T) {
 				t.Errorf("missing %q in %q", text, task)
 			}
 		}
-		for _, text := range tc.omit {
+		for _, text := range append(tc.omit, invalid...) {
 			if strings.Contains(task, text) {
 				t.Errorf("unexpected %q in %q", text, task)
 			}
