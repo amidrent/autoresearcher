@@ -314,15 +314,18 @@ func TestColabAssignment503ObservedCLIError(t *testing.T) {
 	matrix, err := LoadColabRuntimeMatrix()
 	must(t, err)
 	observed := "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Service Unavailable"
+	wrapped := "ColabRequestError: Failed to issue request POST \nhttps://colab.research.google.com/tun/m/assign?nbh=00000000_0000_0000_0000_00000\n0000000........&variant=GPU&accelerator=L4: Service Unavailable"
 	for _, tc := range []struct {
 		name string
 		raw  string
 		want error
 	}{
 		{"observed-cli-503", observed, errCapacity503},
+		{"observed-cli-503-wrapped", wrapped, errCapacity503},
 		{"http-503", "HTTP 503", errCapacity503},
 		{"forbidden", "403 Forbidden", errColabCLI},
 		{"colab-unauthorized", "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Unauthorized", errColabCLI},
+		{"colab-unauthorized-then-blank-unavailable", "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Unauthorized\n\nNote: Service Unavailable", errColabCLI},
 		{"generic-unavailable", "Service Unavailable", errColabCLI},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
