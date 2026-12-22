@@ -185,6 +185,41 @@ func TestResearchFixtureReplayAndCanonicalEnrichment(t *testing.T) {
 	}
 }
 
+func TestResearchRegistryMetadata(t *testing.T) {
+	const sici = "doi:10.1234/(sici)1234-5678(1999)1:2<3:abc>2.0.co-2-x"
+	if _, err := ValidateLocalID(sici); !errors.Is(err, ErrInput) {
+		t.Fatalf("local SICI DOI: got %v, want ErrInput", err)
+	}
+	names := []string{""} // Rejected names must not consume the author budget.
+	for i := range 65 {
+		names = append(names, fmt.Sprintf("Author %d", i))
+	}
+	for _, tc := range []struct{ year, want int }{{-1, 0}, {1750, 0}, {9999, 0}, {1800, 1800}, {2200, 2200}} {
+		t.Run(fmt.Sprint(tc.year), func(t *testing.T) {
+			r := research{ids: map[string]bool{}, hashes: map[string]bool{}}
+			r.opts.MaxPagesPerPDF = 1
+			r.opts.Extractor = &mockExtractor{defaultPage: []RawPage{{PhysicalPage: 1, Text: "Lemma: squares are nonnegative."}}}
+			remote := Candidate{Registry: "openalex", SourceID: sici, HasPublicCanonicalID: true, Authors: names, Year: tc.year}
+			local := Candidate{Registry: SourceKindLocalPDF, SourceID: "doi:10.1234/square", HasPublicCanonicalID: true}
+			for _, c := range []Candidate{remote, local} {
+				if err := r.collect(t.Context(), c, nil, sha256Hex([]byte(c.SourceID))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			remote.SourceID = local.SourceID
+			r.enrichLocal([]Candidate{remote})
+			if len(r.sources) != 2 || r.sources[0].source.CanonicalID != "" || r.ids[sici] || r.sources[1].source.CanonicalID != local.SourceID {
+				t.Fatalf("unexpected source identities: %v %v", r.sources, r.ids)
+			}
+			for _, hit := range r.sources {
+				if s := hit.source; s.Year != tc.want || !slices.Equal(s.Authors, names[1:65]) {
+					t.Fatalf("%s: got year %d, authors %v", s.Registry, s.Year, s.Authors)
+				}
+			}
+		})
+	}
+}
+
 func TestResearchLiveAdaptersOnlySendPublicTerms(t *testing.T) {
 	o, f := researchRun(t)
 	o.Live = true
@@ -275,7 +310,7 @@ func TestResearchScholarRedirectAndRedaction(t *testing.T) {
 }
 
 func TestResearchNoNetworkAndNoOverwrites(t *testing.T) {
-	for _, name := range []string{"dnd", "folder-link", "file-link", "hardlink", "oversize-input", "newer-stage", "frozen", "missing", "mixed-mode", "wrong-path", "no-text", "bad-page", "invalid-pdf"} {
+	for _, name := range []string{"dnd", "folder-link", "file-link", "hardlink", "oversize-input", "newer-stage", "frozen", "missing", "mixed-mode", "wrong-path", "no-text", "over-budget", "bad-page", "invalid-pdf"} {
 		t.Run(name, func(t *testing.T) {
 			o, f := researchRun(t)
 			pdf := localResearch(t, &o)
@@ -309,6 +344,11 @@ func TestResearchNoNetworkAndNoOverwrites(t *testing.T) {
 				o.ProblemPath = f.Path(admission.ProblemPath)
 			case "no-text":
 				o.Extractor, want = &mockExtractor{}, ErrNoSources
+			case "over-budget":
+				o.LocalIDs, o.FixturesDir, want = []string{"doi:10.1234/square"}, t.TempDir(), ErrNoSources
+				author := `{"author":{"display_name":"` + strings.Repeat("a", 800) + `"}}`
+				putResearch(t, filepath.Join(o.FixturesDir, "openalex.json"), []byte(`{"results":[
+					{"title":"Square","doi":"10.1234/square","authorships":[`+strings.Repeat(author+",", 30)+author+`]}]}`))
 			case "bad-page":
 				o.Extractor, want = &mockExtractor{defaultPage: []RawPage{{PhysicalPage: 2, Text: "Lemma 1. Bad."}}}, nil
 			case "invalid-pdf":

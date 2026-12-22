@@ -293,10 +293,10 @@ func Research(ctx context.Context, opts ResearchOptions) (ResearchReport, error)
 	if err := ctx.Err(); err != nil {
 		return r.report, err
 	}
-	if len(r.sources) == 0 {
-		return r.report, ErrNoSources
+	r.report.Manifest.Sources, err = selectSources(r.sources, opts.MaxPDFs)
+	if err != nil {
+		return r.report, err
 	}
-	r.report.Manifest.Sources = selectSources(r.sources, opts.MaxPDFs)
 	err = r.publish()
 	return r.report, err
 }

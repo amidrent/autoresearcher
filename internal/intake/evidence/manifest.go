@@ -28,6 +28,9 @@ const (
 	MaxQuote    = 900
 	MaxQuotes   = 32
 	MaxSources  = 20
+	MaxAuthors  = 64
+	MinYear     = 1800
+	MaxYear     = 2200
 	MaxPages    = 20
 	ScanLimit   = 200
 )
@@ -139,13 +142,17 @@ func (s Source) validOrigin() bool {
 
 func (s Source) validMetadata() bool {
 	badAuthor := func(a string) bool { return !Safe(a) }
-	return (s.Title == "" || Safe(s.Title)) && (s.Year == 0 || s.Year >= 1800 && s.Year <= 2200) &&
-		len(s.Authors) <= 64 && !slices.ContainsFunc(s.Authors, badAuthor)
+	return (s.Title == "" || Safe(s.Title)) && (s.Year == 0 || s.Year >= MinYear && s.Year <= MaxYear) &&
+		len(s.Authors) <= MaxAuthors && !slices.ContainsFunc(s.Authors, badAuthor)
+}
+
+// ValidCanonicalID reports whether id is a public identifier in manifest form.
+func ValidCanonicalID(id string) bool {
+	return len(id) <= 256 && canonicalID.MatchString(id) && !strings.HasSuffix(id, ".")
 }
 
 func (s Source) valid() bool {
-	id := s.CanonicalID
-	if id != "" && (len(id) > 256 || !canonicalID.MatchString(id) || strings.HasSuffix(id, ".")) {
+	if s.CanonicalID != "" && !ValidCanonicalID(s.CanonicalID) {
 		return false
 	}
 	return digestPattern.MatchString(s.SourcePDFSHA256) && s.validMetadata() && s.validOrigin() && s.validQuotes()

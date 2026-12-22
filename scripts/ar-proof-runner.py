@@ -64,6 +64,13 @@ def configuration():
 
 def source_block(src):
     """Only the verified bibliography and page-labelled quotes belong in the mount."""
+    try:
+        return _source_block(src)
+    except (KeyError, TypeError):
+        raise ValueError from None
+
+
+def _source_block(src):
     sha, pages, total = src["source_pdf_sha256"], src["verified_pages"], src["total_physical_pages"]
     if (not re.fullmatch("[a-f0-9]{64}", sha) or type(total) is not int or not pages or
             any(type(p) is not int or not 1 <= p <= min(200, total) for p in pages) or
@@ -79,7 +86,8 @@ def source_block(src):
     if "year" in src:
         lines.append(f"> year: {src['year']}")
     for q in src["quotes"]:
-        if type(q["physical_page"]) is not int or not q["evidence_quote"].strip():
+        if (type(q["physical_page"]) is not int or not isinstance(q["evidence_quote"], str)
+                or not q["evidence_quote"].strip()):
             raise ValueError
         lines.append(f"> [p. {q['physical_page']}] {q['kind']}: {q['evidence_quote']}")
     if any(not line.isprintable() for line in lines):

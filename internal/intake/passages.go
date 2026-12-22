@@ -109,9 +109,19 @@ func (r *research) authors(names []string) []string {
 	for _, author := range names {
 		if safe := r.metadata(author); safe != "" {
 			out = append(out, safe)
+			if len(out) == evidence.MaxAuthors {
+				break
+			}
 		}
 	}
 	return out
+}
+
+func publicationYear(year int) int {
+	if year < evidence.MinYear || year > evidence.MaxYear {
+		return 0
+	}
+	return year
 }
 
 // An operator-supplied canonical identity can recover missing PDF metadata.
@@ -133,7 +143,7 @@ func (r *research) enrichLocal(hits []Candidate) {
 				s.Authors = r.authors(c.Authors)
 			}
 			if s.Year == 0 {
-				s.Year = c.Year
+				s.Year = publicationYear(c.Year)
 			}
 		}
 	}
@@ -162,9 +172,9 @@ func (r *research) collect(ctx context.Context, c Candidate, raw []byte, hash st
 		r.report.FailedPDFs++
 		return nil
 	}
-	s := evidence.Source{Registry: c.Registry, PDFURL: c.PDFURL, Title: r.metadata(c.Title), Year: c.Year,
+	s := evidence.Source{Registry: c.Registry, PDFURL: c.PDFURL, Title: r.metadata(c.Title), Year: publicationYear(c.Year),
 		SourcePDFSHA256: hash, TotalPhysicalPages: total, Quotes: quotes}
-	if c.HasPublicCanonicalID {
+	if c.HasPublicCanonicalID && evidence.ValidCanonicalID(c.SourceID) {
 		s.CanonicalID = c.SourceID
 		r.ids[c.SourceID] = true
 	}
@@ -193,7 +203,7 @@ func (r *research) selectQuotes(ctx context.Context, total int, pages []RawPage)
 
 // Spend bytes on whole records, one ranked quote per paper per pass. Derive
 // verified_pages from retained quotations only, never from scanned pages.
-func selectSources(ranked []rankedSource, limit int) []evidence.Source {
+func selectSources(ranked []rankedSource, limit int) ([]evidence.Source, error) {
 	slices.SortStableFunc(ranked, func(a, b rankedSource) int { return cmp.Compare(b.score, a.score) })
 	ranked = ranked[:min(limit, len(ranked))]
 	out := make([]evidence.Source, len(ranked))
@@ -225,5 +235,9 @@ func selectSources(ranked []rankedSource, limit int) []evidence.Source {
 			break
 		}
 	}
-	return slices.DeleteFunc(out, func(s evidence.Source) bool { return len(s.Quotes) == 0 })
+	out = slices.DeleteFunc(out, func(s evidence.Source) bool { return len(s.Quotes) == 0 })
+	if len(out) == 0 {
+		return nil, ErrNoSources
+	}
+	return out, nil
 }

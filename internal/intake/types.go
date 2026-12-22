@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
@@ -176,16 +175,8 @@ type Result struct {
 	StarterWritten     bool
 }
 
-var (
-	doiPattern     = regexp.MustCompile(`^10\.[0-9]{4,9}/[^\s?#\\{}]+$`)
-	arxivPattern   = regexp.MustCompile(`^(?:[0-9]{4}\.[0-9]{4,5}|[a-z][a-z0-9.\-]*/[0-9]{7})(?:v[1-9][0-9]*)?$`)
-	mathnetPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*(?:/)?[0-9]+$`)
-)
-
-// ValidateLocalID validates an explicit --local-id against the exact public
-// doi:/arxiv:/mathnet: canonical grammar accepted by paper.ParseSourceExtracts.
-// Rejects whitespace, control characters, non-ASCII, trailing punctuation stripped
-// by ParseSourceExtracts, and unbalanced parentheses.
+// ValidateLocalID normalizes an explicit --local-id for the evidence manifest
+// and rejects DOI components and punctuation unsafe for paper.ParseSourceExtracts.
 func ValidateLocalID(raw string) (string, error) {
 	if raw == "" {
 		return "", inputErrorf("empty --local-id")
@@ -196,44 +187,21 @@ func ValidateLocalID(raw string) (string, error) {
 			return "", inputErrorf("invalid --local-id: must be single-line printable ASCII without whitespace or control characters")
 		}
 	}
-	if strings.ContainsAny(raw, ",;`*]") {
-		return "", inputErrorf("invalid --local-id: contains forbidden punctuation")
-	}
-	if strings.HasSuffix(raw, ".") {
-		return "", inputErrorf("invalid --local-id: trailing period not allowed")
+	lower := strings.ToLower(raw)
+	if !evidence.ValidCanonicalID(lower) {
+		return "", inputErrorf("invalid --local-id: expected a canonical doi:, arxiv:, or mathnet: identifier")
 	}
 	if strings.Count(raw, ")") > strings.Count(raw, "(") {
 		return "", inputErrorf("invalid --local-id: unbalanced closing parenthesis")
 	}
-	lower := strings.ToLower(raw)
-	prefix, body, ok := strings.Cut(lower, ":")
-	if !ok || body == "" {
-		return "", inputErrorf("invalid --local-id: must begin with doi:, arxiv:, or mathnet:")
-	}
-	switch prefix {
-	case "doi":
-		if !doiPattern.MatchString(body) {
-			return "", inputErrorf("invalid --local-id DOI syntax")
-		}
+	if body, ok := strings.CutPrefix(lower, "doi:"); ok {
 		for component := range strings.SplitSeq(body, "/") {
 			if component == "" || component == "." || component == ".." {
 				return "", inputErrorf("invalid --local-id DOI path component")
 			}
 		}
-		return "doi:" + body, nil
-	case "arxiv":
-		if !arxivPattern.MatchString(body) {
-			return "", inputErrorf("invalid --local-id arXiv syntax")
-		}
-		return "arxiv:" + body, nil
-	case "mathnet":
-		if !mathnetPattern.MatchString(body) {
-			return "", inputErrorf("invalid --local-id Math-Net.Ru syntax")
-		}
-		return "mathnet:" + body, nil
-	default:
-		return "", inputErrorf("invalid --local-id prefix %q: expected doi:, arxiv:, or mathnet:", prefix)
 	}
+	return lower, nil
 }
 
 // CanonicalizePublicID normalizes raw registry identifiers or canonical URLs into
@@ -284,22 +252,15 @@ func CanonicalizePublicID(raw, hint string) string {
 			return ""
 		}
 	}
-	var candidate string
-	switch {
-	case (hint == "" || hint == "doi") && doiPattern.MatchString(s):
-		candidate = "doi:" + s
-	case (hint == "" || hint == "arxiv") && arxivPattern.MatchString(s):
-		candidate = "arxiv:" + s
-	case (hint == "" || hint == "mathnet") && mathnetPattern.MatchString(s):
-		candidate = "mathnet:" + s
-	default:
-		return ""
+	for _, kind := range []string{"doi", "arxiv", "mathnet"} {
+		if hint != "" && hint != kind {
+			continue
+		}
+		if id, err := ValidateLocalID(kind + ":" + s); err == nil {
+			return id
+		}
 	}
-	validated, err := ValidateLocalID(candidate)
-	if err != nil {
-		return ""
-	}
-	return validated
+	return ""
 }
 
 // Validate checks all Stage 0 options fail-closed, returning ErrInput on any violation.

@@ -178,6 +178,30 @@ def test_verbatim_pdf_to_proof_roles(binary, run, tmp_path):
                 RUNNER["request"](json.dumps(req).encode(), route)
 
 
+@pytest.mark.parametrize("source", [{}, {"source_pdf_sha256": None, "verified_pages": [1], "total_physical_pages": 1}])
+def test_malformed_source_block(source):
+    with pytest.raises(ValueError):
+        RUNNER["source_block"](source)
+
+
+def test_registry_metadata_does_not_abort_publication(binary, run, tmp_path):
+    doi = "10.1234/(SICI)1234-5678(1999)1:2<3:ABC>2.0.CO-2-X"
+    url = "https://proceedings.mlr.press/v1/square.pdf"
+    pdf = tmp_path / (digest(url.encode()) + ".pdf")
+    pdf.write_bytes(fixture_pdf(["Lemma: squares are nonnegative."]))
+    invoke(binary, "--run-dir", run, "--local-pdf", pdf, "--local-id", "doi:" + doi, code=2)
+    assert not (run / MD).exists() and not (run / MANIFEST).exists()
+    authors = [f"Author {i}" for i in range(65)]
+    (tmp_path / "openalex.json").write_text(json.dumps({"results": [dict(
+        title="Squares", publication_year=9999, doi=doi, best_oa_location={"pdf_url": url},
+        authorships=[{"author": {"display_name": name}} for name in authors])]}))
+    invoke(binary, "--run-dir", run, "--fixtures-dir", tmp_path, "--offline")
+    source, = json.loads((run / MANIFEST).read_bytes())["sources"]
+    assert "canonical_id" not in source and "year" not in source and source["authors"] == authors[:64]
+    assert source["source_pdf_sha256"] == digest(pdf.read_bytes())
+    assert "Lemma: squares are nonnegative." in (run / MD).read_text()
+
+
 def test_fixture_mode_all_four_registries(binary, run, tmp_path):
     store = tmp_path / "fixtures"
     store.mkdir()
