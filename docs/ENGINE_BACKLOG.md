@@ -32,22 +32,22 @@ Canonical holding bay for **post-`v0.5.0` engine capabilities, research hypothes
 
 ### B-01: End-to-End Pipeline Orchestrator (`autoresearcher run`)
 - **Target:** `v0.5.1` | **Status:** `IDEA`
-- **Hypothesis:** Adding a single deterministic Go entrypoint `autoresearcher run --run-dir <dir>` that chains `novelty-check -> falsify-run -> admit -> proof-run -> paper-run -> pipeline-check` removes manual CLI glue and makes a frozen `01_intake/` run hands-free up to explicit stop gates (`HOLD`, `BARRIER_REPORT`, Red Stops, final owner `attested`).
+- **Hypothesis:** Adding a single deterministic Go entrypoint `autoresearcher run --run-dir <dir>` that chains `novelty-check -> falsify-run -> admit -> proof-run -> paper-run -> pipeline-check` removes manual CLI glue and makes a frozen `01_intake/` run hands-free up to explicit stop gates (`HOLD`, `BARRIER_REPORT`, Red Stops) and the Stage 7 PC decision verified by `pipeline-check --through-stage 7`. Owner-only `attested` is never an automated pipeline gate: it is a separate, non-automated human action performed only after the Stage 7 PC decision.
 - **Activation Trigger:** Manual stage-by-stage invocation causes operator friction or missed handoffs across >= 2 live runs (Paper 1 + first Program B task).
 - **Proof-of-Value / Kill Criterion:** Replay an existing admitted fixture end-to-end with one command, interrupt mid-run with `SIGTERM`, resume via `autoresearcher run --recover`, and pass `pipeline-check --through-stage 7` with zero duplicated charges or ledger drift.
-- **Scope / Risks:** `internal/cli`, `internal/pipeline`. Must preserve Stage 3 `admit` and Stage 7 `attested` as non-bypassable hard gates.
+- **Scope / Risks:** `internal/cli`, `internal/pipeline`. Must preserve Stage 3 `admit` as a non-bypassable automated hard gate, and the Stage 7 PC decision plus `pipeline-check --through-stage 7` as the terminal automated check. The orchestrator never writes or advances `attested`: that owner-only state remains a separate, non-automated human action (`AGENTS.md`, `CHARTER.md`, `docs/PIPELINE_V030.md`).
 
 ### B-02: Stage 0.5 Conjecture & Problem Formulator
 - **Target:** `v0.5.1` | **Status:** `IDEA`
 - **Hypothesis:** A structured Stage 0.5 step sitting after `research-intake` (`source_extracts.md`) can turn a short owner brief + PDF set into 2–3 concrete candidate packages (`problem.json`, draft `Challenge.lean`, falsifier specification, and numerical benchmark protocol) for a single owner approval before Stage 2.
 - **Activation Trigger:** Turning rough advisor notes or PDFs into frozen `01_intake/` takes repeated multi-hour manual chat sessions across Paper 1 and Paper 2.
 - **Proof-of-Value / Kill Criterion:** Given 3 historical problem briefs + PDFs (without hints), Stage 0.5 produces compiling, non-vacuous `Challenge.lean` candidates that pass `verify_lean.py` and match human-written mathematical intent on >= 2/3 cases.
-- **Scope / Risks:** New `formulate` command or Studio workflow. Risk: vacuous or trivially true Lean statements — mitigate by requiring `falsify-run` self-test and explicit owner sign-off before `novelty-check`.
+- **Scope / Risks:** New `formulate` command or Studio workflow. Risk: vacuous or trivially true Lean statements — mitigate with an isolated, non-authoritative formulation self-test of each candidate statement (a local pre-check outside the official run sequence) plus explicit owner sign-off before the candidate enters the official pipeline sequence `novelty-check -> falsify-run -> admit`.
 
 ### B-03: First-Class Numerical & Symbolic Experiment Sidecar
 - **Target:** `v0.5.1` | **Status:** `IDEA`
 - **Hypothesis:** Applied optimization papers (OGU/ARO benchmarks, LP/AARC/DP comparisons, two-sided `[L, U]` certificates, equation audits of prior papers) need a deterministic, receipt-signed experiment runner alongside `proof-run`, so tables/figures in `06_paper/` carry cryptographic hashes and reproducible replay commands just like Lean theorems.
-- **Activation Trigger:** Paper 1 (OGU on Ben-Tal–Nemirovski resource allocation) requires manual stitching between Python benchmark outputs and `06_paper/` LaTeX/evidence bundles.
+- **Activation Trigger:** Paper 1 (OGU / Two-Stage ARO Bridge and Transfer Boundaries) requires manual stitching between Python benchmark outputs and `06_paper/` LaTeX/evidence bundles; the Ben-Tal–Nemirovski resource allocation instance is tracked separately as the calibration benchmark.
 - **Proof-of-Value / Kill Criterion:** Run a sandboxed Python/HiGHS benchmark that emits a signed `experiment-receipt.json` (code SHA, dataset/param SHA, certified `[L, U]` intervals, CSV/PDF figure hashes) checked automatically by `pipeline-check` and cited verbatim in `paper-run`.
 - **Scope / Risks:** `internal/pipeline`, `verification/oracles/`, `06_paper/`. Must keep numerical evidence strictly labeled as deterministic computation, never conflated with Lean kernel proof.
 
