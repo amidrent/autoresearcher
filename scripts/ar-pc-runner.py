@@ -33,6 +33,7 @@ read_owned = TRANSPORT["read_owned"]
 LIMIT = TRANSPORT["LIMIT"]
 TRANSCRIPT_LIMIT = TRANSPORT["TRANSCRIPT_LIMIT"]
 AGY_TOKEN = TRANSPORT["AGY_TOKEN"]
+use_agy = TRANSPORT["use_agy"]
 MODELS = TRANSPORT["ROUTES"]
 KEYS = TRANSPORT["KEYS"]
 key_paths = TRANSPORT["key_paths"]
@@ -135,7 +136,6 @@ def oauth_mount(args, home, private):
 
 
 def sandbox(args, home, evidence, auth_mount, staging=None, transcript=None, config_mounts=()):
-    # Proof binds /out/transcript as part of its pinned output namespace.
     if (args.role == "drafter") != (staging is not None) or (args.role in PROMPTS and transcript is None):
         raise ValueError
     return TRANSPORT["sandbox"](args, home, evidence, auth_mount, transcript, config_mounts, staging=staging)
@@ -360,7 +360,7 @@ def review(args, home, evidence, private, staging, bindings):
     if mount:
         # Reject echoes of both the original and any refreshed credentials.
         with diagnostic("oauth-reread"):
-            copy = private / (AGY_TOKEN if args.family == "anthropic" else "auth.json")
+            copy = private / (AGY_TOKEN if use_agy(args.family) else "auth.json")
             sensitive += tuple(oauth_values(decode(read_owned(copy, LIMIT, private=True))))
     if isinstance(result.get("text"), str):
         with diagnostic("pty-echo"):
@@ -368,7 +368,7 @@ def review(args, home, evidence, private, staging, bindings):
     with diagnostic("transcript-io"):
         text = transcript_text(args, transcript, sensitive)
     if text is not None:
-        # Scrollback rotation affects only the optional Google/OpenAI fallback.
+        # A verified transcript survives PTY scrollback rotation.
         result = {"complete": True, "truncated": False, "text": text}
     obj = response(result, nonce, sensitive)
     if args.role == "drafter":

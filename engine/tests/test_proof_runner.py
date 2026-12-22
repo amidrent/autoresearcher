@@ -176,23 +176,40 @@ def test_namespace_and_role_tools(tmp_path, role, family):
     mounts = {"solution": None} if req["rw_dir"] else {}
     if req["tool_socket"]:
         mounts["socket"] = None
-    cmd = RUN["sandbox"](args, home, evidence, out, [], mounts)
+    agy = family == "google" and not req["tool_socket"]
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    if agy:
+        with pytest.raises(ValueError):
+            RUN["sandbox"](args, home, evidence, out, [], mounts)
+    config_mounts = RUN["PC"]["agy_config_mounts"](args, home, evidence, private, has_socket=bool(req["tool_socket"]))
+    cmd = RUN["sandbox"](args, home, evidence, out, [], mounts, config_mounts)
     assert cmd[0] == args.bwrap_bin and "--unshare-net" not in cmd and "--unshare-all" not in cmd
-    for flag in ("--unshare-pid", "--die-with-parent", "--clearenv", "--disable-userns", "--no-mcp", "--no-extensions", "--no-context-files"):
+    for flag in ("--unshare-pid", "--die-with-parent", "--clearenv", "--disable-userns"):
+        assert flag in cmd
+    mounts = [cmd[i:i+3] for i, name in enumerate(cmd) if name.startswith(("--bind", "--ro-bind"))]
+    assert ["--ro-bind", str(evidence), str(evidence)] in mounts
+    assert not any(m[1] in (str(home), str(tmp_path), args.trust_dir, req["rw_dir"]) for m in mounts)
+    for private in (str(home), str(Path(args.trust_dir) / "keys")):
+        assert any(cmd[i:i+2] == ["--tmpfs", private] for i in range(len(cmd)))
+    for secret in ("credentials.env", "observer.token", "04_proof/.strategist_token"):
+        assert any(m[:2] == ["--ro-bind", "/dev/null"] and m[2].endswith(secret) for m in mounts)
+    if agy:
+        assert cmd[cmd.index("--") + 1:] == [str(home / ".local/bin/agy"), "--no-server",
+                                             "--dangerously-skip-permissions", "--model", "gemini-4-neon-high"]
+        assert [m for m in mounts if m[0] == "--bind"] == [
+            ["--bind", str(out / "transcript"), str(home / ".gemini/antigravity-cli/brain")]]
+        assert not {"--tools", "--session-dir", "--extension", "--bind-fd", "--ro-bind-fd", "/out"}.intersection(cmd)
+        assert not any(".pi/" in arg or "ar-tools" in arg for arg in cmd)
+        return
+    for flag in ("--no-mcp", "--no-extensions", "--no-context-files"):
         assert flag in cmd
     assert cmd[cmd.index("--model") + 1] == args.model
     assert cmd[cmd.index("--session-dir") + 1] == "/out/transcript"
     assert "--no-session" not in cmd and "--no-skills" in cmd
     providers = {"openai": "openai", "google": "google-ai-ultra", "deepseek": "opencode-go"}
     assert cmd[cmd.index("--provider") + 1] == providers[family]
-    mounts = [cmd[i:i+3] for i, name in enumerate(cmd) if name.startswith(("--bind", "--ro-bind"))]
-    assert ["--ro-bind", str(evidence), str(evidence)] in mounts
     assert [m for m in mounts if m[0] == "--bind"] == [["--bind", str(out), "/out"]]
-    assert not any(m[1] in (str(home), str(tmp_path), args.trust_dir, req["rw_dir"]) for m in mounts)
-    for private in (str(home), str(Path(args.trust_dir) / "keys")):
-        assert any(cmd[i:i+2] == ["--tmpfs", private] for i in range(len(cmd)))
-    for secret in ("credentials.env", "observer.token", "04_proof/.strategist_token"):
-        assert any(m[:2] == ["--ro-bind", "/dev/null"] and m[2].endswith(secret) for m in mounts)
     tools = cmd[cmd.index("--tools") + 1]
     has_tools = role not in {"strategist", "critic"}
     assert ("ar_tools" in tools.split(",")) == has_tools
@@ -205,6 +222,114 @@ def test_namespace_and_role_tools(tmp_path, role, family):
         assert tools == "read,grep,find,ls,write,edit,ar_tools"
     assert (["--ro-bind-fd", "@socket", "/run/ar-tools.sock"] in mounts) == has_tools
     assert ("--extension" in cmd) == has_tools
+
+
+@pytest.mark.parametrize("role", sorted(RUN["RW"]))
+def test_native_proof_sandbox_refuses_writable_role_even_without_pins(tmp_path, role):
+    args = config(tmp_path, role, "google")
+    home, evidence = tmp_path / "owner", tmp_path / "evidence"
+    mounts = RUN["PC"]["agy_config_mounts"](args, home, evidence, tmp_path)
+    with pytest.raises(ValueError):
+        RUN["sandbox"](args, home, evidence, tmp_path / "out", [], {}, mounts)
+
+
+@pytest.mark.parametrize("role", ["strategist", "critic", "simplify-finder"])
+@pytest.mark.parametrize("failure", ["", "empty", "fallback", "source", "old-pty", "new-pty", "old-log", "new-log",
+                                     "old-json", "new-json"])
+def test_google_native_proof_turn(tmp_path, monkeypatch, role, failure):
+    args = config(tmp_path, role, "google")
+    req = RUN["request"](json.dumps(dict(wire(tmp_path, args), tool_socket="")).encode(), args)
+    home, private, out = tmp_path / "owner", tmp_path / "private", tmp_path / "out"
+    agy = home / ".gemini/antigravity-cli"
+    agy.mkdir(parents=True)
+    token = agy / "antigravity-oauth-token"
+    token.write_text('{"access_token":"old-access"}')
+    token.chmod(0o600)
+    events = []
+
+    def interact(route, request, launch, nonce):
+        events.append("interact")
+        assert route == args and request == req
+        assert launch[-5:] == [str(home / ".local/bin/agy"), "--no-server", "--dangerously-skip-permissions",
+                               "--model", "gemini-4-neon-high"]
+        assert "/out" not in launch and str(private) not in launch and str(out) not in launch
+        assert stat.S_IMODE(private.stat().st_mode) == 0o700
+        assert list(out.iterdir()) == [out / "transcript"]
+        assert not (tmp_path / "settings.json").exists() and not (tmp_path / "ar-tools.mjs").exists()
+        binds = [launch[i:i+3] for i, flag in enumerate(launch) if flag in ("--bind", "--ro-bind")]
+        assert [m for m in binds if m[0] == "--bind"] == [
+            ["--bind", str(private / token.name), str(token)],
+            ["--bind", str(out / "transcript"), str(agy / "brain")]]
+        assert ["--ro-bind", "/dev/null", "/04_proof/.strategist_token"] in binds
+        for name in ("settings.json", "cache/onboarding.json"):
+            assert ["--ro-bind", str(private / Path(name).name), str(agy / name)] in binds
+        assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in private.iterdir())
+        settings = json.loads((private / "settings.json").read_bytes())
+        assert settings["useG1Credits"] is False and settings["trustedWorkspaces"] == [str(tmp_path / "evidence")]
+        assert json.loads((private / token.name).read_bytes()) == {"access_token": "old-access"}
+        (private / token.name).write_text('{"refresh_token":"new-access"}')
+        echo = "old-access" if failure.startswith("old-") else "new-access"
+        obj = {"structured_json": {"ok": True}, "summary_md": echo if failure.endswith("-json") else "checked"}
+        # A JSON escape hides the echo until the inner response is decoded.
+        payload = json.dumps(obj).replace("-access", r"-\u0061ccess")
+        text = f"BEGIN-{nonce}\n{payload}\nEND-{nonce}"
+        if failure != "empty":
+            log = out / "transcript/conversation/.system_generated/logs/transcript_full.jsonl"
+            log.parent.mkdir(parents=True)
+            planner = dict(type="PLANNER_RESPONSE", source="MODEL", model="gemini-4-neon-high")
+            tool = dict(planner, tool_calls=[{"name": "read"}])
+            if failure == "fallback":
+                tool["model"] = "gemini-4-neon"
+            if failure == "source":
+                tool["source"] = "USER"
+            records = [tool, dict(planner, content=text)]
+            if failure.endswith("-log"):
+                records.append(dict(type="GENERIC", content=echo))
+            log.write_text("".join(json.dumps(r) + "\n" for r in records))
+        return {"complete": True, "text": echo if failure.endswith("-pty") else text if failure else "rotated"}
+
+    monkeypatch.setitem(GLOBALS, "interact", interact)
+    if failure:
+        with pytest.raises(ValueError):
+            RUN["run_turn"](args, req, home, tmp_path)
+    else:
+        result = RUN["run_turn"](args, req, home, tmp_path)
+        assert result == ({"ok": True}, "checked", [])
+        assert json.loads(RUN["response"](args, req, 0, "ok", result))["model"] == "gemini-4-neon"
+    assert events == ["interact"] and json.loads(token.read_bytes()) == {"access_token": "old-access"}
+
+
+@pytest.mark.parametrize("role", ["formalizer", "simplify-editor", "simplify-finder"])
+@pytest.mark.parametrize("transcript", [True, False])
+def test_socketed_google_keeps_pi_tools_and_provider(turn, tmp_path, monkeypatch, role, transcript):
+    args = config(tmp_path, role, "google")
+    req = stage(tmp_path, args)
+    if role == "simplify-editor":
+        Path(req["rw_dir"]).mkdir(mode=0o700, parents=True)
+    home = tmp_path / "owner"
+    auth = home / ".pi/agent/auth.json"
+    auth.parent.mkdir(parents=True)
+    auth.write_text('{"google-ai-ultra":{"access":"fixture-only"},"other":{"access":"excluded"}}')
+    auth.chmod(0o600)
+
+    def interact(route, request, launch, nonce):
+        assert launch[launch.index("--provider")+1] == "google-ai-ultra"
+        assert launch[launch.index("--model")+1] == "gemini-4-neon"
+        assert launch[launch.index("--extension")+1] == "/run/ar-tools.mjs"
+        assert launch[launch.index("--session-dir")+1] == "/out/transcript"
+        assert (tmp_path / "ar-tools.mjs").read_text() == RUN["TOOL_ADAPTER"]
+        assert not (tmp_path / "private").exists() and not any("antigravity" in arg for arg in launch)
+        out = tmp_path / "out"
+        assert json.loads((out / "auth.json").read_bytes()) == {"google-ai-ultra": {"access": "fixture-only"}}
+        text = 'BEGIN-' + nonce + '\n{"structured_json":{},"summary_md":"checked"}\nEND-' + nonce
+        if transcript:
+            msg = dict(role="assistant", provider="google-ai-ultra", model="gemini-4-neon",
+                       content=[dict(type="text", text=text)])
+            (out / "transcript/session.jsonl").write_text(json.dumps(dict(type="message", message=msg)) + "\n")
+        return {"complete": True, "text": "rotated" if transcript else text}
+
+    monkeypatch.setitem(GLOBALS, "interact", interact)
+    assert RUN["run_turn"](args, req, home, tmp_path) == ({}, "checked", [])
 
 
 def test_tool_adapter_contract_and_zero_dependencies():

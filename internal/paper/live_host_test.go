@@ -153,7 +153,7 @@ def probe(role, inputs=()):
     agy_auth, pi_auth = agy / 'antigravity-oauth-token', home / '.pi/agent/auth.json'
     brain, session = agy / 'brain', Path('/run/ar-transcript')
     blocked = [home / '.local/share/devin/credentials.toml', home / '.gemini/config/mcp_config.json', brain / 'host.canary']
-    if family == 'anthropic':
+    if family in ('anthropic', 'google'):
         auth, transcript = agy_auth, brain
         expected_auth = {'access_token': 'fixture-a'}
         blocked.append(pi_auth)
@@ -175,9 +175,7 @@ def probe(role, inputs=()):
         blocked.extend([agy_auth, settings, onboarding])
         if brain.exists():
             raise RuntimeError('unexpected agy brain mount')
-        if family == 'google':
-            expected_auth = {'google-ai-ultra': {'access': 'fixture-g'}}
-        elif family == 'deepseek':
+        if family == 'deepseek':
             expected_auth = {'opencode-go': {'key': 'fixture-ds'}}
         else:
             expected_auth = {'openai': {'access': 'fixture-o'}}
@@ -267,7 +265,7 @@ func TestF8LiveDrafterAndPC(t *testing.T) {
 					t.Fatal("missing private transcript")
 				}
 				auth := "private/auth.json"
-				if family == "anthropic" {
+				if family == "anthropic" || family == "google" {
 					auth = "private/antigravity-oauth-token"
 				}
 				if string(readTest(t, h.root, auth)) != "refreshed" {

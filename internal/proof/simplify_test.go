@@ -530,6 +530,51 @@ func TestSimplifyRejectsUnboundEditorAndKernel(t *testing.T) {
 	}
 }
 
+func TestSimplifyRunnerTaskPacing(t *testing.T) {
+	if Tier1Reserve != 8*time.Minute || Tier2Reserve != 25*time.Minute || FinderLimit != 8*time.Minute ||
+		transformLimit != 2*time.Minute || verifyReserve != 6*time.Minute {
+		t.Fatal("pacing must not change controller budgets")
+	}
+	files := map[string][]byte{
+		"Challenge.lean":      bytes.Repeat([]byte("x\n"), 900),
+		"Solution/Small.lean": []byte("x"),
+		"Solution/Z.lean":     bytes.Repeat([]byte("x\n"), 301),
+		"Solution/B.lean":     bytes.Repeat([]byte("x\n"), 210),
+		"Solution/A.lean":     bytes.Repeat([]byte("x\n"), 210),
+	}
+	invalid := []string{"Solution/.hidden.lean", "Solution/../evil.lean", "Solution/x\ry.lean", "Solution/x\ny.lean"}
+	for _, name := range invalid {
+		files[name] = bytes.Repeat([]byte("x\n"), 900)
+	}
+	const largest = "Solution/Z.lean: 301 LOC\nSolution/A.lean: 210 LOC\nSolution/B.lean: 210 LOC"
+	for _, tc := range []struct {
+		role       string
+		pass, secs int
+		want, omit []string
+	}{
+		{"simplify-finder", 1, 480, []string{"before 70%", "> 500 LOC", "> 200 LOC first", "25–45 non-overlapping", "all five axes", "12–18%", largest, "Solution/Small.lean: 1 LOC"}, []string{"before 50%", "Challenge.lean"}},
+		{"simplify-finder", 2, 480, []string{"before 50%", "Do not scan small modules", "top 2–3 largest", "8–15", largest}, []string{"before 70%", "Solution/Small.lean", "Challenge.lean"}},
+		{"simplify-editor", 1, 1500, []string{"Batch per file", "<= 6 minutes", "optional Pass 2", "findings_applied"}, []string{"Solution/Z.lean"}},
+		{"simplify-editor", 2, 1500, []string{"Batch per file", ">= 5 minutes", "comparator + leanchecker", "findings_applied"}, []string{"<= 6 minutes", "optional Pass 2"}},
+	} {
+		turn := SimplifyTurn{Role: tc.role, Pass: tc.pass, TargetDecl: simplifyTarget, EvidenceFiles: files}
+		task, secs, err := turn.RunnerTask(context.Background())
+		if err != nil || secs != tc.secs {
+			t.Fatal(task, secs, err)
+		}
+		for _, text := range tc.want {
+			if !strings.Contains(task, text) {
+				t.Errorf("missing %q in %q", text, task)
+			}
+		}
+		for _, text := range append(tc.omit, invalid...) {
+			if strings.Contains(task, text) {
+				t.Errorf("unexpected %q in %q", text, task)
+			}
+		}
+	}
+}
+
 func TestSimplifyGates(t *testing.T) {
 	if Tier1Reserve != 480*time.Second || Tier2Reserve != 25*time.Minute || FinderLimit != 8*time.Minute || transformLimit+verifyReserve != Tier1Reserve {
 		t.Fatal("changed reserve")
