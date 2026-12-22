@@ -676,8 +676,11 @@ def winning_audit(a, p, bindings):
     integer(a['elapsed_ms'])
     stamp(a['timestamp_utc'])
     require(set(rows(a['axioms'], 0)) <= {'Classical.choice', 'Quot.sound', 'propext'})
-    require(a['target_decl'].split('.')[-1] == a['resolved_proof_decl'].split('.')[-1] == TARGET and
-            a['resolved_goal_decl'] in (a['challenge_decl'], 'Challenge.' + a['challenge_decl']))
+    target, proof, goal = a['target_decl'], a['resolved_proof_decl'], a['challenge_decl']
+    require(target and target == target.strip() and
+            (proof == target if '.' in target else proof == target or (proof.startswith('Solution.') and proof.endswith('.' + target))) and
+            goal and goal == goal.strip() and
+            (a['resolved_goal_decl'] == goal if '.' in goal else a['resolved_goal_decl'] in (goal, 'Challenge.' + goal)))
     files = {}
     for f in rows(a['solution_files']):
         closed(f, 'path sha256 loc')

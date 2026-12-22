@@ -288,6 +288,32 @@ class TestWave2(unittest.TestCase):
     def test_t4_signed_qualified_leaf_and_recovery(self):
         for m in (self.t4, self.build_t4(initialized=True)):
             self.assertEqual(self.check_t4(m), m)
+        parent = deepcopy(self.t4)
+        live = parent['gates'][w2.T4_GATES[0]]
+        live['audit_receipt'].update(
+            target_decl='Solution.w2_noisy_ellipsoidal_tracking_effort',
+            resolved_proof_decl='Solution.w2_noisy_ellipsoidal_tracking_effort',
+            challenge_decl='Challenge.w2_noisy_ellipsoidal_tracking_effort',
+            resolved_goal_decl='Challenge.w2_noisy_ellipsoidal_tracking_effort',
+        )
+        live['proof_envelope']['provenance']['audit_receipt_sha256'] = sha(live['audit_receipt'])
+        self.reseal(live)
+        self.assertEqual(self.check_t4(parent), parent)
+        for bad in [dict(target_decl='Solution.w2_noisy_ellipsoidal_tracking_effort', resolved_proof_decl='Solution.wrong_theorem'),
+                    dict(target_decl='Solution.A.parent', resolved_proof_decl='Solution.B.parent'),
+                    dict(target_decl='', resolved_proof_decl=''),
+                    dict(target_decl=' ', resolved_proof_decl=' '),
+                    dict(target_decl='parent', resolved_proof_decl='Other.parent'),
+                    dict(challenge_decl='Challenge.goal', resolved_goal_decl='Challenge.Challenge.goal'),
+                    dict(challenge_decl=' ', resolved_goal_decl=' '),
+                    dict(solution_files=[dict(path='Solution/Main.lean', sha256=sha('tampered'), loc=8)])]:
+            bad_parent = deepcopy(parent)
+            bad_live = bad_parent['gates'][w2.T4_GATES[0]]
+            bad_live['audit_receipt'].update(bad)
+            bad_live['proof_envelope']['provenance']['audit_receipt_sha256'] = sha(bad_live['audit_receipt'])
+            self.reseal(bad_live)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.check_t4(bad_parent)
         with self.assertRaisesRegex(ValueError, 'no verified fixture leaf'):
             self.check_t4(self.build_t4(decl='Solution.Main.unrelated'))
         for key, value in [('binary_version', 'autoresearcher 0.5.0.dev2'), ('binary_sha256', sha('other')),
