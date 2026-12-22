@@ -32,7 +32,7 @@ func cmdResearchIntake(ctx context.Context, args []string, cfg runConfig) (int, 
 	fs.SetOutput(cfg.stderr)
 
 	var (
-		opts       intake.Options
+		opts       intake.ResearchOptions
 		queries    repeatableStringFlag
 		localPDFs  repeatableStringFlag
 		localIDs   repeatableStringFlag
@@ -41,17 +41,23 @@ func cmdResearchIntake(ctx context.Context, args []string, cfg runConfig) (int, 
 
 	fs.StringVar(&opts.Topic, "topic", "", "local research topic description (never sent externally)")
 	fs.Var(&queries, "query", "explicit public discovery query (repeatable; only queries are sent remotely)")
-	fs.StringVar(&opts.RunDir, "run-dir", "", "target research run directory")
+	fs.StringVar(&opts.RunDir, "run-dir", "", "target run; without --topic, enrich its existing 01_intake/problem.json")
+	fs.StringVar(&opts.ProblemPath, "problem", "", "01_intake/problem.json (also infers --run-dir)")
+	fs.StringVar(&opts.LocalDir, "local-pdfs", "", "directory of local PDFs, sorted after explicit --local-pdf inputs")
+	fs.StringVar(&opts.ClearancePath, "novelty-clearance", "", "optional discovery hints (default: run's 02_novelty/novelty-clearance.json if present)")
+	fs.StringVar(&opts.FixturesDir, "fixtures-dir", "", "offline replay of registry responses and URL-hashed PDFs")
+	fs.BoolVar(&opts.Live, "live", false, "opt in to discovery using only problem.json public search terms and public PDF fetches")
+	fs.BoolVar(&opts.OfflineLocalOnly, "offline", false, "forbid live requests (default in problem mode)")
 	fs.StringVar(&opts.RepoRoot, "repo-root", "", "repository root containing research/v6/do_not_duplicate_2026_12.json")
 	fs.StringVar(&opts.CredentialsEnv, "credentials-env", "", "external 0600 registry credentials file")
 	fs.Var(&localPDFs, "local-pdf", "local PDF file path (repeatable; never sent externally)")
-	fs.Var(&localIDs, "local-id", "optional public canonical ID (doi:/arxiv:/mathnet:) paired 1:1 with --local-pdf")
+	fs.Var(&localIDs, "local-id", "optional canonical ID (doi:/arxiv:/mathnet:) paired 1:1 with all local PDFs")
 	fs.IntVar(&opts.MaxPDFs, "max-pdfs", intake.DefaultMaxPDFs, "maximum total PDFs to ingest (1..20)")
 	fs.IntVar(&opts.MaxPagesPerPDF, "max-pages-per-pdf", intake.DefaultMaxPagesPerPDF, "maximum physical pages per PDF (1..20)")
 	fs.BoolVar(&opts.OfflineLocalOnly, "offline-local-only", false, "disable all remote HTTP requests and ingest local PDFs only")
 	fs.BoolVar(&opts.Private, "private", false, "mark private_sources_used=true; defaults to local-only when --query is omitted")
 	fs.BoolVar(&opts.WriteStarter, "write-starter", false, "create 01_intake/problem.json and 01_intake/Challenge.lean via O_EXCL when absent")
-	fs.BoolVar(&outputJSON, "json", false, "print intake dossier as JSON")
+	fs.BoolVar(&outputJSON, "json", false, "print source manifest (or --topic draft dossier) as JSON")
 
 	if err := validateFlagArgs(fs, args); err != nil {
 		return 2, err
@@ -77,7 +83,13 @@ func cmdResearchIntake(ctx context.Context, args []string, cfg runConfig) (int, 
 		opts.Extractor = researchIntakeExtractorHook
 	}
 
-	res, err := intake.Run(ctx, opts)
+	if opts.Topic == "" {
+		return researchProblem(ctx, opts, cfg, outputJSON)
+	}
+	if opts.ProblemPath != "" || opts.LocalDir != "" || opts.ClearancePath != "" || opts.FixturesDir != "" || opts.Live {
+		return 2, errors.New("research-intake: problem-mode flags conflict with --topic")
+	}
+	res, err := intake.Run(ctx, opts.Options)
 	if err != nil {
 		if outputJSON && res.Dossier.SchemaVersion != "" {
 			_ = printJSON(cfg.stdout, res.Dossier)
@@ -108,6 +120,28 @@ func cmdResearchIntake(ctx context.Context, args []string, cfg runConfig) (int, 
 	fmt.Fprintf(cfg.stdout, "  Challenge draft: %s\n", res.ChallengeDraftPath)
 	if res.StarterWritten {
 		fmt.Fprintf(cfg.stdout, "  Starter files:   written (01_intake/problem.json, 01_intake/Challenge.lean)\n")
+	}
+	return 0, nil
+}
+
+func researchProblem(ctx context.Context, opts intake.ResearchOptions, cfg runConfig, asJSON bool) (int, error) {
+	res, err := intake.Research(ctx, opts)
+	if len(res.FailedRegistries) != 0 || res.FailedPDFs != 0 {
+		fmt.Fprintf(cfg.stderr, "research-intake: failed registries %v; unavailable or unusable PDFs: %d\n", res.FailedRegistries, res.FailedPDFs)
+	}
+	if err != nil {
+		code := 1
+		if errors.Is(err, intake.ErrInput) {
+			code = 2
+		}
+		return code, fmt.Errorf("research-intake: %w", err)
+	}
+	if asJSON {
+		if err := printJSON(cfg.stdout, res.Manifest); err != nil {
+			return 1, err
+		}
+	} else {
+		fmt.Fprintf(cfg.stdout, "Stage 0: %d verified PDF(s); 01_intake/source_manifest.json and 01_intake/source_extracts.md (SHA-256 %s)\n", len(res.Manifest.Sources), res.Manifest.SourceExtractsSHA256)
 	}
 	return 0, nil
 }

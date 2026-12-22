@@ -23,23 +23,12 @@ import (
 	"time"
 	"unicode"
 
+	"autoresearcher/internal/intake/evidence"
 	"autoresearcher/internal/novelty"
 )
 
 // AllowedPDFHosts is the closed allowlist of academic PDF download hosts.
-var AllowedPDFHosts = []string{
-	"arxiv.org",
-	"export.arxiv.org",
-	"www.mathnet.ru",
-	"mathnet.ru",
-	"optimization-online.org",
-	"proceedings.mlr.press",
-	"openreview.net",
-	"hal.science",
-	"epubs.siam.org",
-	"link.springer.com",
-	"static-content.springer.com",
-}
+var AllowedPDFHosts = evidence.PDFHosts()
 
 // excludedPublicPrefixes matches internal/paper/bibverify.go:659-672 verbatim.
 var excludedPublicPrefixes = [...]netip.Prefix{
@@ -331,7 +320,11 @@ type PopplerExtractor struct {
 	PerPDFTimeout  time.Duration
 }
 
-var pdfInfoPagesRe = regexp.MustCompile(`(?m)^Pages:\s+([0-9]+)\s*$`)
+var (
+	pdfInfoPagesRe  = regexp.MustCompile(`(?m)^Pages:[ \t]+([0-9]+)[ \t]*$`)
+	pdfInfoTitleRe  = regexp.MustCompile(`(?m)^Title:[ \t]+(.+)$`)
+	pdfInfoAuthorRe = regexp.MustCompile(`(?m)^Author:[ \t]+(.+)$`)
+)
 
 func (e *PopplerExtractor) preflight() error {
 	if e.Run != nil {
@@ -452,6 +445,12 @@ func (e *PopplerExtractor) runSandboxed(ctx context.Context, tmpDir string, time
 // private 0700 temp directory, queries total physical pages with pdfinfo, and
 // extracts text for pages 1..min(totalPages, maxScanPages) via pdftotext in bwrap.
 func (e *PopplerExtractor) ExtractPages(ctx context.Context, pdfBytes []byte, maxScanPages int) (int, []RawPage, error) {
+	return e.extractPages(ctx, pdfBytes, maxScanPages, nil)
+}
+
+// Metadata is taken from the same anonymous byte snapshot as the pages. Never
+// substitute a local filename or a PDF creation date for bibliographic data.
+func (e *PopplerExtractor) extractPages(ctx context.Context, pdfBytes []byte, maxScanPages int, metadata *Candidate) (int, []RawPage, error) {
 	if len(pdfBytes) == 0 || !bytes.HasPrefix(pdfBytes, []byte("%PDF-")) {
 		return 0, nil, errors.New("invalid PDF input bytes")
 	}
@@ -495,17 +494,26 @@ func (e *PopplerExtractor) ExtractPages(ctx context.Context, pdfBytes []byte, ma
 	if err != nil {
 		return 0, nil, fmt.Errorf("pdfinfo failed: %w", err)
 	}
-	m := pdfInfoPagesRe.FindSubmatch(infoOut.Stdout)
-	if m == nil {
-		return 0, nil, errors.New("pdfinfo output missing Pages count")
+	counts := pdfInfoPagesRe.FindAllSubmatch(infoOut.Stdout, 2)
+	if len(counts) != 1 {
+		return 0, nil, errors.New("pdfinfo output missing or ambiguous Pages count")
 	}
-	totalPages, err := strconv.Atoi(string(m[1]))
+	if metadata != nil {
+		if title := pdfInfoTitleRe.FindSubmatch(infoOut.Stdout); metadata.Title == "" && title != nil {
+			metadata.Title = strings.TrimSpace(string(title[1]))
+		}
+		if author := pdfInfoAuthorRe.FindSubmatch(infoOut.Stdout); len(metadata.Authors) == 0 && author != nil {
+			metadata.Authors = []string{strings.TrimSpace(string(author[1]))}
+		}
+	}
+	totalPages, err := strconv.Atoi(string(counts[0][1]))
 	if err != nil || totalPages < 1 {
 		return 0, nil, errors.New("pdfinfo reported invalid page count")
 	}
 
 	scanLimit := min(totalPages, maxScanPages)
 	pages := make([]RawPage, 0, scanLimit)
+	remaining := MaxToolOutputBytes
 	for p := 1; p <= scanLimit; p++ {
 		if err := pdfCtx.Err(); err != nil {
 			return 0, nil, fmt.Errorf("PDF extraction timed out at page %d: %w", p, err)
@@ -514,6 +522,10 @@ func (e *PopplerExtractor) ExtractPages(ctx context.Context, pdfBytes []byte, ma
 		out, err := e.runSandboxed(pdfCtx, tmpDir, perPageTimeout, "pdftotext", "-f", pStr, "-l", pStr, "-nopgbrk", "/work/input.pdf", "-")
 		if err != nil {
 			return 0, nil, fmt.Errorf("pdftotext failed on page %d: %w", p, err)
+		}
+		remaining -= len(out.Stdout)
+		if remaining < 0 {
+			return 0, nil, errors.New("PDF text exceeds aggregate output cap")
 		}
 		pages = append(pages, RawPage{
 			PhysicalPage: p,

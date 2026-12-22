@@ -3,6 +3,7 @@ package novelty
 import (
 	json "encoding/json/v2"
 	"errors"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -174,7 +175,7 @@ func (s *Sweeper) loadCredentials() (credentials, error) {
 }
 
 // RegistryCredentials is a read-only snapshot. No ambient environment values
-// are consulted, and no other registry's key is exposed to the paper verifier.
+// are consulted.
 type RegistryCredentials struct{ snapshot credentials }
 
 func LoadRegistryCredentials(envPath string) (RegistryCredentials, error) {
@@ -185,6 +186,15 @@ func LoadRegistryCredentials(envPath string) (RegistryCredentials, error) {
 func (RegistryCredentials) String() string        { return "[registry credentials]" }
 func (RegistryCredentials) GoString() string      { return "[registry credentials]" }
 func (c RegistryCredentials) OpenAlexKey() string { return c.snapshot.values[openAlexEnv] }
+
+// AuthorizeScholar adds the optional search key only to the fixed S2 endpoint.
+// The intake client refuses redirects for credentialed requests.
+func (c RegistryCredentials) AuthorizeScholar(req *http.Request) {
+	if key := c.snapshot.values[s2Env]; key != "" && req.URL.Scheme == "https" &&
+		req.URL.Host == "api.semanticscholar.org" && req.URL.Path == "/graph/v1/paper/search" {
+		req.Header.Set("X-Api-Key", key)
+	}
+}
 
 var jsonEscape = regexp.MustCompile(`\\(?:u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[/\\])`)
 

@@ -92,14 +92,16 @@ func CheckDND(repoRoot, topic string, queries []string) ([]tracks.DNDMatch, erro
 type registryClient struct {
 	httpClient *http.Client
 	creds      novelty.RegistryCredentials
+	hosts      []string
 }
 
-func newRegistryClient(transport http.RoundTripper, creds novelty.RegistryCredentials) *registryClient {
+func newRegistryClient(transport http.RoundTripper, creds novelty.RegistryCredentials, hosts []string) *registryClient {
 	if transport == nil {
-		transport = newSafeHTTPTransport(AllowedRegistryHosts, nil, nil)
+		transport = newSafeHTTPTransport(hosts, nil, nil)
 	}
 	return &registryClient{
 		creds: creds,
+		hosts: hosts,
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   RegistryRequestTimeout,
@@ -110,14 +112,12 @@ func newRegistryClient(transport http.RoundTripper, creds novelty.RegistryCreden
 				if creds.ContainsSecret(req.URL.String()) {
 					return errors.New("<redacted-secret>")
 				}
-				if _, err := ValidateRemoteURL(req.URL.String(), AllowedRegistryHosts); err != nil {
+				if _, err := ValidateRemoteURL(req.URL.String(), hosts); err != nil {
 					return fmt.Errorf("redirect blocked: %w", err)
 				}
-				// Never forward credentials across hosts.
-				if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
-					q := req.URL.Query()
-					q.Del("api_key")
-					req.URL.RawQuery = q.Encode()
+				// Custom headers and Referer can carry keys even on a 302.
+				if len(via) > 0 && (via[0].Header.Get("X-Api-Key") != "" || via[0].URL.Query().Has("api_key")) {
+					return errors.New("credentialed registry redirect blocked")
 				}
 				return nil
 			},
@@ -129,7 +129,7 @@ func (c *registryClient) get(ctx context.Context, rawURL string, extraHeaders ht
 	if c.creds.ContainsSecret(rawURL) {
 		return nil, 0, nil, errors.New("<redacted-secret>")
 	}
-	u, err := ValidateRemoteURL(rawURL, AllowedRegistryHosts)
+	u, err := ValidateRemoteURL(rawURL, c.hosts)
 	if err != nil {
 		return nil, 0, nil, errors.New(scrubSecret(c.creds, err.Error()))
 	}
@@ -150,6 +150,7 @@ func (c *registryClient) get(ctx context.Context, rawURL string, extraHeaders ht
 		}
 	}
 
+	c.creds.AuthorizeScholar(req)
 	res, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, 0, nil, errors.New(sanitizeTransportError(c.creds, err, reqURL))
@@ -178,7 +179,7 @@ func DiscoverCandidates(ctx context.Context, queries []string, transport http.Ro
 	if len(queries) == 0 {
 		return []string{}, []Candidate{}, []RegistryError{}
 	}
-	client := newRegistryClient(transport, creds)
+	client := newRegistryClient(transport, creds, AllowedRegistryHosts)
 	queried := slices.Clone(registryOrder)
 	var allCandidates []Candidate
 	regErrors := []RegistryError{}
@@ -238,6 +239,9 @@ func DiscoverCandidates(ctx context.Context, queries []string, transport http.Ro
 func sanitizeCandidate(c Candidate, creds novelty.RegistryCredentials) Candidate {
 	c.SourceID = scrubSecret(creds, cleanSingleLine(c.SourceID))
 	c.Title = scrubSecret(creds, cleanSingleLine(c.Title))
+	for i, author := range c.Authors {
+		c.Authors[i] = scrubSecret(creds, cleanSingleLine(author))
+	}
 	c.PDFURL = scrubSecret(creds, strings.TrimSpace(c.PDFURL))
 	if c.PDFURL == "<redacted-secret>" {
 		c.PDFURL = ""
@@ -283,9 +287,10 @@ func (c *registryClient) searchArxiv(ctx context.Context, query string) ([]Candi
 	}
 	var feed struct {
 		Entries []struct {
-			ID        string `xml:"id"`
-			Title     string `xml:"title"`
-			Published string `xml:"published"`
+			ID        string   `xml:"id"`
+			Title     string   `xml:"title"`
+			Authors   []string `xml:"author>name"`
+			Published string   `xml:"published"`
 		} `xml:"entry"`
 	}
 	if err := xml.Unmarshal(raw, &feed); err != nil {
@@ -309,6 +314,7 @@ func (c *registryClient) searchArxiv(ctx context.Context, query string) ([]Candi
 			SourceID:             canon,
 			HasPublicCanonicalID: true,
 			Title:                title,
+			Authors:              e.Authors,
 			Year:                 parseYearPrefix(e.Published),
 			Registry:             "arxiv",
 			PDFURL:               "https://arxiv.org/pdf/" + body + ".pdf",
@@ -322,7 +328,7 @@ func (c *registryClient) searchArxiv(ctx context.Context, query string) ([]Candi
 func (c *registryClient) searchOpenAlex(ctx context.Context, query string) ([]Candidate, error) {
 	params := url.Values{
 		"search":   {query},
-		"select":   {"id,doi,title,publication_year,open_access,best_oa_location"},
+		"select":   {"id,doi,title,authorships,publication_year,open_access,best_oa_location"},
 		"per-page": {strconv.Itoa(MaxRegistryHitsPerQuery)},
 	}
 	endpoint := "https://api.openalex.org/works?" + params.Encode()
@@ -339,7 +345,12 @@ func (c *registryClient) searchOpenAlex(ctx context.Context, query string) ([]Ca
 			DOI             string `json:"doi"`
 			Title           string `json:"title"`
 			PublicationYear int    `json:"publication_year"`
-			OpenAccess      *struct {
+			Authorships     []struct {
+				Author struct {
+					Name string `json:"display_name"`
+				} `json:"author"`
+			} `json:"authorships"`
+			OpenAccess *struct {
 				OAURL string `json:"oa_url"`
 			} `json:"open_access"`
 			BestOALocation *struct {
@@ -387,10 +398,15 @@ func (c *registryClient) searchOpenAlex(ctx context.Context, query string) ([]Ca
 			}
 			sourceID = "openalex:" + idSlug
 		}
+		var authors []string
+		for _, a := range w.Authorships {
+			authors = append(authors, a.Author.Name)
+		}
 		out = append(out, Candidate{
 			SourceID:             sourceID,
 			HasPublicCanonicalID: hasPub,
 			Title:                title,
+			Authors:              authors,
 			Year:                 w.PublicationYear,
 			Registry:             "openalex",
 			PDFURL:               pdfURL,
@@ -791,7 +807,10 @@ func normalizeOptOnlinePDFURL(href string) string {
 // 5. Optimization Online (HTML / RSS / WP JSON on optimization-online.org)
 func (c *registryClient) searchOptimizationOnline(ctx context.Context, query string) ([]Candidate, error) {
 	params := url.Values{"s": {query}}
-	endpoint := "https://optimization-online.org/?" + params.Encode()
+	return c.optimizationOnline(ctx, "https://optimization-online.org/?"+params.Encode())
+}
+
+func (c *registryClient) optimizationOnline(ctx context.Context, endpoint string) ([]Candidate, error) {
 	raw, status, respHeaders, err := c.get(ctx, endpoint, nil, false)
 	if err != nil {
 		return nil, err

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	sources "autoresearcher/internal/intake/evidence"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/v6/verifier"
 )
@@ -308,11 +309,30 @@ func declares(src string, p Problem) bool {
 	return matches == 1
 }
 
-func specIntegrity(root *os.Root, p Problem, src []byte) bool {
-	if !utf8.Valid(src) || sha(src) != p.ChallengeSHA256 {
-		return false
+// Bind new records into the scorecard without changing the wire of legacy
+// runs. The Markdown commits to the complete manifest and exact problem bytes.
+func sourceIntegrity(root *os.Root, p Problem) (string, bool) {
+	md, err := read(root, ExtractsPath, 32<<20)
+	if err != nil {
+		return "", false
 	}
-	if _, err := read(root, ExtractsPath, 32<<20); err != nil {
+	if _, err := root.Lstat(sources.Path); errors.Is(err, os.ErrNotExist) {
+		return "", sources.Check(nil, nil, md) == nil
+	}
+	manifest, err := read(root, sources.Path, sources.MaxManifest)
+	if err != nil {
+		return "", false
+	}
+	raw, err := read(root, ProblemPath, maxInput)
+	var snapshot Problem
+	if err != nil || novelty.Decode(raw, &snapshot) != nil || !reflect.DeepEqual(snapshot, p) || sources.Check(raw, manifest, md) != nil {
+		return "", false
+	}
+	return sha(md), true
+}
+
+func specIntegrity(p Problem, src []byte) bool {
+	if !utf8.Valid(src) || sha(src) != p.ChallengeSHA256 {
 		return false
 	}
 	sorry, forbidden := verifier.ScanStaticForbidden(string(src))

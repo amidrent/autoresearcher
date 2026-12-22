@@ -76,22 +76,23 @@ func evidence(root *os.Root, ref string) bool {
 
 // No clock, absolute paths or launch arguments in the replayable scorecard.
 type Scorecard struct {
-	SchemaVersion      string             `json:"schema_version"`
-	RunID              string             `json:"run_id"`
-	ProblemID          string             `json:"problem_id"`
-	ProblemSHA256      string             `json:"problem_sha256"`
-	Mode               string             `json:"mode"`
-	ProverFamily       string             `json:"prover_family"`
-	NoveltyClearance   bool               `json:"novelty_clearance"`
-	SpecIntegrity      bool               `json:"spec_integrity"`
-	FalsifySignal      bool               `json:"falsify_signal"`
-	StructuredCriteria StructuredCriteria `json:"structured_criteria"`
-	CriteriaValid      bool               `json:"criteria_valid"`
-	BudgetValid        bool               `json:"budget_valid"`
-	Sum                int                `json:"sum"`
-	HardFail           bool               `json:"hard_fail"`
-	Verdict            string             `json:"verdict"`
-	WorkerTemplate     string             `json:"worker_template"`
+	SchemaVersion        string             `json:"schema_version"`
+	RunID                string             `json:"run_id"`
+	ProblemID            string             `json:"problem_id"`
+	ProblemSHA256        string             `json:"problem_sha256"`
+	SourceExtractsSHA256 string             `json:"source_extracts_sha256,omitzero"`
+	Mode                 string             `json:"mode"`
+	ProverFamily         string             `json:"prover_family"`
+	NoveltyClearance     bool               `json:"novelty_clearance"`
+	SpecIntegrity        bool               `json:"spec_integrity"`
+	FalsifySignal        bool               `json:"falsify_signal"`
+	StructuredCriteria   StructuredCriteria `json:"structured_criteria"`
+	CriteriaValid        bool               `json:"criteria_valid"`
+	BudgetValid          bool               `json:"budget_valid"`
+	Sum                  int                `json:"sum"`
+	HardFail             bool               `json:"hard_fail"`
+	Verdict              string             `json:"verdict"`
+	WorkerTemplate       string             `json:"worker_template"`
 }
 
 func (s Scorecard) Admitted() bool {
@@ -174,8 +175,16 @@ func readIntakeWithPolicy(root *os.Root, policy novelty.Policy) (intake, error) 
 	return intake{p, policy, src}, err
 }
 
+func (i intake) specBinding(root *os.Root) (string, bool) {
+	if !i.problem.validFamilies(i.policy) || !specIntegrity(i.problem, i.source) {
+		return "", false
+	}
+	return sourceIntegrity(root, i.problem)
+}
+
 func (i intake) validSpec(root *os.Root) bool {
-	return i.problem.validFamilies(i.policy) && specIntegrity(root, i.problem, i.source)
+	_, ok := i.specBinding(root)
+	return ok
 }
 
 func (i intake) cleared(root *os.Root, verify clearanceCheck) bool {
@@ -223,11 +232,13 @@ func evaluate(root *os.Root, p Problem, policy novelty.Policy, verify clearanceC
 	src, err := read(root, ChallengePath, 32<<20)
 	hasChallenge := err == nil
 	i := intake{p, policy, src}
+	extractsHash, valid := i.specBinding(root)
 	s := Scorecard{
 		SchemaVersion: ScorecardSchema, RunID: p.RunID, ProblemID: p.ProblemID, ProblemSHA256: sha(data),
 		Mode: p.Mode, ProverFamily: p.ProverFamily, StructuredCriteria: p.StructuredCriteria,
-		SpecIntegrity: hasChallenge && i.validSpec(root), NoveltyClearance: hasChallenge && i.cleared(root, verify),
-		FalsifySignal: validReceipt(root, p, policy), CriteriaValid: p.StructuredCriteria.valid(root),
+		SpecIntegrity: hasChallenge && valid, SourceExtractsSHA256: extractsHash,
+		NoveltyClearance: hasChallenge && i.cleared(root, verify),
+		FalsifySignal:    validReceipt(root, p, policy), CriteriaValid: p.StructuredCriteria.valid(root),
 		BudgetValid: p.BudgetCap.Valid(p.Mode),
 	}
 	s.decide(p)

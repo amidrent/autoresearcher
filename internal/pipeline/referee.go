@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"autoresearcher/internal/intake/evidence"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
 )
@@ -791,11 +792,29 @@ func (v *pcReview) checkCitations(s *sealedPaper, a paper.StatementAudit) error 
 type frozenSource struct {
 	hash, text string
 	pages      []int
+	pageBound  bool
 }
 
 func (s frozenSource) supports(b paper.ExtractSourceBinding, c paper.CitationOccurrenceAudit) bool {
-	return shaPattern.MatchString(s.hash) && b.SourcePDFSHA256 == s.hash && c.SourcePDFSHA256 == s.hash &&
-		slices.Equal(b.VerifiedPages, s.pages) && slices.Contains(s.pages, c.PhysicalPage) && inExcerpt(c.EvidenceQuote, s.text)
+	if !shaPattern.MatchString(s.hash) || b.SourcePDFSHA256 != s.hash || c.SourcePDFSHA256 != s.hash ||
+		!slices.Equal(b.VerifiedPages, s.pages) || !slices.Contains(s.pages, c.PhysicalPage) {
+		return false
+	}
+	if !s.pageBound {
+		return inExcerpt(c.EvidenceQuote, s.text)
+	}
+	// In Stage 0 records, neither another page of the same paper nor its
+	// title, authors or binding fields are evidence for a mathematical claim.
+	prefix := fmt.Sprintf("> [p. %d] ", c.PhysicalPage)
+	for line := range strings.SplitSeq(s.text, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			_, quote, ok := strings.Cut(line, ": ")
+			if ok && strings.TrimSpace(c.EvidenceQuote) != "" && strings.Contains(quote, c.EvidenceQuote) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func extractID(hint, raw string) string {
@@ -883,7 +902,7 @@ func frozenSources(raw []byte) map[string]frozenSource {
 			out[id] = frozenSource{}
 			return
 		}
-		out[id] = frozenSource{strings.ToLower(hashes[0][1]), text, extractPages(pages[0][1])}
+		out[id] = frozenSource{strings.ToLower(hashes[0][1]), text, extractPages(pages[0][1]), bytes.HasPrefix(raw, []byte(evidence.Header))}
 	}
 	clean := strings.NewReplacer("`", "", "**", "").Replace(string(raw))
 	for line := range strings.SplitSeq(clean, "\n") {
