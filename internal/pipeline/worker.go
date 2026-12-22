@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"autoresearcher/internal/admission"
+	"autoresearcher/internal/intake/evidence"
 	"autoresearcher/internal/novelty"
 	"autoresearcher/internal/paper"
 	"autoresearcher/internal/proof"
@@ -287,6 +288,22 @@ func (e *proofEngine) withProxy(ctx context.Context, req runnerRequest, o proof.
 	return raw, err
 }
 
+// Check the exact bytes sent on each turn, not a separate pathname read.
+// The transport consumes the manifest before mounting the bounded Markdown.
+func (e *proofEngine) checkSources(files map[string][]byte) error {
+	md := files[admission.ExtractsPath]
+	if len(md) > evidence.MaxBytes || e.boundSourcesHash != "" && digest(md) != e.boundSourcesHash {
+		return evidence.ErrInvalid
+	}
+	manifest, err := e.pin.ReadFile(evidence.Path, evidence.MaxManifest)
+	if err == nil {
+		files[evidence.Path] = manifest
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return evidence.Check(files[admission.ProblemPath], manifest, md)
+}
+
 func (e *proofEngine) evidence() (map[string][]byte, error) {
 	out := map[string][]byte{admission.ChallengePath: e.challenge}
 	for _, name := range []string{falsifyPath, warningPath, obstructionPath} {
@@ -305,6 +322,9 @@ func (e *proofEngine) evidence() (map[string][]byte, error) {
 			return nil, err
 		}
 		out[path] = data
+	}
+	if err := e.checkSources(out); err != nil {
+		return nil, err
 	}
 	dir, syncFile, err := openCriticReviews(e.root)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

@@ -21,7 +21,28 @@ On upgrade rerun **without `--force`**. Preserve the policy and exactly five key
 
 `loogle-local` is offline. `$T/mathlib-index/` holds a SQLite index keyed by `lake-manifest.json` SHA-256. FTS5 narrows candidates; structural type matching checks arrow direction and repeated metavariables. The example matches `List.map`. If `trust-init` ran without `--lean-root` and Mathlib was absent, indexing was deferred. Once the pinned dependencies are ready, run `autoresearcher loogle-local --trust-dir "$T" --lean-root "$L" --build` instead of a query. Do not update dependencies during a run.
 
-Freeze `01_intake/{problem.json,Challenge.lean,source_extracts.md}`. Run `novelty-check`, `falsify-run` and `admit`. Require the matching positive scorecard, no hard failure and unexpired live clearance (policy TTL at most 24 hours). `HOLD`, an archive replay or a Stage 3 prefix check alone cannot authorize compute. Start with clean Stages 4–5 and no `06_paper/` or `07_referee/`.
+### Stage 0 · Bind literature to a problem
+
+Start with an existing `01_intake/problem.json` (`ar.run.problem.v1`), before Stage 3. Pick **one** of these inputs for a fresh run. Linux `bwrap`, `pdfinfo` and `pdftotext` are required. No PDF is copied into the run.
+
+```sh
+# Offline by default. For a known public work, bind an exact ID to its local copy.
+autoresearcher research-intake --run-dir "$R" --local-pdf "$PDF" --local-id "$CANONICAL_ID"
+# Or scan a private folder, using this checkout's CLI (optional --binary PATH).
+python3 -B scripts/ar-research-intake.py --problem "$R/01_intake/problem.json" --local-pdfs "$PDF_DIR" --offline
+# Or opt into public registry queries and allowlisted open-access PDF downloads.
+autoresearcher research-intake --run-dir "$R" --live --credentials-env "$C" --json
+```
+
+- `--local-pdf` is repeatable. `--local-pdfs` adds the directory's `.pdf` files in lexical order, non-recursively. If supplied, repeat `--local-id` once per local PDF in that order (`doi:`, `arxiv:` or `mathnet:`). Never infer a public ID from a filename. Unidentified PDFs are research context, **not** C1 mathematical citations. Missing or unsafe metadata is omitted, not guessed.
+- `--live` uses the first four public search terms (or a public benchmark identifier), never the private statement or PDF text. It can be combined with local inputs. Registry and PDF requests time out after 15 and 30 seconds respectively, with a two-minute remote budget. Optional registry keys come only from the external `0600` file. Failures are reported on stderr. `02_novelty/novelty-clearance.json`, if present, or `--novelty-clearance FILE` supplies **hints only** after target and evidence digest checks. Stage 2 signatures and admission remain mandatory.
+- For network-free replay, `--fixtures-dir DIR` replaces HTTP entirely. Supply `arxiv.xml`, `openalex.json`, `semantic_scholar.json`, `optimization_online.json` (raw API responses) and `<lowercase SHA-256 of the requested HTTPS URL>.pdf` per download. Missing fixtures never trigger live requests.
+- At most 20 local PDFs are scanned, up to 200 physical pages each. `--max-pdfs` (default 5) and `--max-pages-per-pdf` (default 6) bound the selection. The extractor ranks definitions, lemmas, techniques, barriers and baseline bounds, folding whitespace only. These are quotations, **not proofs**. No usable passage means failure, never an empty summary.
+- Freeze `01_intake/source_manifest.json` together with the `DATA_ONLY` `source_extracts.md` (≤24,000 UTF-8 bytes). Identical replays are safe; changed inputs require a fresh run. `--json` prints the manifest, including quotations: keep private runs and their output off Git. The scorecard pins the summary. The proof runner checks both files and mounts only the summary as read-only literature for the Strategist and Formalizer. Refresh installed runners via `trust-init` **without** `--force` before using this format.
+
+`--topic` selects the separate draft scaffolder; it cannot enrich a frozen problem. Historical manual extracts remain readable without a sidecar.
+
+Freeze `01_intake/{problem.json,Challenge.lean,source_extracts.md}` and the Stage 0 manifest when used. Run `novelty-check`, `falsify-run` and `admit`. Require the matching positive scorecard, no hard failure and unexpired live clearance (policy TTL at most 24 hours). `HOLD`, an archive replay or a Stage 3 prefix check alone cannot authorize compute. Start with clean Stages 4–5 and no `06_paper/` or `07_referee/`.
 
 ## Launch and read the result
 

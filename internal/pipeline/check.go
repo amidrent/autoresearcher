@@ -43,6 +43,7 @@ type run struct {
 	legacyAttestation string
 	lease             *proof.RunMutation
 	boundAuditHash    string
+	boundSourcesHash  string
 	problem           admission.Problem
 	challenge         []byte
 	meta              RunMeta
@@ -288,5 +289,6 @@ func (r *run) scorecard(requireAdmission bool) error {
 	if requireAdmission && !card.Admitted() {
 		return errors.New("proof requires positive admission")
 	}
+	r.boundSourcesHash = card.SourceExtractsSHA256
 	return nil
 }
