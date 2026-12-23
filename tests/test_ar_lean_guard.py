@@ -3,6 +3,7 @@ from pathlib import Path
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -66,11 +67,30 @@ class LeanGuardTests(unittest.TestCase):
                 self.assertEqual(first.returncode, 0)
                 self.assertEqual(second.wait(timeout=5), 0)
 
+    def test_signal_holds_lock_through_cleanup(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig), subprocess.Popen(
+                    [GUARD, '--timeout', '5s', '--', 'sh', '-c',
+                     f"trap 'echo stopping; read -r release; exit 0' {sig.name[3:]}; "
+                     'echo ready; read -r request'], env=self.env, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                self.assertEqual(proc.stdout.readline(), 'ready\n')
+                proc.send_signal(sig)
+                self.assertTrue(select.select([proc.stdout], [], [], 2)[0])
+                self.assertEqual(proc.stdout.readline(), 'stopping\n')
+                busy = self.guard('--lock-wait', '0', '--', 'true', code=1)
+                self.assertIn('failed to acquire lock', busy.stderr)
+                proc.communicate('release\n', timeout=3)
+                self.assertEqual(proc.returncode, 0)
+
     def test_timeout(self):
         self.guard('--timeout', '0.2s', '--', 'sleep', '30', code=124)
         self.guard('--timeout', '0s', '--', 'true', code=2)
 
     def test_fallback(self):
+        self.assert_fallback()
+
+    def assert_fallback(self):
         result = self.guard('--', 'sh', '-c', 'ulimit -v')
         self.assertIn('warning: fallback', result.stderr)
         if shutil.which('prlimit'):
@@ -102,14 +122,13 @@ class LeanGuardTests(unittest.TestCase):
 
     def test_live_systemd_scope(self):
         self.env.pop('AR_LEAN_FORCE_FALLBACK')
-        if not shutil.which('systemd-run'):
-            self.skipTest('systemd-run not installed')
-        probe = subprocess.run(['systemd-run', '--user', '--scope', '-p', 'MemoryMax=64M',
+        probe = subprocess.run(['timeout', '--kill-after=1s', '5s', 'systemd-run',
+                                '--user', '--scope', '-p', 'MemoryMax=64M',
                                 '-p', 'MemorySwapMax=0', '--', 'true'], env=self.env,
                                capture_output=True, timeout=10)
         if probe.returncode:
-            self.guard('--require-cgroup', '--', 'true', code=3)
-            self.skipTest('user scopes unavailable')
+            self.assert_fallback()
+            return
         flags = ('--require-cgroup', '--mem', '64M', '--nice', '15')
         plan = self.guard(*flags, '--dry-run', '--', 'true').stdout
         self.assertIn('mode=systemd-scope', plan)

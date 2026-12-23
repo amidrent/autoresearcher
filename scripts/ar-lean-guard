@@ -71,7 +71,7 @@ fi
 scope=(systemd-run --user --scope -p "MemoryMax=$mem" -p MemorySwapMax=0 --)
 cmd=(nice -n "$priority" timeout --kill-after=30s "$duration" "$@")
 if [[ ${AR_LEAN_FORCE_FALLBACK:-0} != 1 ]] &&
-    systemd-run --user --scope -p MemoryMax=64M -p MemorySwapMax=0 -- true >/dev/null 2>&1; then
+    timeout --kill-after=1s 5s systemd-run --user --scope -p MemoryMax=64M -p MemorySwapMax=0 -- true >/dev/null 2>&1; then
     mode=systemd-scope
     cmd=("${scope[@]}" "${cmd[@]}")
 else
@@ -102,4 +102,23 @@ if ! flock -x -w "$wait_sec" 9; then
     exit 1
 fi
 # Keep the lock in this shell even if the scope launcher closes inherited FDs.
-"${cmd[@]}" 9>&-
+child=
+pending=
+forward() {
+    pending=$1
+    if [[ -n $child ]]; then
+        kill -s "$1" "$child" 2>/dev/null || :
+    fi
+}
+trap 'forward TERM' TERM
+trap 'forward INT' INT
+# Undo Bash's implicit SIGINT ignore and /dev/null stdin for async commands.
+env --default-signal=INT "${cmd[@]}" <&0 9>&- &
+child=$!
+if [[ -n $pending ]]; then forward "$pending"; fi
+# A trapped signal interrupts wait without setting the completed PID.
+while :; do
+    status=0
+    wait -p completed "$child" || status=$?
+    if [[ -v completed ]]; then exit "$status"; fi
+done
