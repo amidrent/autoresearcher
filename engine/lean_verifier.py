@@ -219,8 +219,11 @@ def compile_synthesized_module(
     if not skip_repo_build:
         targets = resolve_repo_build_targets(lean_root, build_target, source_text)
         if targets:
+            lean_guard = env.get("AR_LEAN_GUARD_BIN") or str(
+                Path(__file__).resolve().parents[1] / "scripts/ar-lean-guard"
+            )
             build_proc = subprocess.run(
-                [lake_bin, "build", *targets],
+                [lean_guard, "--", lake_bin, "build", *targets],
                 cwd=str(lean_root),
                 env=env,
                 capture_output=True,

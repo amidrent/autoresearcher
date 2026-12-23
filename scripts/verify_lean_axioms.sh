@@ -8,7 +8,9 @@ verify_lean_axioms() (
     export TMP="$TMPDIR" TEMP="$TMPDIR"
     export LAKE_NO_CACHE=true GIT_ALLOW_PROTOCOL=file
     mkdir -p -- "$TMPDIR"
-    cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../verification/lean"
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    lean_guard=${AR_LEAN_GUARD_BIN:-$script_dir/ar-lean-guard}
+    cd -- "$script_dir/../verification/lean"
     log=$(mktemp "$TMPDIR/advisor-lake.XXXXXXXX")
     trap 'rm -f -- "$log"' EXIT
 
@@ -17,7 +19,7 @@ verify_lean_axioms() (
     else
         [[ $? == 1 ]] || exit 1  # grep error, not a clean scan
     fi
-    if ! lake build AroProofs.BridgeZonotopeEnvelope AroProofs.P6SupportFrontier AroProofs.P6CoupledAdaptivityGap AroProofs.P5ZonotopeExactness AroProofs.P7GeneratorHierarchy AroProofs.Inventory >"$log" 2>&1; then
+    if ! "$lean_guard" -- lake build AroProofs.BridgeZonotopeEnvelope AroProofs.P6SupportFrontier AroProofs.P6CoupledAdaptivityGap AroProofs.P5ZonotopeExactness AroProofs.P7GeneratorHierarchy AroProofs.Inventory >"$log" 2>&1; then
         tail -40 "$log" >&2; exit 1
     fi
     if grep -nEw 'sorryAx|sorry' "$log"; then
@@ -28,7 +30,7 @@ verify_lean_axioms() (
 
     # Do not infer success from replayed log lines or from a declaration count.
     # Query the compiled environment afresh (collectAxioms powers #print axioms).
-    lake env lean --stdin <<'LEAN' | tee "$log"
+    "$lean_guard" -- lake env lean --stdin <<'LEAN' | tee "$log"
 import AroProofs.Inventory
 open Lean in
 run_cmd do

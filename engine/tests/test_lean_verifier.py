@@ -34,6 +34,7 @@ def install_inprocess_lean_simulator(monkeypatch) -> list[list[str]]:
     Avoids executing scripts from ``/tmp`` so tests run cleanly even when ``/tmp`` is mounted
     ``noexec`` and when Lean/Lake is not installed in the sandbox image.
     """
+    monkeypatch.delenv("AR_LEAN_GUARD_BIN", raising=False)
     recorded_cmds: list[list[str]] = []
     real_which = lv.shutil.which
 
@@ -46,8 +47,8 @@ def install_inprocess_lean_simulator(monkeypatch) -> list[list[str]]:
         cmd = [str(a) for a in argv]
         recorded_cmds.append(cmd)
 
-        # 1. lake build <targets...>
-        if len(cmd) >= 2 and cmd[1] == "build":
+        # 1. Guarded lake build <targets...>
+        if cmd[:4] == [str(REPO / "scripts/ar-lean-guard"), "--", sys.executable, "build"]:
             return subprocess.CompletedProcess(cmd, 0, "Build completed successfully.\n", "")
 
         # 2. lake env python3 -B -c ... (toolchain discovery)
@@ -308,7 +309,7 @@ def test_compile_and_audit_end_to_end_via_offline_toolchain_shim(monkeypatch, st
     assert SYNTHESIZED_AUDIT_END in aout_ok
     assert SYNTHESIZED_THEOREMS_MARKER in aout_ok
     assert "'AroProofs.Discovery.d40_exact' depends on axioms: []" in aout_ok
-    assert any(len(c) >= 2 and c[1] == "build" for c in recorded)
+    assert any(c[1:4] == ["--", sys.executable, "build"] for c in recorded)
     assert any("-o" in c for c in recorded)
     assert any("--stdin" in c for c in recorded)
 

@@ -835,11 +835,20 @@ def _run_lake_build(
     lean_root: pathlib.Path,
     targets: tuple[str, ...],
 ) -> subprocess.CompletedProcess[str]:
-    """Run native `lake --offline build` with scrubbed env and 300s timeout."""
+    """Run guarded `lake --offline build` with a scrubbed env and bounded wait."""
+    lean_guard = os.environ.get("AR_LEAN_GUARD_BIN") or str(ROOT / "scripts/ar-lean-guard")
+    env = _scrubbed_lean_env(lean_root)
+    # The scrubbed env already includes HOME. Share the lock and optional systemd user bus.
+    for key in ("XDG_STATE_HOME", "USER", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
+        if value := os.environ.get(key):
+            env[key] = value
     proc = _run_bounded_subprocess(
-        ["lake", "--offline", "build", "--no-ansi", *targets],
+        [
+            lean_guard, "--timeout", f"{LEAN_TIMEOUT_SEC}s", "--",
+            "lake", "--offline", "build", "--no-ansi", *targets,
+        ],
         cwd=lean_root,
-        env=_scrubbed_lean_env(lean_root),
+        env=env,
         timeout=LEAN_TIMEOUT_SEC,
         label="lake --offline build",
     )
