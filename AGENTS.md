@@ -25,6 +25,8 @@ Only the controller's verified non-`hardened` fast track may shorten this flow: 
 
 ## Scientific evidence
 
+Run heavy host Lean commands through `scripts/ar-lean-guard --require-cgroup -- …`, one `leanchecker` module at a time. See [Lean resource guard](docs/LEAN_RESOURCE_GUARD.md).
+
 Follow the seven stages under `runs/<id>/` (`01_intake` through `07_referee`). Provision external trust and the pinned Mathlib index with `trust-init` (upgrade without `--force`). Check registry health with `novelty-doctor`. Run `novelty-check` on the frozen intake, then `falsify-run` and `admit`.
 
 - **Stages 4–5 (v0.4.0):** Follow [docs/PIPELINE_V040.md](docs/PIPELINE_V040.md). Require fresh positive live admission. `proof-run` starts with Fast Pass for `STANDARD` or Blueprint Portfolio for `BOUNDED_MOONSHOT`; Stage 4.5 simplification follows verified proof automatically. Use offline `loogle-local` and `sublemma-falsify`; only the controller may perform `midproof-lookup` for an active Strategist. For authenticated reuse, run `proof-import` then one-shot `proof-simplify`. After interruption use `proof-run --recover`, never reset the budget or edit signed evidence.

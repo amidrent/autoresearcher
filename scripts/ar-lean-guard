@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Serialize heavy, direct Lean invocations across worktrees.
+set -euo pipefail
+
+usage() {
+    echo 'Usage: ar-lean-guard [--mem 14G] [--timeout 15m] [--nice 15] [--lock-file PATH] [--lock-wait SEC] [--allow-multi-module] [--require-cgroup] [--dry-run] -- CMD [ARG...]'
+}
+invalid() { echo "ar-lean-guard: $*" >&2; exit 2; }
+
+mem=${AR_LEAN_MEM_MAX:-14G}
+duration=${AR_LEAN_TIMEOUT:-15m}
+priority=${AR_LEAN_NICE:-15}
+lock=${AR_LEAN_LOCK_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/autoresearcher/lean-heavy.lock}
+wait_sec=${AR_LEAN_LOCK_WAIT_SEC:-900}
+export LEAN_NUM_THREADS=${LEAN_NUM_THREADS-${AR_LEAN_NUM_THREADS:-2}}
+allow_multi=0
+require=0
+dry=0
+while :; do
+    case ${1-} in
+        --) shift; break ;;
+        --help|-h) usage; exit 0 ;;
+        --allow-multi-module) allow_multi=1 ;;
+        --require-cgroup) require=1 ;;
+        --dry-run) dry=1 ;;
+        --mem|--timeout|--nice|--lock-file|--lock-wait)
+            [[ -n ${2-} ]] || invalid "missing value for $1"
+            case $1 in
+                --mem) mem=$2 ;;
+                --timeout) duration=$2 ;;
+                --nice) priority=$2 ;;
+                --lock-file) lock=$2 ;;
+                --lock-wait) wait_sec=$2 ;;
+            esac
+            shift ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+[[ -n ${1-} ]] || invalid 'expected a command after --'
+[[ $duration =~ ^[0-9]+([.][0-9]+)?[smhd]?$ && $duration =~ [1-9] ]] || invalid 'expected a positive timeout'
+[[ $priority =~ ^-?[0-9]+$ ]] || invalid 'expected an integer nice adjustment'
+[[ $wait_sec =~ ^[0-9]+([.][0-9]+)?$ ]] || invalid 'expected nonnegative lock wait seconds'
+[[ $mem =~ ^([1-9][0-9]{0,18})([KMGTPE]?)$ ]] || invalid 'expected positive bytes or a binary unit, e.g. 14G'
+bytes=${BASH_REMATCH[1]}
+unit=${BASH_REMATCH[2]}
+# Bound each multiplication to signed 64-bit bytes before passing it to prlimit.
+(( bytes > 0 )) || invalid 'memory limit out of range'
+if [[ -n $unit ]]; then
+    for suffix in K M G T P E; do
+        (( bytes <= 9223372036854775807 / 1024 )) || invalid 'memory limit out of range'
+        bytes=$((bytes * 1024))
+        [[ $suffix != "$unit" ]] || break
+    done
+fi
+
+if [[ ${1##*/} == leanchecker && $allow_multi == 0 ]]; then
+    modules=0
+    options=1
+    for arg in "${@:2}"; do
+        if (( options )); then
+            case $arg in
+                --) options=0; continue ;;
+                -*) continue ;;
+            esac
+        fi
+        (( ++modules <= 1 )) || invalid 'multi-module leanchecker refused; run one module at a time or pass --allow-multi-module'
+    done
+fi
+
+scope=(systemd-run --user --scope -p "MemoryMax=$mem" -p MemorySwapMax=0 --)
+cmd=(nice -n "$priority" timeout --kill-after=30s "$duration" "$@")
+if [[ ${AR_LEAN_FORCE_FALLBACK:-0} != 1 ]] &&
+    systemd-run --user --scope -p MemoryMax=64M -p MemorySwapMax=0 -- true >/dev/null 2>&1; then
+    mode=systemd-scope
+    cmd=("${scope[@]}" "${cmd[@]}")
+else
+    if (( require )); then
+        echo 'ar-lean-guard: required cgroup scope unavailable' >&2
+        exit 3
+    fi
+    mode=fallback
+    limit='no memory limit'
+    if command -v prlimit >/dev/null; then
+        cmd=(prlimit --as="$bytes" -- "${cmd[@]}")
+        limit="per-process address space only ($bytes bytes)"
+    fi
+    echo "ar-lean-guard: warning: fallback without cgroup or swap protection; $limit" >&2
+fi
+
+if (( dry )); then
+    printf 'lock_file=%q lock_wait=%s mode=%s mem=%s timeout=%s LEAN_NUM_THREADS=%q\n' \
+        "$lock" "$wait_sec" "$mode" "$mem" "$duration" "$LEAN_NUM_THREADS"
+    printf 'command:'; printf ' %q' "${cmd[@]}"; printf '\n'
+    exit 0
+fi
+
+mkdir -p -- "$(dirname -- "$lock")"
+exec 9>>"$lock"
+if ! flock -x -w "$wait_sec" 9; then
+    echo "ar-lean-guard: failed to acquire lock $lock within ${wait_sec}s" >&2
+    exit 1
+fi
+# Keep the lock in this shell even if the scope launcher closes inherited FDs.
+"${cmd[@]}" 9>&-
