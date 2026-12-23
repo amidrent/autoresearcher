@@ -9,7 +9,7 @@ verify_lean_axioms() (
     export LAKE_NO_CACHE=true GIT_ALLOW_PROTOCOL=file
     mkdir -p -- "$TMPDIR"
     script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-    lean_guard=${AR_LEAN_GUARD_BIN:-$script_dir/ar-lean-guard}
+    lean_guard=$(realpath -- "${AR_LEAN_GUARD_BIN:-$script_dir/ar-lean-guard}")
     cd -- "$script_dir/../verification/lean"
     log=$(mktemp "$TMPDIR/advisor-lake.XXXXXXXX")
     trap 'rm -f -- "$log"' EXIT

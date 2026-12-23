@@ -68,9 +68,14 @@ if [[ ${1##*/} == leanchecker && $allow_multi == 0 ]]; then
     done
 fi
 
+lock=$(realpath -m -- "$lock")
+nested=0
+if [[ ${AR_LEAN_GUARD_LOCK_PATH:-} == "$lock" ]]; then nested=1; fi
 scope=(systemd-run --user --scope -p "MemoryMax=$mem" -p MemorySwapMax=0 --)
 cmd=(nice -n "$priority" timeout --kill-after=30s "$duration" "$@")
-if [[ ${AR_LEAN_FORCE_FALLBACK:-0} != 1 ]] &&
+if (( nested )) && [[ ${AR_LEAN_GUARD_IN_SCOPE:-0} == 1 ]]; then
+    mode=systemd-scope
+elif [[ ${AR_LEAN_FORCE_FALLBACK:-0} != 1 ]] &&
     timeout --kill-after=1s 5s systemd-run --user --scope -p MemoryMax=64M -p MemorySwapMax=0 -- true >/dev/null 2>&1; then
     mode=systemd-scope
     cmd=("${scope[@]}" "${cmd[@]}")
@@ -95,12 +100,18 @@ if (( dry )); then
     exit 0
 fi
 
-mkdir -p -- "$(dirname -- "$lock")"
-exec 9>>"$lock"
-if ! flock -x -w "$wait_sec" 9; then
-    echo "ar-lean-guard: failed to acquire lock $lock within ${wait_sec}s" >&2
-    exit 1
+if (( ! nested )); then
+    mkdir -p -- "$(dirname -- "$lock")"
+    exec 9>>"$lock"
+    if ! flock -x -w "$wait_sec" 9; then
+        echo "ar-lean-guard: failed to acquire lock $lock within ${wait_sec}s" >&2
+        exit 1
+    fi
 fi
+# Preserve even a relative --lock-file across a verifier's chdir.
+export AR_LEAN_LOCK_FILE="$lock" AR_LEAN_GUARD_LOCK_PATH="$lock"
+unset AR_LEAN_GUARD_IN_SCOPE
+if [[ $mode == systemd-scope ]]; then export AR_LEAN_GUARD_IN_SCOPE=1; fi
 # Keep the lock in this shell even if the scope launcher closes inherited FDs.
 child=
 pending=

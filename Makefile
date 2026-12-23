@@ -23,6 +23,7 @@ OFFLINE_PYTHON = $(if $(findstring /,$(PYTHON)),$(abspath $(PYTHON)),$(PYTHON))
 RESOLVE_GO_EXEC_ENV = gocache="$${GOCACHE:-$$HOME/.cache/go-build}"; tmpdir="$${TMPDIR:-/tmp}"; if [ -n "$${GOTMPDIR:-}" ]; then tmpdir="$$GOTMPDIR"; case "$$gocache" in ""|/tmp|/tmp/*) prev_gocache="$$gocache"; gocache="$$GOTMPDIR/gocache"; if [ ! -d "$$gocache" ]; then if [ -n "$$prev_gocache" ] && [ -d "$$prev_gocache" ] && [ -n "$$(ls -A "$$prev_gocache" 2>/dev/null)" ]; then cp -r "$$prev_gocache" "$$gocache"; elif [ -d /tools/gocache ]; then cp -r /tools/gocache "$$gocache"; else mkdir -p "$$gocache"; fi; fi ;; esac; mkdir -p "$$gocache"; fi
 
 CI_PYTEST_STDLIB_TESTS = \
+	tests/test_ar_lean_guard.py \
 	engine/tests/test_anti_toy_gate.py \
 	engine/tests/test_apollo_cascade.py \
 	engine/tests/test_aro_bench_unit.py \
@@ -104,7 +105,8 @@ verify-ci:
 			$(HYGIENE_ENV) $(PYTHON) -B verification/gates/verify_public_hygiene.py && \
 			$(OFFLINE_ENV) $(PYTHON) -B verification/gates/verify_lean.py --mode=static --self-test && \
 			$(OFFLINE_ENV) $(PYTHON) -B verification/gates/verify_lean.py --mode=static && \
-			$(OFFLINE_ENV) $(PYTHON) -B -m pytest --require-complete -rs -o cache_dir=/tmp/pytest_cache -q $(CI_PYTEST_STDLIB_TESTS) \
+			$(OFFLINE_ENV) $(PYTHON) -B -m pytest --require-complete -rs -o cache_dir=/tmp/pytest_cache -q $(CI_PYTEST_STDLIB_TESTS) && \
+			$(OFFLINE_ENV) $(PYTHON) -B -O -m unittest discover -s tests -p test_ar_lean_guard.py \
 		) >"$$logs/py_ci.log" 2>&1 & pid_py=$$!; \
 		( \
 			$(OFFLINE_ENV) sh -c 'cd verification/oracles/m0 && exec "$(PYTHON)" -B -m unittest discover -s pilot/baseline -p "test_*.py"' \
@@ -196,6 +198,7 @@ verify-ci-cover:
 		$(OFFLINE_ENV) $(PYTHON) -B verification/gates/verify_lean.py --mode=static --self-test; \
 		$(OFFLINE_ENV) $(PYTHON) -B verification/gates/verify_lean.py --mode=static; \
 		$(OFFLINE_ENV) $(PYTHON) -B -m pytest --require-complete -rs -o cache_dir=/tmp/pytest_cache -q $(CI_PYTEST_STDLIB_TESTS); \
+		$(OFFLINE_ENV) $(PYTHON) -B -O -m unittest discover -s tests -p test_ar_lean_guard.py; \
 		$(OFFLINE_ENV) sh -c 'cd verification/oracles/m0 && "$(PYTHON)" -B -m unittest discover -s pilot/baseline -p "test_*.py" && "$(PYTHON)" -B -m unittest discover -s pilot/checkers -p "test_*.py"'
 
 # Isolated legacy v4/v5 verification (host Lean + full Python venv).

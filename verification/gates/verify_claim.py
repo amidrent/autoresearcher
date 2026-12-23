@@ -18,7 +18,7 @@ Enforces:
         covering both frozen files and the manifest itself;
       * Lean 4 v4.35.0-rc2 kernel compilation via native `lake --offline build` (using
         Lake's own content-hash `.trace` verification — zero custom stamp bypasses;
-        `--fresh-lean` forces scratch recompile) + ALWAYS-LIVE parallel Lean 4 kernel
+        `--fresh-lean` forces scratch recompile) + ALWAYS-LIVE guarded Lean 4 kernel
         verification of `AroProofs/Inventory.lean` and negative
         controls `C5` & `C6Negative`;
       * Zero `sorry`/`admit`/custom axioms, non-empty inventory, union-on-duplicate +
@@ -56,6 +56,7 @@ GATES_DIR = ROOT / "verification/gates"
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
 LEAN_TIMEOUT_SEC = 300
+LEAN_LOCK_WAIT_SEC = 120
 LEAN_PREFIX_TIMEOUT_SEC = 30
 CHECKER_SCRIPT_TIMEOUT_SEC = 60
 PYTHON_GATE_TIMEOUT_SEC = 120
@@ -831,26 +832,42 @@ def audit_axiom_output(
     return errors
 
 
+def _run_guarded_lean(
+    lean_root: pathlib.Path,
+    *command: str,
+    label: str,
+    lean_path: str | None = None,
+    timeout: int = LEAN_TIMEOUT_SEC,
+) -> subprocess.CompletedProcess[str]:
+    lean_guard = pathlib.Path(os.environ.get("AR_LEAN_GUARD_BIN") or ROOT / "scripts/ar-lean-guard")
+    env = _scrubbed_lean_env(lean_root, lean_path=lean_path)
+    # Preserve the parent guard and optional user bus, not arbitrary host variables.
+    for key in (
+        "XDG_STATE_HOME", "USER", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+        "AR_LEAN_LOCK_FILE", "AR_LEAN_GUARD_LOCK_PATH", "AR_LEAN_GUARD_IN_SCOPE",
+    ):
+        if value := os.environ.get(key):
+            env[key] = value
+    return _run_bounded_subprocess(
+        [
+            str(lean_guard.resolve()), "--lock-wait", str(LEAN_LOCK_WAIT_SEC),
+            "--timeout", f"{timeout}s", "--", *command,
+        ],
+        cwd=lean_root,
+        env=env,
+        # Include lock contention, the scope probe and timeout's 30s kill grace.
+        timeout=timeout + LEAN_LOCK_WAIT_SEC + 40,
+        label=label,
+    )
+
+
 def _run_lake_build(
     lean_root: pathlib.Path,
     targets: tuple[str, ...],
 ) -> subprocess.CompletedProcess[str]:
     """Run guarded `lake --offline build` with a scrubbed env and bounded wait."""
-    lean_guard = os.environ.get("AR_LEAN_GUARD_BIN") or str(ROOT / "scripts/ar-lean-guard")
-    env = _scrubbed_lean_env(lean_root)
-    # The scrubbed env already includes HOME. Share the lock and optional systemd user bus.
-    for key in ("XDG_STATE_HOME", "USER", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
-        if value := os.environ.get(key):
-            env[key] = value
-    proc = _run_bounded_subprocess(
-        [
-            lean_guard, "--timeout", f"{LEAN_TIMEOUT_SEC}s", "--",
-            "lake", "--offline", "build", "--no-ansi", *targets,
-        ],
-        cwd=lean_root,
-        env=env,
-        timeout=LEAN_TIMEOUT_SEC,
-        label="lake --offline build",
+    proc = _run_guarded_lean(
+        lean_root, "lake", "--offline", "build", "--no-ansi", *targets, label="lake --offline build",
     )
     if proc.returncode != 0:
         raise GateError(
@@ -858,18 +875,6 @@ def _run_lake_build(
             f"{proc.stdout}\n{proc.stderr}"
         )
     return proc
-
-
-def _snapshot_project_oleans(lake_lib: pathlib.Path) -> dict[str, str]:
-    """Return `{rel_path: sha256}` for all compiled project `.olean`s under `lake_lib`."""
-    snap: dict[str, str] = {}
-    for top in ("BridgeFormalV2", "BridgeFormalV3", "AroCore", "AroProofs", "Controls"):
-        root_dir = lake_lib / top
-        if not root_dir.is_dir():
-            continue
-        for olean in sorted(root_dir.rglob("*.olean")):
-            snap[str(olean.relative_to(lake_lib))] = _sha256(olean)
-    return snap
 
 
 def _build_lean_path_optional_pkgs(out_lib: pathlib.Path, lean_root: pathlib.Path) -> str:
@@ -896,15 +901,12 @@ def _run_live_lean_file(
     lake_lib: pathlib.Path | None = None,
     lean_path: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute Lean 4 kernel directly on `rel` with scrubbed env and 300s timeout."""
+    """Execute the guarded Lean 4 kernel on `rel` with a scrubbed env."""
     lib_dir = lake_lib or ((lean_root / ".lake").resolve() / "build/lib/lean")
     resolved_lp = lean_path or _build_lean_path_optional_pkgs(lib_dir, lean_root)
-    env = _scrubbed_lean_env(lean_root, lean_path=resolved_lp)
-    return _run_bounded_subprocess(
-        ["lean", f"--root={lean_root}", str(lean_root / rel)],
-        cwd=lean_root,
-        env=env,
-        timeout=LEAN_TIMEOUT_SEC,
+    return _run_guarded_lean(
+        lean_root, "lean", f"--root={lean_root}", str(lean_root / rel),
+        lean_path=resolved_lp,
         label=f"lean live check ({rel})",
     )
 
@@ -950,6 +952,22 @@ def _audit_lake_control_axioms(lake_output: str) -> None:
             )
 
 
+def _check_negative_control(rel: str, proc: subprocess.CompletedProcess[str]) -> None:
+    if proc.returncode == 0:
+        raise GateError(f"Negative control {rel} unexpectedly compiled!")
+    combined = proc.stdout + "\n" + proc.stderr
+    if any(marker in combined for marker in IMPORT_ERR_MARKERS):
+        raise GateError(
+            f"Negative control {rel} failed due to import error instead of "
+            f"semantic rejection:\n{combined}"
+        )
+    # Guard failures (including flock exit 1) are not Lean rejections.
+    if proc.returncode != 1 or not re.search(r":\d+:\d+: error(?:\([^)]+\))?:", combined):
+        raise GateError(
+            f"Negative control {rel} lacks a Lean rejection (exit {proc.returncode}):\n{combined}"
+        )
+
+
 def compile_and_audit_lean(
     lean_root: pathlib.Path = LEAN_ROOT,
     *,
@@ -960,7 +978,7 @@ def compile_and_audit_lean(
 
     Uses ZERO custom stamp files: Lake's own content-addressed `.trace` verification ensures any
     modified or broken `.lean` module (e.g. `Dynamics.lean`) is always recompiled by the Lean 4
-    kernel, followed by live parallel Lean 4 kernel execution of `AroProofs/Inventory.lean` and
+    kernel, followed by live guarded Lean 4 kernel execution of `AroProofs/Inventory.lean` and
     negative controls `C5` & `C6Negative`.
     """
     if str(GATES_DIR) not in sys.path:
@@ -984,7 +1002,7 @@ def compile_and_audit_lean(
         with tempfile.TemporaryDirectory(prefix="aro-g3-lean-") as tmp:
             out_lib = pathlib.Path(tmp) / "lib/lean"
             out_lib.mkdir(parents=True, exist_ok=True)
-            env = _scrubbed_lean_env(lean_root, lean_path=_build_lean_path(out_lib, lean_root))
+            lean_path = _build_lean_path(out_lib, lean_root)
 
             def _compile_fresh(
                 rel: str, *, write_olean: bool = True
@@ -996,11 +1014,8 @@ def compile_and_audit_lean(
                     olean.parent.mkdir(parents=True, exist_ok=True)
                     cmd.extend(["-o", str(olean)])
                 cmd.append(str(src))
-                return _run_bounded_subprocess(
-                    cmd,
-                    cwd=lean_root,
-                    env=env,
-                    timeout=LEAN_TIMEOUT_SEC,
+                return _run_guarded_lean(
+                    lean_root, *cmd, lean_path=lean_path,
                     label=f"lean fresh compile ({rel})",
                 )
 
@@ -1038,14 +1053,7 @@ def compile_and_audit_lean(
                     control_summary[rel] = "compiled_fresh"
                 for rel in NEGATIVE_CONTROLS:
                     proc = _compile_fresh(rel, write_olean=False)
-                    combined = proc.stdout + "\n" + proc.stderr
-                    if proc.returncode == 0:
-                        raise GateError(f"Negative control {rel} unexpectedly compiled!")
-                    if any(marker in combined for marker in IMPORT_ERR_MARKERS):
-                        raise GateError(
-                            f"Negative control {rel} failed due to import error instead of "
-                            f"semantic rejection:\n{combined}"
-                        )
+                    _check_negative_control(rel, proc)
                     control_summary[rel] = "rejected_as_expected"
 
             return {
@@ -1059,43 +1067,14 @@ def compile_and_audit_lean(
     # Native `lake --offline build` verifies every module + `.trace` content hash.
     # For the axiom verdict, NEVER trust Lake's cached `Inventory.trace` log: ALWAYS run live
     # Lean 4 kernel on `AroProofs/Inventory.lean` (plus negative controls `C5`/`C6Negative`).
-    # When project `.olean`s already exist, overlap those live kernel checks with `lake build`,
-    # and automatically re-run them if `lake build` updated ANY project `.olean`.
+    # Run serially: siblings would either contend for the same lock or, under an
+    # outer guard, share it and race the build while reading its `.olean`s.
     targets = LAKE_BUILD_TARGETS if compile_controls else (
         "BridgeFormalV2.Proofs.Inventory",
         "AroProofs.Inventory",
     )
     lake_lib = (lean_root / ".lake").resolve() / "build/lib/lean"
-    pre_snap = _snapshot_project_oleans(lake_lib) if lake_lib.is_dir() else {}
-
-    live_targets: list[str] = ["AroProofs/Inventory.lean"]
-    if compile_controls:
-        live_targets.extend(NEGATIVE_CONTROLS)
-
-    required_pre_oleans = (
-        "AroProofs/BridgeF1F2.olean",
-        "AroProofs/Aroform.olean",
-        "AroProofs/BridgeF3Draft.olean",
-        *(("Controls/Unified/C4.olean", "Controls/Unified/C6.olean") if compile_controls else ()),
-    )
-    can_overlap_live = all(k in pre_snap for k in required_pre_oleans)
-    lean_path = _build_lean_path(lake_lib, lean_root)
-
-    live_results: dict[str, subprocess.CompletedProcess[str]] = {}
-    if can_overlap_live:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1 + len(live_targets)) as pool:
-            f_lake = pool.submit(_run_lake_build, lean_root, targets)
-            f_live = {
-                pool.submit(
-                    _run_live_lean_file, lean_root, rel, lake_lib=lake_lib, lean_path=lean_path
-                ): rel
-                for rel in live_targets
-            }
-            lake_proc = f_lake.result()
-            for fut, rel in f_live.items():
-                live_results[rel] = fut.result()
-    else:
-        lake_proc = _run_lake_build(lean_root, targets)
+    lake_proc = _run_lake_build(lean_root, targets)
 
     if not lake_lib.is_dir():
         raise GateError(f"Expected Lake build lib directory missing: {lake_lib}")
@@ -1104,42 +1083,17 @@ def compile_and_audit_lean(
     if compile_controls:
         _audit_lake_control_axioms(lake_combined)
 
-    post_snap = _snapshot_project_oleans(lake_lib)
-    if not can_overlap_live or post_snap != pre_snap:
-        # Re-run live Lean 4 kernel checks against the newly built `.olean`s
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(live_targets)) as pool:
-            fut_map = {
-                pool.submit(
-                    _run_live_lean_file, lean_root, rel, lake_lib=lake_lib, lean_path=lean_path
-                ): rel
-                for rel in live_targets
-            }
-            for fut in concurrent.futures.as_completed(fut_map):
-                rel = fut_map[fut]
-                live_results[rel] = fut.result()
-
-    # Strictly audit live kernel stdout of `AroProofs/Inventory.lean` (never Lake's Inventory.trace)
-    _audit_live_inventory(
-        lean_root,
-        "AroProofs/Inventory.lean",
-        expected_decls=EXPECTED_UNIFIED_DECLS,
-        proc=live_results["AroProofs/Inventory.lean"],
-    )
+    lean_path = _build_lean_path(lake_lib, lean_root)
+    inventory = _run_live_lean_file(lean_root, "AroProofs/Inventory.lean", lean_path=lean_path)
+    _audit_live_inventory(lean_root, proc=inventory)
 
     control_summary = {}
     if compile_controls:
         for rel in POSITIVE_CONTROLS:
             control_summary[rel] = "verified_by_lake_build"
         for rel in NEGATIVE_CONTROLS:
-            proc = live_results[rel]
-            combined = proc.stdout + "\n" + proc.stderr
-            if proc.returncode == 0:
-                raise GateError(f"Negative control {rel} unexpectedly compiled!")
-            if any(marker in combined for marker in IMPORT_ERR_MARKERS):
-                raise GateError(
-                    f"Negative control {rel} failed due to import error instead of "
-                    f"semantic rejection:\n{combined}"
-                )
+            proc = _run_live_lean_file(lean_root, rel, lean_path=lean_path)
+            _check_negative_control(rel, proc)
             control_summary[rel] = "rejected_as_expected"
 
     return {
@@ -1853,10 +1807,8 @@ def run_self_test() -> int:
             "axiom evil : False\ntheorem t_evil : False := evil\n#print axioms t_evil\n",
             encoding="utf-8",
         )
-        proc = _run_bounded_subprocess(
-            ["lean", str(bad_lean)],
-            cwd=tmp,
-            env=_scrubbed_lean_env(LEAN_ROOT),
+        proc = _run_guarded_lean(
+            pathlib.Path(tmp), "lean", str(bad_lean),
             timeout=CHECKER_SCRIPT_TIMEOUT_SEC,
             label="self-test scratch lean",
         )

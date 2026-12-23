@@ -26,6 +26,9 @@ _BUILD_TARGET_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_
 _DECL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*$")
 _IMPORT_LINE_RE = re.compile(r"(?m)^\s*import\s+([A-Za-z_][A-Za-z0-9_.]*)")
 
+LEAN_TIMEOUT_SEC = 300
+LEAN_LOCK_WAIT_SEC = 120
+
 SYNTHESIZED_COMPILE_MARKER = "SYNTHESIZED_COMPILE_OK:"
 SYNTHESIZED_AUDIT_START = "=== SYNTHESIZED_AXIOM_AUDIT_START ==="
 SYNTHESIZED_AUDIT_END = "=== SYNTHESIZED_AXIOM_AUDIT_END ==="
@@ -61,6 +64,9 @@ def _candidate_elan_homes(env: Mapping[str, str]) -> list[Path]:
 def _offline_lean_env(*, stage_dir: Path | None = None) -> dict[str, str]:
     """Construct an offline Lean/Lake environment, preserving explicit PATH and handling sandboxed HOME."""
     env = dict(os.environ)
+    # The baseline shell verifier also inherits this override after a cwd change.
+    if guard := env.get("AR_LEAN_GUARD_BIN"):
+        env["AR_LEAN_GUARD_BIN"] = str(Path(guard).resolve())
     existing_lake = shutil.which("lake", path=env.get("PATH"))
     if existing_lake:
         # If an elan shim is already on PATH while HOME is sandboxed and ELAN_HOME is unset,
@@ -92,6 +98,26 @@ def _offline_lean_env(*, stage_dir: Path | None = None) -> dict[str, str]:
         env["TEMP"] = str(tmp_dir)
         env["TMP"] = str(tmp_dir)
     return env
+
+
+def _run_guarded_lean(
+    lean_root: Path, env: Mapping[str, str], *command: str, stdin: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    lean_guard = env.get("AR_LEAN_GUARD_BIN") or str(
+        Path(__file__).resolve().parents[1] / "scripts/ar-lean-guard"
+    )
+    return subprocess.run(
+        [lean_guard, "--lock-wait", str(LEAN_LOCK_WAIT_SEC), "--timeout", f"{LEAN_TIMEOUT_SEC}s",
+         "--", *command],
+        cwd=str(lean_root),
+        env=env,
+        input=stdin,
+        capture_output=True,
+        text=True,
+        check=False,
+        # Leave room for the scope probe and timeout's 30s kill grace.
+        timeout=LEAN_LOCK_WAIT_SEC + LEAN_TIMEOUT_SEC + 40,
+    )
 
 
 def has_lean_toolchain() -> bool:
@@ -219,17 +245,7 @@ def compile_synthesized_module(
     if not skip_repo_build:
         targets = resolve_repo_build_targets(lean_root, build_target, source_text)
         if targets:
-            lean_guard = env.get("AR_LEAN_GUARD_BIN") or str(
-                Path(__file__).resolve().parents[1] / "scripts/ar-lean-guard"
-            )
-            build_proc = subprocess.run(
-                [lean_guard, "--", lake_bin, "build", *targets],
-                cwd=str(lean_root),
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            build_proc = _run_guarded_lean(lean_root, env, lake_bin, "build", *targets)
             if build_proc.stdout:
                 out_parts.append(build_proc.stdout)
             if build_proc.stderr:
@@ -245,13 +261,8 @@ def compile_synthesized_module(
     compile_env["LEAN_PATH"] = (
         str(stage_root) + (os.pathsep + base_lean_path if base_lean_path else "")
     )
-    compile_proc = subprocess.run(
-        [lean_bin, f"--root={stage_root}", "-o", str(olean_path), str(src_path)],
-        cwd=str(lean_root),
-        env=compile_env,
-        capture_output=True,
-        text=True,
-        check=False,
+    compile_proc = _run_guarded_lean(
+        lean_root, compile_env, lean_bin, f"--root={stage_root}", "-o", str(olean_path), str(src_path),
     )
     if compile_proc.stdout:
         out_parts.append(compile_proc.stdout)
@@ -358,15 +369,7 @@ def audit_synthesized_axioms(
     out_parts: list[str] = []
     err_parts: list[str] = []
 
-    proc = subprocess.run(
-        [lean_bin, "--stdin"],
-        input=audit_script,
-        cwd=str(lean_root),
-        env=audit_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _run_guarded_lean(lean_root, audit_env, lean_bin, "--stdin", stdin=audit_script)
     out_parts.append(f"{SYNTHESIZED_AUDIT_START}\n{proc.stdout.rstrip()}\n{SYNTHESIZED_AUDIT_END}\n")
     if proc.stderr:
         err_parts.append(proc.stderr)

@@ -43,12 +43,19 @@ def install_inprocess_lean_simulator(monkeypatch) -> list[list[str]]:
             return sys.executable
         return real_which(cmd, mode=mode, path=path)
 
-    def fake_run(argv, *, cwd=None, env=None, input=None, capture_output=True, text=True, check=False):
+    def fake_run(argv, *, cwd=None, env=None, input=None, capture_output=True, text=True,
+                 check=False, timeout=None):
         cmd = [str(a) for a in argv]
         recorded_cmds.append(cmd)
 
-        # 1. Guarded lake build <targets...>
-        if cmd[:4] == [str(REPO / "scripts/ar-lean-guard"), "--", sys.executable, "build"]:
+        # 1. Build, kernel compile and stdin audit must all use bounded guards.
+        if "build" in cmd or "-o" in cmd or "--stdin" in cmd:
+            assert cmd[:7] == [
+                str(REPO / "scripts/ar-lean-guard"), "--lock-wait", str(lv.LEAN_LOCK_WAIT_SEC),
+                "--timeout", f"{lv.LEAN_TIMEOUT_SEC}s", "--", sys.executable,
+            ]
+            assert timeout == lv.LEAN_LOCK_WAIT_SEC + lv.LEAN_TIMEOUT_SEC + 40
+        if "build" in cmd:
             return subprocess.CompletedProcess(cmd, 0, "Build completed successfully.\n", "")
 
         # 2. lake env python3 -B -c ... (toolchain discovery)
@@ -309,7 +316,7 @@ def test_compile_and_audit_end_to_end_via_offline_toolchain_shim(monkeypatch, st
     assert SYNTHESIZED_AUDIT_END in aout_ok
     assert SYNTHESIZED_THEOREMS_MARKER in aout_ok
     assert "'AroProofs.Discovery.d40_exact' depends on axioms: []" in aout_ok
-    assert any(c[1:4] == ["--", sys.executable, "build"] for c in recorded)
+    assert any(c[5:8] == ["--", sys.executable, "build"] for c in recorded)
     assert any("-o" in c for c in recorded)
     assert any("--stdin" in c for c in recorded)
 
